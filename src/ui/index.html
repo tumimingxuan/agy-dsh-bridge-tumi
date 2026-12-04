@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DSH 协同面板</title>
+  <style>/*__INLINE_CSS__*/</style>
+</head>
+<body>
+  <div id="appShell" class="app-shell">
+    <!-- Top Header Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand-dot" id="brandDot" data-state="idle"></div>
+        <div class="title-block">
+          <div class="title-row">
+            <h1 id="missionTitle">DSH 协同面板</h1>
+            <span id="liveBadge" class="live-badge" data-state="idle">连接中</span>
+          </div>
+          <p id="missionGoal" class="mission-goal">正在同步 Antigravity ↔ DSH 实时状态…</p>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <select id="missionSelect" class="ctrl-select" title="切换协同任务" aria-label="切换协同任务"></select>
+        <button id="quotaBtn" class="pill-btn quota-btn" type="button" title="点击查询/刷新 ChatGPT 额度">
+          <span class="pill-icon">⚡</span>
+          <span id="quotaText">额度</span>
+        </button>
+        <button id="toggleSplitBtn" class="pill-btn split-toggle-btn" type="button" title="展开或收起对话记录分栏">
+          <span class="pill-icon">💬</span>
+          <span>对话分栏</span>
+          <span id="msgCountBadge" class="count-badge">0</span>
+        </button>
+        <button id="refreshBtn" class="icon-btn" type="button" title="立即同步" aria-label="立即同步">↻</button>
+      </div>
+    </header>
+
+    <!-- Main Split Workspace: Left Overview + Right Split-Pane Conversation -->
+    <main id="workspaceSplit" class="workspace-split">
+      <!-- Left Overview Pane (Swarm Overview Style) -->
+      <section class="overview-pane" id="overviewPane">
+        <!-- 1. Dual Agent Avatar Status Bridge (1<->1 or 1<->N Swarm Grid) -->
+        <section class="card avatar-stage" aria-label="双端实时状态">
+          <div class="avatar-grid" id="avatarGrid">
+            <!-- Antigravity Avatar Card -->
+            <button id="cardAgy" class="agent-node" type="button" data-agent="antigravity" data-status="idle">
+              <div class="avatar-ring-wrap" id="agyAvatarWrap" data-status="idle">
+                <svg class="avatar-ring-svg" viewBox="0 0 68 68" aria-hidden="true">
+                  <rect class="ring-track" x="3" y="3" width="62" height="62" rx="14" ry="14" pathLength="100" />
+                  <rect class="ring-arc" x="3" y="3" width="62" height="62" rx="14" ry="14" pathLength="100" />
+                </svg>
+                <div class="avatar-core agy-core">
+                  <img class="avatar-sprite sprite-waiting" src="__AGY_AVATAR_WAITING__" alt="Antigravity 等待中" draggable="false" />
+                  <span class="avatar-sprite sprite-working sprite-viewport" aria-label="Antigravity 工作中">
+                    <img class="sprite-sheet-img" src="__AGY_AVATAR_WORKING__" alt="" draggable="false" />
+                  </span>
+                </div>
+                <span class="status-dot" id="agyStatusDot" data-status="idle"></span>
+              </div>
+              <div class="agent-info">
+                <div class="agent-name-row">
+                  <span class="agent-name" id="agyName">Antigravity</span>
+                  <span class="status-chip" id="agyStatusChip" data-status="idle">待命</span>
+                </div>
+                <div class="agent-activity" id="agyActivity">等待开始协同任务</div>
+                <div class="agent-meta" id="agyMeta">主控协调者 · Gemini</div>
+              </div>
+            </button>
+
+            <!-- Signal Connector Between Avatars -->
+            <div class="bridge-connector" id="bridgeConnector" data-direction="idle">
+              <div class="connector-line">
+                <span class="signal-pulse"></span>
+                <span class="connector-arrow" id="connectorArrow">⇄</span>
+              </div>
+              <span class="connector-label" id="connectorLabel">通道就绪</span>
+            </div>
+
+            <!-- Right Slot: Single DSH Avatar (1<->1) OR Multi-Worker Swarm Grid (1<->N) -->
+            <div class="dsh-stage-slot" id="dshStageSlot">
+              <button id="cardDsh" class="agent-node" type="button" data-agent="dsh" data-status="idle">
+                <div class="avatar-ring-wrap" id="dshAvatarWrap" data-status="idle">
+                  <svg class="avatar-ring-svg" viewBox="0 0 68 68" aria-hidden="true">
+                    <rect class="ring-track" x="3" y="3" width="62" height="62" rx="14" ry="14" pathLength="100" />
+                    <rect class="ring-arc" x="3" y="3" width="62" height="62" rx="14" ry="14" pathLength="100" />
+                  </svg>
+                  <div class="avatar-core dsh-core">
+                    <img class="avatar-sprite sprite-waiting" src="__DSH_AVATAR_WAITING__" alt="DSH 等待中" draggable="false" />
+                    <span class="avatar-sprite sprite-working sprite-viewport" aria-label="DSH 工作中">
+                      <img class="sprite-sheet-img" src="__DSH_AVATAR_WORKING__" alt="" draggable="false" />
+                    </span>
+                  </div>
+                  <span class="status-dot" id="dshStatusDot" data-status="idle"></span>
+                </div>
+                <div class="agent-info">
+                  <div class="agent-name-row">
+                    <span class="agent-name" id="dshName">DSH</span>
+                    <span class="status-chip" id="dshStatusChip" data-status="idle">休眠</span>
+                  </div>
+                  <div class="agent-activity" id="dshActivity">等待接收派发任务</div>
+                  <div class="agent-meta" id="dshMeta">gpt-6.2-sol</div>
+                </div>
+              </button>
+
+              <div id="dshSwarmGrid" class="dsh-swarm-grid hidden" aria-label="多 DSH 会话队列"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. Segmented Master Plan Progress -->
+        <section class="card plan-card" aria-label="总计划分段进度">
+          <div class="card-header">
+            <div class="card-title-group">
+              <h2>总计划分段进度</h2>
+              <span class="card-sub" id="planProgressSummary">0 / 0 任务</span>
+            </div>
+            <span class="percent-pill" id="planPercentPill">0%</span>
+          </div>
+          <div class="segmented-bar" id="segmentedBar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></div>
+          <div class="phase-list" id="phaseList">
+            <div class="empty-hint">暂无总计划分段。Antigravity 启动协同任务时会自动生成分段计划。</div>
+          </div>
+        </section>
+
+        <!-- 3. DSH Live Task Window Cards -->
+        <section class="card runs-card" aria-label="DSH 任务执行窗口">
+          <div class="card-header">
+            <div class="card-title-group">
+              <h2>DSH 任务进度窗口</h2>
+              <span class="card-sub">点击任务卡片展开对话分栏</span>
+            </div>
+            <span class="count-pill" id="runsCountPill">0 次调用</span>
+          </div>
+          <div class="worker-filter-bar hidden" id="runsWorkerFilter" aria-label="按 Worker 筛选任务"></div>
+          <div class="runs-list" id="runsList">
+            <div class="empty-hint">尚无 DSH 执行记录。派发任务后，可在此实时看到工具调用与进度，点击即可查看完整对话。</div>
+          </div>
+        </section>
+      </section>
+
+      <!-- Right Split-Pane: Antigravity <-> DSH Conversation & Trace Viewer -->
+      <aside class="split-pane" id="splitPane" aria-label="反重力与 DSH 对话记录分栏">
+        <div class="split-header">
+          <div class="split-header-top">
+            <button id="closeSplitBtn" class="back-btn" type="button" title="收起分栏">
+              <span class="back-arrow">←</span>
+              <span class="back-label">总览</span>
+            </button>
+            <div class="split-title-wrap">
+              <h2 id="splitTitle">反重力 ↔ DSH 对话记录</h2>
+              <div class="split-sub" id="splitSub">全部记录</div>
+            </div>
+            <button id="splitScopeBtn" class="mini-pill-btn" type="button" title="切换查看单次任务或全部对话">查看全部</button>
+            <button id="closeSplitIconBtn" class="icon-btn close-x-btn" type="button" title="关闭分栏" aria-label="关闭分栏">✕</button>
+          </div>
+
+          <div class="worker-channel-tabs hidden" id="splitWorkerTabs" role="tablist" aria-label="切换 DSH 会话频道"></div>
+          <div class="split-meta-bar" id="splitMetaBar"></div>
+
+          <div class="split-toolbar">
+            <div class="filter-group" role="tablist" aria-label="消息筛选">
+              <button class="filter-btn active" data-filter="all" type="button">全部</button>
+              <button class="filter-btn" data-filter="chat" type="button">仅对话</button>
+              <button class="filter-btn" data-filter="tools" type="button">工具轨迹</button>
+            </div>
+            <input id="traceSearchInput" class="search-input" type="search" placeholder="搜索对话或文件…" aria-label="搜索对话或文件" />
+            <button id="autoScrollBtn" class="mini-pill-btn active" type="button" title="自动滚动到最新消息">自动滚动</button>
+          </div>
+        </div>
+
+        <div class="conversation-stream" id="conversationStream">
+          <div class="empty-hint">点击左侧任意 DSH 任务卡片，或等待新任务派发后，即可在这里查看 Antigravity 与 DSH 的完整对话与工具轨迹。</div>
+        </div>
+
+        <!-- Optional Follow-up Composer (shown only when host supports message capability) -->
+        <div class="composer-bar hidden" id="composerBar">
+          <textarea id="composerInput" class="composer-input" rows="2" placeholder="给 Antigravity 留言（例如：让 DSH 接着补一下单测）… Ctrl+Enter 发送"></textarea>
+          <div class="composer-actions">
+            <span id="composerStatus" class="composer-status"></span>
+            <button id="composerSendBtn" class="send-btn" type="button">发送指令</button>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <script>
+    window.__DSH_ASSETS__ = {
+      dshAll: "__DSH_AVATAR_ALL__",
+      dshWaiting: "__DSH_AVATAR_WAITING__",
+      dshWorking: "__DSH_AVATAR_WORKING__"
+    };
+  </script>
+  <script>/*__INLINE_JS__*/</script>
+</body>
+</html>

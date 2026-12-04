@@ -1,0 +1,102 @@
+# Runtime overlay to boot an already-authenticated `web` profile in headless CLI mode
+# using ChatGPT SIWC (GPT-6.2 series), without modifying the user's profile on disk.
+#
+# Usage:
+#   dsh --profile web --patch "<PLUGIN_ROOT>/resources/web-as-headless-gpt62.patch.yml" \
+#     --permission-mode workspace-write --approval-policy never "your task here"
+
+# 1) Disable web server / browser UI entrypoints
+- id: hmr
+  name: "@deepseek-ai/dsh-hmr"
+  disabled: true
+
+- id: web-startup
+  name: "@deepseek-ai/dsh-web-app/startup"
+  disabled: true
+
+- id: webserver
+  name: "@deepseek-ai/dsh-host-webserver"
+  disabled: true
+
+- id: web-runtime
+  name: "@deepseek-ai/dsh-web-app"
+  disabled: true
+
+- id: connection
+  name: "@deepseek-ai/dsh-client-connection"
+  disabled: true
+
+- id: file-upload
+  name: "@deepseek-ai/dsh-client-file-upload"
+  disabled: true
+
+- id: client-hmr
+  name: "@deepseek-ai/dsh-client-hmr"
+  disabled: true
+
+# 2) Re-enable root-level coding tools that @deepseek-ai/dsh-web-app disables
+- id: tool-pwsh
+  name: "@deepseek-ai/dsh-tool-pwsh"
+  disabled: false
+
+- id: tool-jobs
+  name: "@deepseek-ai/dsh-tool-jobs"
+  disabled: false
+
+- id: tool-fs
+  name: "@deepseek-ai/dsh-tool-fs"
+  disabled: false
+
+- id: tool-fs-search
+  name: "@deepseek-ai/dsh-tool-fs-search"
+  disabled: false
+
+- id: agent-instructions
+  name: "@deepseek-ai/dsh-agent-instructions"
+  disabled: false
+
+- id: compaction-basic
+  name: "@deepseek-ai/dsh-compaction-basic"
+  disabled: false
+
+- id: tool-result-pruner
+  name: "@deepseek-ai/dsh-compaction-tool-result-pruner"
+  disabled: false
+
+- id: tool-todo
+  name: "@deepseek-ai/dsh-tool-todo"
+  disabled: false
+
+- id: tool-web
+  name: "@deepseek-ai/dsh-tool-web"
+  disabled: false
+
+# 3) Wire headless sandbox policy & default model
+- id: sandbox-policy
+  name: "@deepseek-ai/dsh-sandbox-policy"
+  config:
+    mode: !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'
+    workspaceRoot: !!js process.cwd()
+    additionalWritableRoots: !!js ctx.headlessStartup.additionalWritableRoots
+  inject:
+    - headlessStartup
+
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: chatgpt-siwc
+    model: gpt-6.2-sol
+    reasoningEffort: high
+
+# 4) Insert headless CLI startup + runner
+- insert:
+    - id: headless-startup
+      name: "@deepseek-ai/dsh-headless/startup"
+    - id: headless-runner
+      name: "@deepseek-ai/dsh-headless"
+      inject:
+        - headlessStartup
+      config:
+        task: !!js ctx.headlessStartup.task
+        sessionId: !!js ctx.headlessStartup.sessionId
+        json: !!js ctx.headlessStartup.json

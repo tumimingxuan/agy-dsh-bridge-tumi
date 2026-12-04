@@ -1,0 +1,744 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import {
+  appendTranscript,
+  formatToolAction,
+  listWorkers,
+  readMissionState,
+  resolveActiveMissionId,
+  resolveDataDir,
+  sanitizeMissionId,
+  sanitizeWorkerId,
+  updateMissionState,
+  updateWorkerState,
+  writePrefs,
+} from './store.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT_DIR = path.resolve(__dirname, '..');
+const DEFAULT_BASE_PATCH = path.join(ROOT_DIR, 'resources', 'web-as-headless-gpt62.patch.yml');
+
+function resolveDshRuntime() {
+  if (process.env.DSH_CMD && process.env.DSH_CMD.trim()) {
+    return { mode: 'cmd', cmd: process.env.DSH_CMD.trim() };
+  }
+  const candidates = [
+    process.env.DSH_INSTALL_DIR,
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs', 'DeepSeekHarness') : '',
+    process.env.ProgramFiles ? path.join(process.env.ProgramFiles, 'DeepSeekHarness') : '',
+    'C:\\DeepSeekHarness',
+    'D:\\DeepSeekHarness',
+  ].filter(Boolean);
+  for (const dir of candidates) {
+    const exe = path.join(dir, 'DeepSeek Harness.exe');
+    const asar = path.join(dir, 'resources', 'app.asar');
+    if (fs.existsSync(exe) && fs.existsSync(asar)) {
+      return {
+        mode: 'electron-node',
+        exe,
+        cliJs: path.join(asar, 'dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js'),
+      };
+    }
+    const cmd = path.join(dir, 'resources', 'runtime', 'cli', 'bin', 'dsh.cmd');
+    if (fs.existsSync(cmd)) return { mode: 'cmd', cmd };
+  }
+  return { mode: 'cmd', cmd: 'dsh' };
+}
+
+function parseArgs(argv) {
+  const opts = {
+    mission: '',
+    missionTitle: '',
+    missionGoal: '',
+    worker: '',
+    workerLabel: '',
+    title: '',
+    phase: '',
+    task: '',
+    profile: 'web',
+    provider: '',
+    model: 'gpt-6.2-sol',
+    reasoningEffort: 'high',
+    permissionMode: 'read-only',
+    approvalPolicy: 'never',
+    sessionId: '',
+    cwd: process.cwd(),
+    patch: DEFAULT_BASE_PATCH,
+    dataDir: '',
+    prompt: '',
+    promptFile: '',
+    jsonOut: false,
+    mockCommand: '',
+  };
+
+  const positional = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    const next = () => (i + 1 < argv.length ? argv[++i] : '');
+    if (arg === '--mission') opts.mission = next();
+    else if (arg === '--mission-title') opts.missionTitle = next();
+    else if (arg === '--mission-goal') opts.missionGoal = next();
+    else if (arg === '--worker') opts.worker = next();
+    else if (arg === '--worker-label') opts.workerLabel = next();
+    else if (arg === '--title') opts.title = next();
+    else if (arg === '--phase') opts.phase = next();
+    else if (arg === '--task') opts.task = next();
+    else if (arg === '--profile') opts.profile = next();
+    else if (arg === '--provider') opts.provider = next();
+    else if (arg === '--model') opts.model = next();
+    else if (arg === '--reasoning-effort') opts.reasoningEffort = next();
+    else if (arg === '--permission-mode') opts.permissionMode = next();
+    else if (arg === '--approval-policy') opts.approvalPolicy = next();
+    else if (arg === '--session-id') opts.sessionId = next();
+    else if (arg === '--cwd') opts.cwd = next();
+    else if (arg === '--patch') opts.patch = next();
+    else if (arg === '--data-dir') opts.dataDir = next();
+    else if (arg === '--prompt') opts.prompt = next();
+    else if (arg === '--prompt-file') opts.promptFile = next();
+    else if (arg === '--json') opts.jsonOut = true;
+    else if (arg === '--mock-script') opts.mockCommand = next();
+    else positional.push(arg);
+  }
+
+  if (!opts.prompt && positional.length > 0) {
+    opts.prompt = positional.join(' ');
+  }
+  return opts;
+}
+
+function truncateText(text, maxLen = 280) {
+  const s = String(text ?? '').trim();
+  if (s.length <= maxLen) return s;
+  return s.slice(0, maxLen) + '…';
+}
+
+function formatHHMMSS(date = new Date()) {
+  return date.toTimeString().slice(0, 8);
+}
+
+function pushRecentEvent(run, eventItem) {
+  const list = Array.isArray(run.recentEvents) ? run.recentEvents : [];
+  list.push(eventItem);
+  run.recentEvents = list.slice(-16);
+}
+
+function setTaskStatusInPhases(phases, phaseId, taskId, status, runId) {
+  if (!Array.isArray(phases) || (!phaseId && !taskId)) return;
+  for (const phase of phases) {
+    if (phaseId && phase.id !== phaseId) continue;
+    if (taskId && Array.isArray(phase.tasks)) {
+      const target = phase.tasks.find((t) => t.id === taskId);
+      if (target) {
+        target.status = status;
+        if (runId) target.runId = runId;
+      }
+      const allDone = phase.tasks.length > 0 && phase.tasks.every((t) => t.status === 'done');
+      const anyActive = phase.tasks.some((t) => t.status === 'in_progress');
+      const anyBlocked = phase.tasks.some((t) => t.status === 'blocked');
+      if (allDone) phase.status = 'done';
+      else if (anyBlocked) phase.status = 'blocked';
+      else if (anyActive) phase.status = 'in_progress';
+    } else if (phaseId && phase.id === phaseId && status) {
+      phase.status = status;
+    }
+  }
+}
+
+async function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  if (opts.promptFile) {
+    opts.prompt = fs.readFileSync(path.resolve(opts.promptFile), 'utf8');
+  }
+  if (!opts.prompt || !opts.prompt.trim()) {
+    console.error('Error: Must provide --prompt, --prompt-file, or positional prompt text.');
+    process.exit(2);
+  }
+
+  const dataDir = resolveDataDir(opts.dataDir);
+  let missionId = opts.mission
+    ? sanitizeMissionId(opts.mission)
+    : resolveActiveMissionId(dataDir, '');
+  if (!missionId) {
+    missionId = sanitizeMissionId('');
+  }
+
+  const workerId = sanitizeWorkerId(opts.worker || 'default');
+  const workerLabel = opts.workerLabel
+    ? opts.workerLabel.trim()
+    : workerId === 'default'
+      ? 'DSH'
+      : `@${workerId}`;
+
+  // Ensure mission exists and remember as active mission
+  readMissionState(dataDir, missionId);
+  const runId = `run-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const taskTitle = opts.title || truncateText(opts.prompt.replace(/\s+/g, ' '), 44);
+  const startedAt = new Date().toISOString();
+  const startedMs = Date.now();
+  const effectiveSessionId = opts.sessionId || '';
+  const modelDisplay = opts.model || 'gpt-6.2-sol';
+
+  writePrefs(dataDir, { activeMissionId: missionId });
+
+  // Build optional override patch when provider/model/reasoningEffort differ from base
+  let overridePatchPath = '';
+  const needOverride =
+    Boolean(opts.provider) ||
+    modelDisplay !== 'gpt-6.2-sol' ||
+    (opts.reasoningEffort && opts.reasoningEffort !== 'high');
+
+  if (needOverride && !opts.mockCommand) {
+    overridePatchPath = path.join(os.tmpdir(), `dsh-bridge-override-${process.pid}-${Date.now()}.yml`);
+    const yaml = [
+      '- id: agent-default-model',
+      '  name: "@deepseek-ai/dsh-agent-default-model"',
+      '  config:',
+      `    provider: ${opts.provider || 'chatgpt-siwc'}`,
+      `    model: ${modelDisplay}`,
+      `    reasoningEffort: ${opts.reasoningEffort || 'high'}`,
+      '',
+    ].join('\n');
+    fs.writeFileSync(overridePatchPath, yaml, 'utf8');
+  }
+
+  // 1) Initial state transition: isolated per-worker file + mission phase link
+  const runRecord = {
+    runId,
+    workerId,
+    workerLabel,
+    title: taskTitle,
+    phaseId: opts.phase || '',
+    taskId: opts.task || '',
+    status: 'running',
+    profile: opts.profile,
+    model: modelDisplay,
+    reasoningEffort: opts.reasoningEffort || 'high',
+    permissionMode: opts.permissionMode,
+    sessionId: effectiveSessionId,
+    startedAt,
+    endedAt: null,
+    durationMs: 0,
+    turn: 0,
+    step: 0,
+    toolCount: 0,
+    currentAction: '正在启动 DSH 会话…',
+    liveStreamText: '',
+    recentEvents: [
+      { time: formatHHMMSS(), kind: 'status', label: '🚀 接收 Antigravity 派发任务', status: 'running' },
+    ],
+    usage: { inputTokens: 0, outputTokens: 0, reasoningTokens: 0, cacheReadTokens: 0, totalTokens: 0 },
+    promptPreview: truncateText(opts.prompt, 240),
+    replyPreview: '',
+    exitCode: null,
+    error: null,
+  };
+
+  updateWorkerState(dataDir, missionId, workerId, (w) => {
+    const now = new Date().toISOString();
+    w.label = workerLabel;
+    w.profile = opts.profile;
+    w.provider = opts.provider || w.provider || 'chatgpt-siwc';
+    w.model = modelDisplay;
+    w.reasoningEffort = opts.reasoningEffort || 'high';
+    w.sessionId = effectiveSessionId || w.sessionId || '';
+    w.status = 'booting';
+    w.activity = `正在启动 DSH 会话（${opts.permissionMode}）…`;
+    w.currentTool = '';
+    w.turn = 0;
+    w.step = 0;
+    w.updatedAt = now;
+    w.runs = [runRecord, ...(Array.isArray(w.runs) ? w.runs : [])].slice(0, 25);
+    return w;
+  });
+
+  updateMissionState(dataDir, missionId, (st) => {
+    if (opts.missionTitle) st.title = opts.missionTitle;
+    if (opts.missionGoal) st.goal = opts.missionGoal;
+    const now = new Date().toISOString();
+    st.agents.antigravity = {
+      ...st.agents.antigravity,
+      status: 'waiting',
+      activity: `已派发给 ${workerLabel}：${taskTitle}`,
+      updatedAt: now,
+    };
+    st.link = {
+      direction: 'to_dsh',
+      label: `派发任务给 ${workerLabel}`,
+    };
+    setTaskStatusInPhases(st.phases, opts.phase, opts.task, 'in_progress', runId);
+    return st;
+  });
+
+  // Record Antigravity's outgoing delegation prompt immediately into transcript
+  appendTranscript(dataDir, missionId, {
+    runId,
+    workerId,
+    workerLabel,
+    role: 'antigravity',
+    kind: 'prompt',
+    title: taskTitle,
+    text: opts.prompt,
+    meta: {
+      workerId,
+      workerLabel,
+      profile: opts.profile,
+      model: modelDisplay,
+      reasoningEffort: opts.reasoningEffort,
+      permissionMode: opts.permissionMode,
+      phaseId: opts.phase || '',
+      taskId: opts.task || '',
+      sessionId: effectiveSessionId || '',
+    },
+  });
+
+  // 2) Spawn DSH headless CLI (prefer direct Electron-as-Node to avoid cmd.exe quoting issues)
+  let child;
+  if (opts.mockCommand) {
+    child = spawn(process.execPath, [path.resolve(opts.mockCommand)], {
+      cwd: opts.cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+  } else {
+    const cliArgs = [
+      '--profile',
+      opts.profile,
+      '--patch',
+      opts.patch,
+    ];
+    if (overridePatchPath) {
+      cliArgs.push('--patch', overridePatchPath);
+    }
+    cliArgs.push(
+      '--permission-mode',
+      opts.permissionMode,
+      '--approval-policy',
+      opts.approvalPolicy,
+      '--json'
+    );
+    if (effectiveSessionId) {
+      cliArgs.push('--session-id', effectiveSessionId);
+    }
+    cliArgs.push(opts.prompt);
+
+    const runtime = resolveDshRuntime();
+    if (runtime.mode === 'electron-node') {
+      child = spawn(
+        runtime.exe,
+        ['--expose-internals', runtime.cliJs, ...cliArgs],
+        {
+          cwd: opts.cwd,
+          env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+        }
+      );
+    } else if (/\.(cmd|bat)$/i.test(runtime.cmd)) {
+      const parentInstall = path.resolve(path.dirname(runtime.cmd), '..', '..', '..', '..');
+      const siblingExe = path.join(parentInstall, 'DeepSeek Harness.exe');
+      const siblingAsar = path.join(parentInstall, 'resources', 'app.asar');
+      if (fs.existsSync(siblingExe) && fs.existsSync(siblingAsar)) {
+        child = spawn(
+          siblingExe,
+          [
+            '--expose-internals',
+            path.join(siblingAsar, 'dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js'),
+            ...cliArgs,
+          ],
+          {
+            cwd: opts.cwd,
+            env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+            stdio: ['ignore', 'pipe', 'pipe'],
+            windowsHide: true,
+          }
+        );
+      } else {
+        throw new Error(
+          `Refusing to invoke Windows batch wrapper (${runtime.cmd}) via shell. Set DSH_INSTALL_DIR or point DSH_CMD to a direct executable.`
+        );
+      }
+    } else {
+      child = spawn(runtime.cmd, cliArgs, {
+        cwd: opts.cwd,
+        shell: false,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+    }
+  }
+
+  let parsedSessionId = effectiveSessionId;
+  let finalText = null;
+  const textChunks = [];
+  let eventCount = 0;
+  const activeToolMap = new Map();
+  const stderrLines = [];
+
+  const rlErr = readline.createInterface({ input: child.stderr });
+  rlErr.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    // Filter out benign web-only plugin warnings
+    if (trimmed.includes('did not activate')) return;
+    stderrLines.push(trimmed);
+  });
+
+  const mutateRun = (fn) => {
+    updateWorkerState(dataDir, missionId, workerId, (w) => {
+      const run = (w.runs || []).find((r) => r.runId === runId);
+      if (run) {
+        run.durationMs = Date.now() - startedMs;
+        fn(w, run);
+      }
+      return w;
+    });
+  };
+
+  const rlOut = readline.createInterface({ input: child.stdout });
+  rlOut.on('line', (rawLine) => {
+    const trimmed = rawLine.trim();
+    if (!trimmed || !trimmed.startsWith('{')) return;
+    let evt;
+    try {
+      evt = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+
+    eventCount += 1;
+    const nowIso = new Date().toISOString();
+    const hhmmss = formatHHMMSS();
+
+    if (evt.sessionId && typeof evt.sessionId === 'string') {
+      parsedSessionId = evt.sessionId;
+    }
+
+    if (evt.type === 'session') {
+      mutateRun((w, run) => {
+        run.sessionId = parsedSessionId;
+        run.currentAction = '会话已建立，等待模型思考…';
+        pushRecentEvent(run, {
+          time: hhmmss,
+          kind: 'session',
+          label: `🔗 会话就绪 (${parsedSessionId.slice(0, 16)}…)`,
+          status: 'completed',
+        });
+        w.sessionId = parsedSessionId;
+        w.status = 'thinking';
+        w.activity = '会话已建立，开始分析任务…';
+        w.updatedAt = nowIso;
+      });
+      return;
+    }
+
+    if (evt.type === 'status') {
+      const phase = evt.phase || '';
+      mutateRun((w, run) => {
+        if (typeof evt.turn === 'number') {
+          run.turn = evt.turn;
+          w.turn = evt.turn;
+        }
+        if (typeof evt.step === 'number') {
+          run.step = evt.step;
+          w.step = evt.step;
+        }
+        if (phase === 'step_start') {
+          w.status = 'thinking';
+          w.currentTool = '';
+          w.activity = `第 ${run.turn || 1} 轮 · 步骤 ${run.step || 1} 推理中…`;
+          w.updatedAt = nowIso;
+          run.currentAction = `💭 步骤 ${run.step || 1} 推理中…`;
+        } else if (phase === 'step_end' && evt.usage) {
+          const u = evt.usage;
+          run.usage = {
+            inputTokens: Number(u.inputTokens || 0),
+            outputTokens: Number(u.outputTokens || 0),
+            reasoningTokens: Number(u.reasoningTokens || 0),
+            cacheReadTokens: Number(u.cacheReadTokens || 0),
+            totalTokens: Number(u.totalTokens || 0),
+          };
+        }
+      });
+      return;
+    }
+
+    if (evt.type === 'thinking') {
+      const thought = typeof evt.text === 'string' ? evt.text.trim() : '';
+      if (thought) {
+        appendTranscript(dataDir, missionId, {
+          runId,
+          workerId,
+          workerLabel,
+          role: 'dsh',
+          kind: 'thinking',
+          text: thought,
+        });
+      }
+      mutateRun((w, run) => {
+        w.status = 'thinking';
+        w.currentTool = '';
+        w.activity = thought ? truncateText(thought, 48) : '深度推理中…';
+        w.updatedAt = nowIso;
+        run.currentAction = thought ? `💭 ${truncateText(thought, 54)}` : '💭 深度推理中…';
+      });
+      return;
+    }
+
+    if (evt.type === 'tool_call') {
+      const toolName = String(evt.tool || 'tool');
+      const callId = String(evt.callId || `call-${eventCount}`);
+      const actionLabel = formatToolAction(toolName, evt.input);
+      activeToolMap.set(callId, { tool: toolName, actionLabel });
+
+      appendTranscript(dataDir, missionId, {
+        runId,
+        workerId,
+        workerLabel,
+        role: 'dsh',
+        kind: 'tool_call',
+        callId,
+        tool: toolName,
+        summary: actionLabel,
+        input: evt.input || {},
+      });
+
+      mutateRun((w, run) => {
+        run.toolCount = (run.toolCount || 0) + 1;
+        run.currentAction = `🔧 ${actionLabel}`;
+        pushRecentEvent(run, {
+          time: hhmmss,
+          kind: 'tool_call',
+          callId,
+          label: `🔧 ${actionLabel}`,
+          status: 'running',
+        });
+        w.status = 'tool';
+        w.currentTool = toolName;
+        w.activity = actionLabel;
+        w.updatedAt = nowIso;
+      });
+      return;
+    }
+
+    if (evt.type === 'tool_result') {
+      const callId = String(evt.callId || '');
+      const meta = activeToolMap.get(callId) || { tool: 'tool', actionLabel: '工具执行' };
+      const resStatus = evt.status || 'completed';
+      const resultStr =
+        typeof evt.result === 'string'
+          ? evt.result
+          : JSON.stringify(evt.result ?? '');
+
+      appendTranscript(dataDir, missionId, {
+        runId,
+        workerId,
+        workerLabel,
+        role: 'dsh',
+        kind: 'tool_result',
+        callId,
+        tool: meta.tool,
+        summary: meta.actionLabel,
+        status: resStatus,
+        preview: truncateText(resultStr, 600),
+      });
+
+      mutateRun((w, run) => {
+        if (Array.isArray(run.recentEvents)) {
+          const item = [...run.recentEvents].reverse().find((e) => e.callId === callId);
+          if (item) {
+            item.status = resStatus === 'completed' ? 'completed' : 'error';
+          }
+        }
+        run.currentAction =
+          resStatus === 'completed'
+            ? `✅ 完成：${meta.actionLabel}`
+            : `⚠️ 工具异常：${meta.actionLabel}`;
+        w.status = 'thinking';
+        w.currentTool = '';
+        w.activity = `已${meta.actionLabel}，整理下一步…`;
+        w.updatedAt = nowIso;
+      });
+      return;
+    }
+
+    if (evt.type === 'text' && typeof evt.text === 'string') {
+      textChunks.push(evt.text);
+      const joined = textChunks.join('');
+      mutateRun((w, run) => {
+        run.liveStreamText = truncateText(joined, 1200);
+        run.replyPreview = truncateText(joined, 260);
+        run.currentAction = '✍️ 正在生成回复…';
+        w.status = 'responding';
+        w.currentTool = '';
+        w.activity = '正在向 Antigravity 回传结果…';
+        w.updatedAt = nowIso;
+      });
+      return;
+    }
+
+    if (evt.type === 'final') {
+      if (typeof evt.text === 'string') {
+        finalText = evt.text;
+      }
+      return;
+    }
+
+    if (evt.type === 'error') {
+      const errMsg = evt.message || evt.error || JSON.stringify(evt);
+      stderrLines.push(String(errMsg));
+    }
+  });
+
+  const exitCode = await new Promise((resolve) => {
+    child.on('close', (code) => resolve(code ?? 1));
+    child.on('error', (err) => {
+      stderrLines.push(String(err.message || err));
+      resolve(1);
+    });
+  });
+
+  if (overridePatchPath && fs.existsSync(overridePatchPath)) {
+    try {
+      fs.unlinkSync(overridePatchPath);
+    } catch {
+      // ignore
+    }
+  }
+
+  const replyText = finalText !== null ? finalText : textChunks.join('');
+  const durationMs = Date.now() - startedMs;
+  const ok = exitCode === 0 && Boolean(replyText && replyText.trim());
+  const errDetail = ok
+    ? null
+    : stderrLines.join('\n') || `DSH 进程异常退出（exitCode=${exitCode}）`;
+
+  if (ok) {
+    appendTranscript(dataDir, missionId, {
+      runId,
+      workerId,
+      workerLabel,
+      role: 'dsh',
+      kind: 'reply',
+      title: taskTitle,
+      text: replyText,
+      meta: {
+        workerId,
+        workerLabel,
+        model: modelDisplay,
+        sessionId: parsedSessionId,
+        durationMs,
+        exitCode,
+      },
+    });
+  } else {
+    appendTranscript(dataDir, missionId, {
+      runId,
+      workerId,
+      workerLabel,
+      role: 'system',
+      kind: 'error',
+      title: `${workerLabel} 执行失败 (${exitCode})`,
+      text: errDetail,
+    });
+  }
+
+  // Finalize per-worker state atomically
+  updateWorkerState(dataDir, missionId, workerId, (w) => {
+    const now = new Date().toISOString();
+    const run = (w.runs || []).find((r) => r.runId === runId);
+    if (run) {
+      run.status = ok ? 'done' : 'error';
+      run.endedAt = now;
+      run.durationMs = durationMs;
+      run.exitCode = exitCode;
+      run.sessionId = parsedSessionId || run.sessionId;
+      run.replyPreview = truncateText(replyText, 280);
+      run.liveStreamText = '';
+      run.error = errDetail;
+      run.currentAction = ok
+        ? `✅ 已交付（耗时 ${(durationMs / 1000).toFixed(1)}s）`
+        : `❌ 执行失败（退出码 ${exitCode}）`;
+      pushRecentEvent(run, {
+        time: formatHHMMSS(),
+        kind: ok ? 'done' : 'error',
+        label: ok ? '✅ 已向 Antigravity 交付回复' : `❌ 异常退出 (${exitCode})`,
+        status: ok ? 'completed' : 'error',
+      });
+    }
+    w.sessionId = parsedSessionId || w.sessionId;
+    w.status = ok ? 'done' : 'error';
+    w.currentTool = '';
+    w.activity = ok
+      ? `已交付「${truncateText(taskTitle, 24)}」，等待下一指令`
+      : truncateText(errDetail, 56);
+    w.updatedAt = now;
+    return w;
+  });
+
+  // Update mission-level state (if other workers are still running, keep waiting)
+  const remainingActive = listWorkers(dataDir, missionId).filter((w) =>
+    ['booting', 'thinking', 'tool', 'responding'].includes(w.status)
+  );
+  updateMissionState(dataDir, missionId, (st) => {
+    const now = new Date().toISOString();
+    if (remainingActive.length === 0) {
+      st.agents.antigravity = {
+        ...st.agents.antigravity,
+        status: ok ? 'reviewing' : 'working',
+        activity: ok
+          ? `收到 ${workerLabel} 交付，正在核查与验收…`
+          : `${workerLabel} 调用异常，准备排查或重试`,
+        updatedAt: now,
+      };
+      st.link = {
+        direction: ok ? 'to_agy' : 'error',
+        label: ok ? '交付完成 · 等待 Antigravity 验收' : '调用出错',
+      };
+    } else {
+      st.agents.antigravity = {
+        ...st.agents.antigravity,
+        activity: `${workerLabel} 已交付，其余 ${remainingActive.length} 路仍在运行…`,
+        updatedAt: now,
+      };
+    }
+    if (!ok) {
+      setTaskStatusInPhases(st.phases, opts.phase, opts.task, 'blocked', runId);
+    }
+    return st;
+  });
+
+  if (opts.jsonOut) {
+    process.stdout.write(
+      JSON.stringify({
+        ok,
+        missionId,
+        workerId,
+        workerLabel,
+        runId,
+        sessionId: parsedSessionId,
+        exitCode,
+        durationMs,
+        events: eventCount,
+        text: replyText,
+        error: errDetail,
+      }) + '\n'
+    );
+  } else {
+    if (ok) {
+      process.stdout.write(`[missionId] ${missionId}\n[workerId] ${workerId}\n[runId] ${runId}\n[sessionId] ${parsedSessionId}\n\n${replyText}\n`);
+    } else {
+      process.stderr.write(`${errDetail}\n`);
+    }
+  }
+
+  process.exit(ok ? 0 : exitCode || 1);
+}
+
+main().catch((err) => {
+  console.error('DSH bridge runner fatal error:', err);
+  process.exit(1);
+});

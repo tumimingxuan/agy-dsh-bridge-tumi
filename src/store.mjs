@@ -1,0 +1,555 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+export const ROOT_DIR = path.resolve(__dirname, '..');
+
+export function resolveDataDir(overrideDir) {
+  return path.resolve(
+    overrideDir ||
+      process.env.DSH_BRIDGE_DATA_DIR ||
+      path.join(ROOT_DIR, 'data')
+  );
+}
+
+export function isSafeMissionId(id) {
+  if (typeof id !== 'string' || !id.trim()) return false;
+  if (id.startsWith('.') || id.includes('..') || id.includes('/') || id.includes('\\')) {
+    return false;
+  }
+  return /^[A-Za-z0-9._-]+$/.test(id);
+}
+
+export function sanitizeMissionId(raw) {
+  const cleaned = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  if (cleaned) return cleaned;
+  const now = new Date();
+  const stamp = [
+    now.getFullYear(),
+    String(now.getMonth() + 1).padStart(2, '0'),
+    String(now.getDate()).padStart(2, '0'),
+    '-',
+    String(now.getHours()).padStart(2, '0'),
+    String(now.getMinutes()).padStart(2, '0'),
+  ].join('');
+  return `mission-${stamp}`;
+}
+
+function missionsRoot(dataDir) {
+  return path.join(dataDir, 'missions');
+}
+
+function prefsPath(dataDir) {
+  return path.join(dataDir, 'prefs.json');
+}
+
+export function missionDir(dataDir, missionId) {
+  if (!isSafeMissionId(missionId)) {
+    throw new Error(`Invalid missionId: ${missionId}`);
+  }
+  const root = path.resolve(missionsRoot(dataDir));
+  const dir = path.resolve(root, missionId);
+  if (!dir.startsWith(root + path.sep)) {
+    throw new Error('Path traversal blocked');
+  }
+  return dir;
+}
+
+export function atomicWriteJson(filePath, obj) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(obj, null, 2), 'utf8');
+  try {
+    fs.renameSync(tmpPath, filePath);
+  } catch {
+    // Fallback on Windows if reader briefly locks target file
+    fs.writeFileSync(filePath, JSON.stringify(obj, null, 2), 'utf8');
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+  }
+}
+
+export function readJsonSafe(filePath, fallback = null) {
+  try {
+    if (!fs.existsSync(filePath)) return fallback;
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return fallback;
+  }
+}
+
+export function readPrefs(dataDir) {
+  return readJsonSafe(prefsPath(dataDir), {}) || {};
+}
+
+export function writePrefs(dataDir, patch) {
+  const next = { ...readPrefs(dataDir), ...patch };
+  atomicWriteJson(prefsPath(dataDir), next);
+  return next;
+}
+
+export function createDefaultState(missionId, overrides = {}) {
+  const now = new Date().toISOString();
+  return {
+    missionId,
+    title: overrides.title || missionId,
+    goal: overrides.goal || 'Antigravity 与 DSH 模型协同执行任务',
+    createdAt: now,
+    updatedAt: now,
+    agents: {
+      antigravity: {
+        name: 'Antigravity',
+        role: '主控协调者',
+        model: 'Gemini',
+        status: 'idle',
+        activity: '待命中，准备规划或派发任务',
+        updatedAt: now,
+      },
+      dsh: {
+        name: 'DSH',
+        role: '远程执行者',
+        profile: 'web',
+        provider: 'chatgpt-siwc',
+        model: 'gpt-6.2-sol',
+        reasoningEffort: 'high',
+        sessionId: '',
+        status: 'idle',
+        activity: '休眠待命，等待接收任务',
+        currentTool: '',
+        turn: 0,
+        step: 0,
+        updatedAt: now,
+      },
+    },
+    link: {
+      direction: 'idle',
+      label: '通道就绪',
+    },
+    phases: [],
+    runs: [],
+    ...overrides,
+  };
+}
+
+export function sanitizeWorkerId(raw) {
+  const cleaned = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^@+/, '')
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+  return cleaned || 'default';
+}
+
+export function workersDir(dataDir, missionId) {
+  return path.join(missionDir(dataDir, missionId), 'workers');
+}
+
+export function workerFilePath(dataDir, missionId, workerId) {
+  const safeId = sanitizeWorkerId(workerId);
+  return path.join(workersDir(dataDir, missionId), `${safeId}.json`);
+}
+
+export function createDefaultWorker(workerId, overrides = {}) {
+  const safeId = sanitizeWorkerId(workerId);
+  const now = new Date().toISOString();
+  return {
+    workerId: safeId,
+    label: overrides.label || (safeId === 'default' ? 'DSH' : `@${safeId}`),
+    profile: 'web',
+    provider: 'chatgpt-siwc',
+    model: 'gpt-6.2-sol',
+    reasoningEffort: 'high',
+    sessionId: '',
+    status: 'idle',
+    activity: '等待接收派发任务',
+    currentTool: '',
+    turn: 0,
+    step: 0,
+    createdAt: now,
+    updatedAt: now,
+    runs: [],
+    ...overrides,
+  };
+}
+
+export function readWorkerState(dataDir, missionId, workerId) {
+  const safeId = sanitizeWorkerId(workerId);
+  const fp = workerFilePath(dataDir, missionId, safeId);
+  const existing = readJsonSafe(fp, null);
+  const base = createDefaultWorker(safeId);
+  if (!existing) return base;
+  return {
+    ...base,
+    ...existing,
+    workerId: safeId,
+    runs: Array.isArray(existing.runs) ? existing.runs : [],
+  };
+}
+
+export function writeWorkerState(dataDir, missionId, workerId, state) {
+  const safeId = sanitizeWorkerId(workerId);
+  const fp = workerFilePath(dataDir, missionId, safeId);
+  const next = {
+    ...state,
+    workerId: safeId,
+    updatedAt: new Date().toISOString(),
+  };
+  atomicWriteJson(fp, next);
+  return next;
+}
+
+export function updateWorkerState(dataDir, missionId, workerId, updater) {
+  const current = readWorkerState(dataDir, missionId, workerId);
+  const updated = updater(current) || current;
+  return writeWorkerState(dataDir, missionId, workerId, updated);
+}
+
+export function listWorkers(dataDir, missionId) {
+  const dir = workersDir(dataDir, missionId);
+  if (!fs.existsSync(dir)) return [];
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  const workers = [];
+  for (const e of entries) {
+    if (!e.isFile() || !e.name.endsWith('.json')) continue;
+    const raw = readJsonSafe(path.join(dir, e.name), null);
+    if (!raw) continue;
+    const id = sanitizeWorkerId(raw.workerId || e.name.replace(/\.json$/, ''));
+    workers.push({ ...createDefaultWorker(id), ...raw, workerId: id, runs: Array.isArray(raw.runs) ? raw.runs : [] });
+  }
+  workers.sort((a, b) => (Date.parse(a.createdAt || 0) || 0) - (Date.parse(b.createdAt || 0) || 0));
+  return workers;
+}
+
+export function readMissionState(dataDir, missionId) {
+  const dir = missionDir(dataDir, missionId);
+  const stateFile = path.join(dir, 'state.json');
+  const existing = readJsonSafe(stateFile, null);
+  const base = createDefaultState(missionId);
+  const merged = existing
+    ? {
+        ...base,
+        ...existing,
+        agents: {
+          antigravity: { ...base.agents.antigravity, ...(existing.agents?.antigravity || {}) },
+          dsh: { ...base.agents.dsh, ...(existing.agents?.dsh || {}) },
+        },
+        link: { ...base.link, ...(existing.link || {}) },
+        phases: Array.isArray(existing.phases) ? existing.phases : [],
+        runs: Array.isArray(existing.runs) ? existing.runs : [],
+      }
+    : base;
+
+  // Merge per-worker isolated state files (zero write-contention under parallel DSH runs)
+  const workerFiles = listWorkers(dataDir, missionId);
+  if (workerFiles.length > 0) {
+    const runMap = new Map();
+    for (const r of merged.runs) {
+      if (r && r.runId) runMap.set(r.runId, r);
+    }
+    for (const w of workerFiles) {
+      for (const r of w.runs || []) {
+        if (r && r.runId) {
+          runMap.set(r.runId, {
+            workerId: w.workerId,
+            workerLabel: w.label,
+            ...r,
+          });
+        }
+      }
+    }
+    const allRuns = [...runMap.values()];
+    allRuns.sort((a, b) => {
+      const aRun = a.status === 'running' ? 1 : 0;
+      const bRun = b.status === 'running' ? 1 : 0;
+      if (aRun !== bRun) return bRun - aRun;
+      return (Date.parse(b.startedAt || 0) || 0) - (Date.parse(a.startedAt || 0) || 0);
+    });
+    merged.runs = allRuns.slice(0, 60);
+
+    merged.workers = workerFiles.map((w) => {
+      const wRuns = w.runs || [];
+      return {
+        workerId: w.workerId,
+        label: w.label,
+        profile: w.profile,
+        provider: w.provider,
+        model: w.model,
+        reasoningEffort: w.reasoningEffort,
+        sessionId: w.sessionId,
+        status: w.status,
+        activity: w.activity,
+        currentTool: w.currentTool,
+        turn: w.turn,
+        step: w.step,
+        createdAt: w.createdAt,
+        updatedAt: w.updatedAt,
+        activeRuns: wRuns.filter((r) => r.status === 'running').length,
+        totalRuns: wRuns.length,
+      };
+    });
+
+    const activeWorkers = merged.workers.filter((w) =>
+      ['booting', 'thinking', 'tool', 'responding'].includes(w.status)
+    );
+    const errorWorkers = merged.workers.filter((w) => w.status === 'error');
+    const doneWorkers = merged.workers.filter((w) => w.status === 'done');
+
+    if (merged.workers.length === 1) {
+      const only = merged.workers[0];
+      merged.agents.dsh = {
+        ...merged.agents.dsh,
+        name: only.label || 'DSH',
+        profile: only.profile,
+        provider: only.provider,
+        model: only.model,
+        reasoningEffort: only.reasoningEffort,
+        sessionId: only.sessionId || merged.agents.dsh.sessionId,
+        status: only.status,
+        activity: only.activity,
+        currentTool: only.currentTool,
+        turn: only.turn,
+        step: only.step,
+        updatedAt: only.updatedAt,
+      };
+      if (activeWorkers.length > 0) {
+        merged.link = { direction: 'active', label: `DSH 正在${only.activity || '执行'}`.slice(0, 32) };
+      } else if (errorWorkers.length > 0) {
+        merged.link = { direction: 'error', label: '调用出错' };
+      }
+    } else {
+      // Multi-worker aggregate summary
+      const latestUpdated = merged.workers.reduce(
+        (acc, w) => ((Date.parse(w.updatedAt || 0) || 0) > (Date.parse(acc.updatedAt || 0) || 0) ? w : acc),
+        merged.workers[0]
+      );
+      merged.agents.dsh = {
+        ...merged.agents.dsh,
+        name: 'DSH',
+        model: latestUpdated.model,
+        sessionId: latestUpdated.sessionId || merged.agents.dsh.sessionId,
+        status:
+          activeWorkers.length > 0
+            ? activeWorkers[0].status
+            : errorWorkers.length > 0
+              ? 'error'
+              : doneWorkers.length > 0
+                ? 'done'
+                : 'idle',
+        activity:
+          activeWorkers.length > 0
+            ? `${activeWorkers.length}/${merged.workers.length} 个会话并行执行中`
+            : errorWorkers.length > 0
+              ? `${errorWorkers.length} 个会话异常`
+              : `${merged.workers.length} 个会话待命中`,
+        updatedAt: latestUpdated.updatedAt,
+      };
+      if (activeWorkers.length > 0) {
+        merged.link = {
+          direction: 'active',
+          label: `⚡ ${activeWorkers.length}/${merged.workers.length} 并行中`,
+        };
+      } else if (errorWorkers.length > 0) {
+        merged.link = { direction: 'error', label: `${errorWorkers.length} 路异常` };
+      } else if (doneWorkers.length === merged.workers.length) {
+        merged.link = { direction: 'idle', label: `${merged.workers.length} 路已交付` };
+      }
+    }
+  } else {
+    merged.workers = [];
+  }
+
+  return merged;
+}
+
+export function writeMissionState(dataDir, missionId, state) {
+  const dir = missionDir(dataDir, missionId);
+  const stateFile = path.join(dir, 'state.json');
+  const next = {
+    ...state,
+    missionId,
+    updatedAt: new Date().toISOString(),
+  };
+  atomicWriteJson(stateFile, next);
+  return next;
+}
+
+export function updateMissionState(dataDir, missionId, updater) {
+  const current = readMissionState(dataDir, missionId);
+  const updated = updater(current) || current;
+  return writeMissionState(dataDir, missionId, updated);
+}
+
+export function appendTranscript(dataDir, missionId, entry) {
+  const dir = missionDir(dataDir, missionId);
+  fs.mkdirSync(dir, { recursive: true });
+  const filePath = path.join(dir, 'transcript.jsonl');
+  const record = {
+    id: entry.id || `msg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    time: entry.time || new Date().toISOString(),
+    ...entry,
+  };
+  fs.appendFileSync(filePath, JSON.stringify(record) + '\n', 'utf8');
+  return record;
+}
+
+export function readTranscriptIncremental(dataDir, missionId, sinceLine = 0) {
+  const dir = missionDir(dataDir, missionId);
+  const filePath = path.join(dir, 'transcript.jsonl');
+  if (!fs.existsSync(filePath)) {
+    return { total: 0, items: [] };
+  }
+  const raw = fs.readFileSync(filePath, 'utf8');
+  const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  const start = Math.max(0, Number.isFinite(sinceLine) ? Math.floor(sinceLine) : 0);
+  const slice = lines.slice(start);
+  const items = [];
+  for (let i = 0; i < slice.length; i++) {
+    try {
+      items.push({ index: start + i, ...JSON.parse(slice[i]) });
+    } catch {
+      items.push({
+        index: start + i,
+        id: `raw-${start + i}`,
+        role: 'system',
+        kind: 'note',
+        time: new Date().toISOString(),
+        text: slice[i],
+      });
+    }
+  }
+  return { total: lines.length, items };
+}
+
+export function computePlanStats(phases = []) {
+  let totalTasks = 0;
+  let doneTasks = 0;
+  let inProgressTasks = 0;
+  let blockedTasks = 0;
+  for (const phase of phases) {
+    const tasks = Array.isArray(phase.tasks) ? phase.tasks : [];
+    if (tasks.length === 0) {
+      totalTasks += 1;
+      if (phase.status === 'done') doneTasks += 1;
+      else if (phase.status === 'in_progress') inProgressTasks += 1;
+      else if (phase.status === 'blocked') blockedTasks += 1;
+    } else {
+      for (const task of tasks) {
+        totalTasks += 1;
+        if (task.status === 'done') doneTasks += 1;
+        else if (task.status === 'in_progress') inProgressTasks += 1;
+        else if (task.status === 'blocked') blockedTasks += 1;
+      }
+    }
+  }
+  const percent = totalTasks > 0 ? Math.round((doneTasks / totalTasks) * 100) : 0;
+  return { totalTasks, doneTasks, inProgressTasks, blockedTasks, percent };
+}
+
+export function listMissions(dataDir) {
+  const root = missionsRoot(dataDir);
+  if (!fs.existsSync(root)) return [];
+  const entries = fs.readdirSync(root, { withFileTypes: true });
+  const list = [];
+
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const id = entry.name;
+    if (!isSafeMissionId(id)) continue;
+
+    const stateFile = path.join(root, id, 'state.json');
+    const transcriptFile = path.join(root, id, 'transcript.jsonl');
+    const parsed = readMissionState(dataDir, id);
+    let mtime = 0;
+    try {
+      mtime = Math.max(
+        fs.existsSync(stateFile) ? fs.statSync(stateFile).mtimeMs : 0,
+        fs.existsSync(transcriptFile) ? fs.statSync(transcriptFile).mtimeMs : 0
+      );
+    } catch {
+      mtime = 0;
+    }
+
+    const stats = computePlanStats(parsed?.phases || []);
+    const activeRuns = Array.isArray(parsed?.runs)
+      ? parsed.runs.filter((r) => r.status === 'running').length
+      : 0;
+
+    list.push({
+      missionId: id,
+      title: parsed?.title || id,
+      goal: parsed?.goal || '',
+      updatedAt: parsed?.updatedAt || new Date(mtime || Date.now()).toISOString(),
+      updatedMs: parsed?.updatedAt ? Date.parse(parsed.updatedAt) || mtime : mtime,
+      dshStatus: parsed?.agents?.dsh?.status || 'idle',
+      agyStatus: parsed?.agents?.antigravity?.status || 'idle',
+      workerCount: Array.isArray(parsed?.workers) ? parsed.workers.length : 0,
+      activeRuns,
+      totalRuns: Array.isArray(parsed?.runs) ? parsed.runs.length : 0,
+      progressPercent: stats.percent,
+      doneTasks: stats.doneTasks,
+      totalTasks: stats.totalTasks,
+    });
+  }
+
+  list.sort((a, b) => b.updatedMs - a.updatedMs);
+  return list;
+}
+
+export function resolveActiveMissionId(dataDir, requestedId) {
+  const missions = listMissions(dataDir);
+  if (requestedId && isSafeMissionId(requestedId)) {
+    if (missions.some((m) => m.missionId === requestedId)) {
+      return requestedId;
+    }
+  }
+  const prefs = readPrefs(dataDir);
+  if (prefs.activeMissionId && missions.some((m) => m.missionId === prefs.activeMissionId)) {
+    return prefs.activeMissionId;
+  }
+  return missions.length > 0 ? missions[0].missionId : null;
+}
+
+export function formatToolAction(toolName, input) {
+  const name = String(toolName || 'tool').toLowerCase();
+  const obj = input && typeof input === 'object' ? input : {};
+  const filePath = obj.file_path || obj.path || obj.filePath || obj.target || '';
+  const baseName = filePath ? path.basename(String(filePath)) : '';
+  const query = obj.pattern || obj.query || obj.command || obj.cmd || '';
+
+  if (name.includes('todo')) {
+    return '更新内部待办';
+  }
+  if (name.includes('read') || name.includes('view')) {
+    return baseName ? `读取 ${baseName}` : '读取文件';
+  }
+  if (name.includes('write') || name.includes('create')) {
+    return baseName ? `写入 ${baseName}` : '写入文件';
+  }
+  if (name.includes('edit') || name.includes('patch') || name.includes('replace')) {
+    return baseName ? `修改 ${baseName}` : '编辑文件';
+  }
+  if (name.includes('grep') || name.includes('search') || name.includes('glob') || name.includes('find')) {
+    const q = String(query || baseName || '').slice(0, 32);
+    return q ? `搜索 ${q}` : '检索代码';
+  }
+  if (name.includes('pwsh') || name.includes('bash') || name.includes('shell') || name.includes('exec') || name.includes('cmd')) {
+    const cmd = String(query || '').replace(/\s+/g, ' ').trim().slice(0, 36);
+    return cmd ? `执行 ${cmd}` : '执行终端命令';
+  }
+  if (name.includes('web') || name.includes('fetch')) {
+    return '联网检索';
+  }
+  return baseName ? `${toolName}: ${baseName}` : `调用工具 ${toolName}`;
+}

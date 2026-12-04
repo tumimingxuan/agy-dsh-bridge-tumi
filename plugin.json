@@ -1,0 +1,12 @@
+{
+  "name": "dsh-bridge",
+  "displayName": "DSH 协同面板",
+  "version": "1.0.0",
+  "description": "Antigravity 与 DeepSeek Harness (DSH) 远程模型的 Swarm 风格可视化协同插件：实时观察总计划分段进度、双端动态像素头像状态、DSH 当前工作窗口，并支持点击展开反重力与 DSH 的完整对话与工具调用分栏。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 DSH 协同面板，查看当前任务进度和反重力与 DSH 的对话记录",
+    "用 DSH 里的模型审查当前代码，并在 DSH 协同面板实时展示进度",
+    "检查我当前的 ChatGPT 5 小时与每周剩余额度"
+  ]
+}

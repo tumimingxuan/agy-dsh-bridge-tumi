@@ -1,0 +1,629 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import {
+  CallToolRequestSchema,
+  ListResourcesRequestSchema,
+  ListToolsRequestSchema,
+  ReadResourceRequestSchema,
+} from '@modelcontextprotocol/sdk/types.js';
+import {
+  appendTranscript,
+  computePlanStats,
+  createDefaultState,
+  listMissions,
+  readMissionState,
+  readTranscriptIncremental,
+  resolveActiveMissionId,
+  resolveDataDir,
+  sanitizeMissionId,
+  updateMissionState,
+  writePrefs,
+} from './store.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT_DIR = path.resolve(__dirname, '..');
+
+function getArgValue(prefix) {
+  for (const arg of process.argv.slice(2)) {
+    if (arg.startsWith(prefix)) {
+      return arg.slice(prefix.length);
+    }
+  }
+  return '';
+}
+
+const DATA_DIR = resolveDataDir(getArgValue('--data_dir=') || process.env.DSH_BRIDGE_DATA_DIR);
+const APP_HTML_PATH = path.resolve(
+  getArgValue('--app_html=') || process.env.DSH_BRIDGE_APP_HTML || path.join(ROOT_DIR, 'dist', 'app.html')
+);
+const QUOTA_SCRIPT_PATH = path.resolve(
+  process.env.DSH_QUOTA_SCRIPT || path.join(ROOT_DIR, 'scripts', 'check-gpt-quota.mjs')
+);
+
+const APP_URI = 'ui://dsh-bridge/app.html';
+const APP_MIME = 'text/html;profile=mcp-app';
+
+let cachedQuota = null;
+let cachedQuotaAt = 0;
+
+function parseQuotaOutput(rawStdout) {
+  const result = {
+    ok: false,
+    profile: '',
+    planType: '',
+    windows: [],
+    updatedAt: new Date().toISOString(),
+    raw: '',
+  };
+  const profileMatch = rawStdout.match(/=== Profile:\s*(\S+)/);
+  if (profileMatch) result.profile = profileMatch[1];
+
+  const planMatch = rawStdout.match(/Plan=(\S+)/);
+  if (planMatch) result.planType = planMatch[1];
+
+  const winRegex = /\[([^\]]+)\]\s*已用\s*(\d+(?:\.\d+)?)%\s*\/\s*剩余\s*(\d+(?:\.\d+)?)%\s*\|\s*刷新时间:\s*([^\r\n]+)/g;
+  let m;
+  while ((m = winRegex.exec(rawStdout)) !== null) {
+    result.windows.push({
+      label: m[1].trim(),
+      usedPercent: Number(m[2]),
+      remainingPercent: Number(m[3]),
+      resetsAt: m[4].trim(),
+    });
+  }
+  result.ok = result.windows.length > 0;
+  return result;
+}
+
+function queryQuota(force = false) {
+  const now = Date.now();
+  if (!force && cachedQuota && now - cachedQuotaAt < 60_000) {
+    return Promise.resolve({ ...cachedQuota, cached: true });
+  }
+  if (!fs.existsSync(QUOTA_SCRIPT_PATH)) {
+    return Promise.resolve({
+      ok: false,
+      error: `未找到额度查询脚本：${QUOTA_SCRIPT_PATH}`,
+      windows: [],
+    });
+  }
+  return new Promise((resolve) => {
+    execFile(
+      process.execPath,
+      [QUOTA_SCRIPT_PATH],
+      { timeout: 15_000, windowsHide: true, maxBuffer: 512 * 1024 },
+      (err, stdout, stderr) => {
+        if (err && !stdout) {
+          resolve({
+            ok: false,
+            error: String(stderr || err.message || err).trim().slice(0, 200),
+            windows: [],
+          });
+          return;
+        }
+        const parsed = parseQuotaOutput(String(stdout || ''));
+        if (!parsed.ok) {
+          parsed.error = String(stderr || '未能解析额度信息').trim().slice(0, 200);
+        }
+        cachedQuota = parsed;
+        cachedQuotaAt = Date.now();
+        resolve({ ...parsed, cached: false });
+      }
+    );
+  });
+}
+
+function normalizePhases(phasesInput) {
+  if (!Array.isArray(phasesInput)) return [];
+  return phasesInput.map((p, idx) => {
+    const phaseOwner = typeof p.owner === 'string' && p.owner.trim() ? p.owner.trim() : 'both';
+    const tasks = Array.isArray(p.tasks)
+      ? p.tasks.map((t, tidx) => ({
+          id: String(t.id || `p${idx + 1}-t${tidx + 1}`),
+          title: String(t.title || `任务 ${tidx + 1}`),
+          status: ['pending', 'in_progress', 'done', 'blocked'].includes(t.status) ? t.status : 'pending',
+          owner: typeof t.owner === 'string' && t.owner.trim() ? t.owner.trim() : phaseOwner,
+          runId: t.runId ? String(t.runId) : null,
+          note: t.note ? String(t.note) : '',
+        }))
+      : [];
+    let phaseStatus = ['pending', 'in_progress', 'done', 'blocked'].includes(p.status) ? p.status : '';
+    if (!phaseStatus) {
+      if (tasks.length > 0 && tasks.every((t) => t.status === 'done')) phaseStatus = 'done';
+      else if (tasks.some((t) => t.status === 'blocked')) phaseStatus = 'blocked';
+      else if (tasks.some((t) => t.status === 'in_progress')) phaseStatus = 'in_progress';
+      else phaseStatus = 'pending';
+    }
+    return {
+      id: String(p.id || `p${idx + 1}`),
+      title: String(p.title || `阶段 ${idx + 1}`),
+      owner: phaseOwner,
+      status: phaseStatus,
+      summary: p.summary ? String(p.summary) : '',
+      tasks,
+    };
+  });
+}
+
+function buildStatePayload(missionId, sinceLine = 0) {
+  if (!missionId) {
+    const empty = createDefaultState('empty', {
+      title: 'DSH 桥接协同面板',
+      goal: '尚未开始协同任务。下次遥控 DSH 里的 GPT 时，计划、双端头像状态与实时对话将自动呈现在这里。',
+    });
+    return {
+      missionId: null,
+      state: empty,
+      planStats: computePlanStats([]),
+      transcriptTotal: 0,
+      transcriptDelta: [],
+      quota: cachedQuota,
+      serverTime: new Date().toISOString(),
+    };
+  }
+  const st = readMissionState(DATA_DIR, missionId);
+  const tr = readTranscriptIncremental(DATA_DIR, missionId, sinceLine);
+  return {
+    missionId,
+    state: st,
+    planStats: computePlanStats(st.phases),
+    transcriptTotal: tr.total,
+    transcriptDelta: tr.items,
+    quota: cachedQuota,
+    serverTime: new Date().toISOString(),
+  };
+}
+
+const server = new Server(
+  {
+    name: 'dsh-bridge-monitor',
+    version: '1.0.0',
+  },
+  {
+    capabilities: {
+      tools: {},
+      resources: {},
+    },
+  }
+);
+
+server.setRequestHandler(ListResourcesRequestSchema, async () => {
+  return {
+    resources: [
+      {
+        uri: APP_URI,
+        name: 'DSH Bridge Monitor App',
+        description: 'Swarm-style live monitor UI for Antigravity <-> DSH collaboration',
+        mimeType: APP_MIME,
+        _meta: {
+          ui: {
+            prefersBorder: false,
+          },
+        },
+      },
+    ],
+  };
+});
+
+server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+  if (request.params.uri !== APP_URI) {
+    throw new Error(`Unknown resource URI: ${request.params.uri}`);
+  }
+  if (!fs.existsSync(APP_HTML_PATH)) {
+    throw new Error(`UI bundle not found at ${APP_HTML_PATH}. Run npm run build:ui first.`);
+  }
+  const html = fs.readFileSync(APP_HTML_PATH, 'utf8');
+  return {
+    contents: [
+      {
+        uri: APP_URI,
+        mimeType: APP_MIME,
+        text: html,
+        _meta: {
+          ui: {
+            prefersBorder: false,
+          },
+        },
+      },
+    ],
+  };
+});
+
+server.setRequestHandler(ListToolsRequestSchema, async () => {
+  return {
+    tools: [
+      {
+        name: 'open_dsh_bridge',
+        description:
+          '打开或刷新「DSH 协同面板」（Swarm 风格监控面板：分段总计划进度、Antigravity 与 DSH 双头像实时状态、DSH 任务进度卡片与点击展开对话分栏）。参数均可选，空参数自动加载最近活跃协同任务。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            missionId: {
+              type: 'string',
+              description: '可选：指定要展示的协同任务 ID',
+            },
+          },
+        },
+        _meta: {
+          ui: {
+            resourceUri: APP_URI,
+            visibility: ['model', 'app'],
+          },
+          'com.google.antigravity/ui': {
+            entrypoints: [
+              { type: 'aux_pane', title: 'DSH 协同面板' },
+              { type: 'global', title: 'DSH 桥接总览' },
+            ],
+          },
+        },
+      },
+      {
+        name: 'bridge_set_plan',
+        description:
+          '创建或更新 DSH 桥接协同任务的总计划分段进度与 Antigravity 当前状态，并自动设为面板当前活跃任务。',
+        inputSchema: {
+          type: 'object',
+          required: ['title', 'phases'],
+          properties: {
+            missionId: {
+              type: 'string',
+              description: '任务 ID（英文短标识，例如 20261204-dsh-ui；不传则自动生成或复用当前）',
+            },
+            title: { type: 'string', description: '协同任务标题' },
+            goal: { type: 'string', description: '一句话总目标' },
+            agyStatus: {
+              type: 'string',
+              enum: ['idle', 'planning', 'delegating', 'waiting', 'reviewing', 'working', 'done', 'error'],
+              description: 'Antigravity 头像当前状态',
+            },
+            agyActivity: { type: 'string', description: 'Antigravity 当前动作简述' },
+            dshModel: { type: 'string', description: '预期调用的 DSH 模型名（默认 gpt-6.2-sol）' },
+            phases: {
+              type: 'array',
+              description: '总计划的分段数组',
+              items: {
+                type: 'object',
+                required: ['title'],
+                properties: {
+                  id: { type: 'string' },
+                  title: { type: 'string' },
+                  owner: { type: 'string', description: '负责人（antigravity / dsh / both 或具体 Worker 如 @frontend）' },
+                  status: { type: 'string', enum: ['pending', 'in_progress', 'done', 'blocked'] },
+                  summary: { type: 'string' },
+                  tasks: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      required: ['title'],
+                      properties: {
+                        id: { type: 'string' },
+                        title: { type: 'string' },
+                        status: { type: 'string', enum: ['pending', 'in_progress', 'done', 'blocked'] },
+                        owner: { type: 'string', description: '负责人（antigravity / dsh / both 或具体 Worker 如 @frontend）' },
+                        note: { type: 'string' },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+        _meta: {
+          ui: { visibility: ['model'] },
+        },
+      },
+      {
+        name: 'bridge_update_status',
+        description:
+          '轻量更新 Antigravity / DSH 头像状态、某个分段或子任务进度，或追加一条反重力验收/协作批注到对话流中。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            missionId: { type: 'string', description: '可选，默认更新当前活跃任务' },
+            agyStatus: {
+              type: 'string',
+              enum: ['idle', 'planning', 'delegating', 'waiting', 'reviewing', 'working', 'done', 'error'],
+            },
+            agyActivity: { type: 'string' },
+            dshStatus: {
+              type: 'string',
+              enum: ['idle', 'booting', 'thinking', 'tool', 'responding', 'done', 'error'],
+            },
+            dshActivity: { type: 'string' },
+            linkDirection: { type: 'string', enum: ['idle', 'to_dsh', 'active', 'to_agy', 'error'] },
+            linkLabel: { type: 'string' },
+            phaseId: { type: 'string' },
+            taskId: { type: 'string' },
+            status: { type: 'string', enum: ['pending', 'in_progress', 'done', 'blocked'] },
+            note: { type: 'string', description: '可选：写入对话分栏的一条 Antigravity 协作/验收批注' },
+            runId: { type: 'string', description: '可选：关联某次 DSH 执行 ID' },
+          },
+        },
+        _meta: {
+          ui: { visibility: ['model'] },
+        },
+      },
+      {
+        name: 'bridge_get_summary',
+        description: '读取当前协同任务的摘要（阶段进度、最近一次 DSH sessionId 与运行记录）。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            missionId: { type: 'string' },
+          },
+        },
+        _meta: {
+          ui: { visibility: ['model'] },
+        },
+      },
+      {
+        name: 'bridge_list_missions',
+        description: '仅面板前端调用：列出全部协同任务摘要。',
+        inputSchema: { type: 'object', properties: {} },
+        _meta: { ui: { visibility: ['app'] } },
+      },
+      {
+        name: 'bridge_get_state',
+        description: '仅面板前端调用：增量获取指定协同任务的实时状态与对话轨迹。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            missionId: { type: 'string' },
+            sinceLine: { type: 'integer', minimum: 0 },
+            savePreference: { type: 'boolean' },
+          },
+        },
+        _meta: { ui: { visibility: ['app'] } },
+      },
+      {
+        name: 'bridge_check_quota',
+        description: '仅面板前端调用：查询 ChatGPT SIWC 5 小时与 7 天剩余额度。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            force: { type: 'boolean' },
+          },
+        },
+        _meta: { ui: { visibility: ['app'] } },
+      },
+    ],
+  };
+});
+
+server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  const { name, arguments: args = {} } = request.params;
+
+  if (name === 'open_dsh_bridge') {
+    const requestedId = typeof args.missionId === 'string' ? args.missionId.trim() : '';
+    const activeId = resolveActiveMissionId(DATA_DIR, requestedId);
+    if (requestedId && activeId === requestedId) {
+      writePrefs(DATA_DIR, { activeMissionId: activeId });
+    }
+    const missions = listMissions(DATA_DIR);
+    const activeMeta = missions.find((m) => m.missionId === activeId) || null;
+    const summaryText = activeMeta
+      ? `DSH 协同面板已就绪：当前任务「${activeMeta.title}」（进度 ${activeMeta.progressPercent}%，DSH 状态：${activeMeta.dshStatus}）。`
+      : 'DSH 协同面板已打开，当前暂无活跃协同任务。';
+
+    return {
+      content: [{ type: 'text', text: summaryText }],
+      structuredContent: {
+        missionId: activeId,
+        missions,
+        serverTime: new Date().toISOString(),
+      },
+    };
+  }
+
+  if (name === 'bridge_set_plan') {
+    const missionId = sanitizeMissionId(args.missionId || args.title || '');
+    const phases = normalizePhases(args.phases);
+    const now = new Date().toISOString();
+
+    const updated = updateMissionState(DATA_DIR, missionId, (st) => {
+      st.title = String(args.title || st.title || missionId);
+      if (typeof args.goal === 'string') st.goal = args.goal;
+      // Preserve existing runId links on matching tasks if omitted
+      const oldRunMap = new Map();
+      for (const op of st.phases || []) {
+        for (const ot of op.tasks || []) {
+          if (ot.runId) oldRunMap.set(`${op.id}:${ot.id}`, ot.runId);
+        }
+      }
+      st.phases = phases.map((p) => ({
+        ...p,
+        tasks: p.tasks.map((t) => ({
+          ...t,
+          runId: t.runId || oldRunMap.get(`${p.id}:${t.id}`) || null,
+        })),
+      }));
+
+      if (args.agyStatus) st.agents.antigravity.status = args.agyStatus;
+      if (typeof args.agyActivity === 'string') st.agents.antigravity.activity = args.agyActivity;
+      st.agents.antigravity.updatedAt = now;
+
+      if (typeof args.dshModel === 'string' && args.dshModel.trim()) {
+        st.agents.dsh.model = args.dshModel.trim();
+        st.agents.dsh.name = 'DSH';
+      }
+      return st;
+    });
+
+    writePrefs(DATA_DIR, { activeMissionId: missionId });
+    const stats = computePlanStats(updated.phases);
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `已更新任务「${updated.title}」(${missionId}) 的分段计划：共 ${updated.phases.length} 个阶段、${stats.doneTasks}/${stats.totalTasks} 项完成（${stats.percent}%）。`,
+        },
+      ],
+      structuredContent: { missionId, planStats: stats },
+    };
+  }
+
+  if (name === 'bridge_update_status') {
+    const requestedId = typeof args.missionId === 'string' ? args.missionId.trim() : '';
+    const missionId = resolveActiveMissionId(DATA_DIR, requestedId) || (requestedId ? sanitizeMissionId(requestedId) : null);
+    if (!missionId) {
+      return {
+        content: [{ type: 'text', text: '当前没有活跃任务，请先调用 bridge_set_plan 创建计划。' }],
+        isError: true,
+      };
+    }
+
+    const now = new Date().toISOString();
+    const updated = updateMissionState(DATA_DIR, missionId, (st) => {
+      if (args.agyStatus) st.agents.antigravity.status = args.agyStatus;
+      if (typeof args.agyActivity === 'string') st.agents.antigravity.activity = args.agyActivity;
+      if (args.agyStatus || typeof args.agyActivity === 'string') {
+        st.agents.antigravity.updatedAt = now;
+      }
+
+      if (args.dshStatus) st.agents.dsh.status = args.dshStatus;
+      if (typeof args.dshActivity === 'string') st.agents.dsh.activity = args.dshActivity;
+      if (args.dshStatus || typeof args.dshActivity === 'string') {
+        st.agents.dsh.updatedAt = now;
+      }
+
+      if (args.linkDirection) st.link.direction = args.linkDirection;
+      if (typeof args.linkLabel === 'string') st.link.label = args.linkLabel;
+
+      if ((args.phaseId || args.taskId) && args.status) {
+        for (const phase of st.phases || []) {
+          if (args.phaseId && phase.id !== args.phaseId) continue;
+          if (args.taskId && Array.isArray(phase.tasks)) {
+            const target = phase.tasks.find((t) => t.id === args.taskId);
+            if (target) {
+              target.status = args.status;
+              if (args.runId) target.runId = args.runId;
+            }
+            const allDone = phase.tasks.length > 0 && phase.tasks.every((t) => t.status === 'done');
+            const anyBlocked = phase.tasks.some((t) => t.status === 'blocked');
+            const anyActive = phase.tasks.some((t) => t.status === 'in_progress');
+            if (allDone) phase.status = 'done';
+            else if (anyBlocked) phase.status = 'blocked';
+            else if (anyActive) phase.status = 'in_progress';
+          } else if (args.phaseId && phase.id === args.phaseId) {
+            phase.status = args.status;
+          }
+        }
+      }
+      return st;
+    });
+
+    if (typeof args.note === 'string' && args.note.trim()) {
+      appendTranscript(DATA_DIR, missionId, {
+        runId: args.runId || updated.runs?.[0]?.runId || '',
+        role: 'antigravity',
+        kind: 'note',
+        title: 'Antigravity 协作批注',
+        text: args.note.trim(),
+      });
+    }
+
+    const stats = computePlanStats(updated.phases);
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `已更新任务 ${missionId} 状态（Antigravity: ${updated.agents.antigravity.status} / DSH: ${updated.agents.dsh.status} / 进度 ${stats.percent}%）。`,
+        },
+      ],
+      structuredContent: { missionId, planStats: stats },
+    };
+  }
+
+  if (name === 'bridge_get_summary') {
+    const requestedId = typeof args.missionId === 'string' ? args.missionId.trim() : '';
+    const missionId = resolveActiveMissionId(DATA_DIR, requestedId);
+    if (!missionId) {
+      return {
+        content: [{ type: 'text', text: '暂无协同任务记录。' }],
+        structuredContent: { missionId: null },
+      };
+    }
+    const st = readMissionState(DATA_DIR, missionId);
+    const stats = computePlanStats(st.phases);
+    const summary = {
+      missionId,
+      title: st.title,
+      goal: st.goal,
+      dshSessionId: st.agents?.dsh?.sessionId || '',
+      agyStatus: st.agents?.antigravity?.status,
+      dshStatus: st.agents?.dsh?.status,
+      workers: (st.workers || []).map((w) => ({
+        workerId: w.workerId,
+        label: w.label,
+        model: w.model,
+        status: w.status,
+        sessionId: w.sessionId,
+        activeRuns: w.activeRuns,
+      })),
+      planStats: stats,
+      recentRuns: (st.runs || []).slice(0, 8).map((r) => ({
+        runId: r.runId,
+        workerId: r.workerId || 'default',
+        workerLabel: r.workerLabel || 'DSH',
+        title: r.title,
+        status: r.status,
+        sessionId: r.sessionId,
+        durationMs: r.durationMs,
+        toolCount: r.toolCount,
+      })),
+    };
+    return {
+      content: [{ type: 'text', text: JSON.stringify(summary, null, 2) }],
+      structuredContent: summary,
+    };
+  }
+
+  if (name === 'bridge_list_missions') {
+    const missions = listMissions(DATA_DIR);
+    const activeId = resolveActiveMissionId(DATA_DIR, '');
+    return {
+      content: [{ type: 'text', text: `共 ${missions.length} 个协同任务。` }],
+      structuredContent: { missions, activeMissionId: activeId },
+    };
+  }
+
+  if (name === 'bridge_get_state') {
+    const requestedId = typeof args.missionId === 'string' ? args.missionId.trim() : '';
+    const activeId = resolveActiveMissionId(DATA_DIR, requestedId);
+    if (args.savePreference && activeId) {
+      writePrefs(DATA_DIR, { activeMissionId: activeId });
+    }
+    const sinceLine = typeof args.sinceLine === 'number' ? args.sinceLine : 0;
+    const payload = buildStatePayload(activeId, sinceLine);
+    return {
+      content: [{ type: 'text', text: `已同步任务 ${activeId || 'none'}。` }],
+      structuredContent: payload,
+    };
+  }
+
+  if (name === 'bridge_check_quota') {
+    const quota = await queryQuota(Boolean(args.force));
+    return {
+      content: [{ type: 'text', text: quota.ok ? '已刷新 ChatGPT 额度。' : `额度查询失败：${quota.error}` }],
+      structuredContent: quota,
+    };
+  }
+
+  throw new Error(`Unknown tool: ${name}`);
+});
+
+async function main() {
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}
+
+main().catch((err) => {
+  console.error('DSH Bridge Monitor MCP server error:', err);
+  process.exit(1);
+});

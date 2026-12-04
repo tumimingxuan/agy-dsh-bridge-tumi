@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "monitor": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/src/server.mjs"
+      ],
+      "env": {
+        "DSH_BRIDGE_DATA_DIR": "${PLUGIN_ROOT}/data",
+        "DSH_BRIDGE_APP_HTML": "${PLUGIN_ROOT}/dist/app.html",
+        "DSH_QUOTA_SCRIPT": "${PLUGIN_ROOT}/scripts/check-gpt-quota.mjs"
+      }
+    }
+  }
+}
