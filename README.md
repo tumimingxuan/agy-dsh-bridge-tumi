@@ -2,6 +2,8 @@
 
 基于 **Antigravity 原生 MCP App** 架构打造的社区可视化协同插件（界面布局灵感源自多 Agent 协同总览），让你在使用 Antigravity 遥控本地 **DeepSeek Harness (DSH)** 模型时，实时看见双端工作状态、总计划分段进度、DSH 任务执行窗口以及完整对话与工具调用分栏。
 
+![DSH 协同面板预览](./assets/preview.jpg)
+
 ## 核心特性
 
 - **双端动态像素头像 + 实时信号连线**
