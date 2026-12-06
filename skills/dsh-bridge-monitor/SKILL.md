@@ -1,10 +1,6 @@
 ---
 name: dsh-bridge-monitor
-description: >-
-  Open and drive the Swarm-style DSH 协同面板 (MCP App) whenever delegating work
-  between Antigravity and local DeepSeek Harness (DSH) models. Use to show phased
-  plan progress, live Antigravity/DSH avatar status changes, DSH active task
-  windows, and clickable split-pane conversation logs.
+description: 每当在 Antigravity 和本地 DeepSeek Harness (DSH) 模型之间委派工作时，打开并驱动 Swarm 风格的 DSH 和谐面板（MCP 应用程序）。用于显示分阶段计划进度、实时反重力/DSH 头像状态更改、DSH 活动任务窗口以及可单击的拆分窗格对话日志。
 ---
 
 # DSH 协同面板（Swarm 风格实时监控）

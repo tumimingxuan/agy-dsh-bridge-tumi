@@ -23,6 +23,7 @@
 
       <div class="topbar-right">
         <select id="missionSelect" class="ctrl-select" title="切换协同任务" aria-label="切换协同任务"></select>
+        <select id="avatarSkinSelect" class="ctrl-select" title="手动切换当前模型头像" aria-label="手动切换当前模型头像"></select>
         <button id="quotaBtn" class="pill-btn quota-btn" type="button" title="点击查询/刷新 ChatGPT 额度">
           <span class="pill-icon">⚡</span>
           <span id="quotaText">额度</span>
@@ -64,7 +65,7 @@
                   <span class="status-chip" id="agyStatusChip" data-status="idle">待命</span>
                 </div>
                 <div class="agent-activity" id="agyActivity">等待开始协同任务</div>
-                <div class="agent-meta" id="agyMeta">主控协调者 · Gemini</div>
+                <div class="agent-meta" id="agyMeta">主控协调者 · Gemini 4 Neon Low</div>
               </div>
             </button>
 
@@ -189,7 +190,8 @@
     window.__DSH_ASSETS__ = {
       dshAll: "__DSH_AVATAR_ALL__",
       dshWaiting: "__DSH_AVATAR_WAITING__",
-      dshWorking: "__DSH_AVATAR_WORKING__"
+      dshWorking: "__DSH_AVATAR_WORKING__",
+      models: __DSH_MODEL_SPRITES__
     };
   </script>
   <script>/*__INLINE_JS__*/</script>

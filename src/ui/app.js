@@ -67,6 +67,7 @@ const el = {
   missionGoal: document.getElementById('missionGoal'),
   liveBadge: document.getElementById('liveBadge'),
   missionSelect: document.getElementById('missionSelect'),
+  avatarSkinSelect: document.getElementById('avatarSkinSelect'),
   quotaBtn: document.getElementById('quotaBtn'),
   quotaText: document.getElementById('quotaText'),
   toggleSplitBtn: document.getElementById('toggleSplitBtn'),
@@ -320,6 +321,192 @@ function ensureSwarmTile(key, isAll) {
   return tile;
 }
 
+const AVATAR_OVERRIDE_STORAGE_KEY = 'dsh_bridge_avatar_overrides_v1';
+
+// 预设角色中文显示名（新增到 assets/models 的立绘会自动以文件名加入列表）
+const AVATAR_SKIN_LABELS = {
+  dsh: '🐟 大肥鱼 (默认)',
+  chatgpt: 'ChatGPT',
+  'chatgpt-alt': '🐉 ChatGPT 龙娘',
+  claude: 'Claude',
+  'ds-large': 'DeepSeek 大号',
+  'ds-small': 'DeepSeek 小号',
+  gemini: 'Gemini',
+  glm: 'GLM',
+  grok: 'Grok',
+  hunyuan: '混元 Hunyuan',
+  kimi: 'Kimi',
+  minimax: 'MiniMax',
+  qwen: 'Qwen',
+};
+
+function loadAvatarOverrides() {
+  try {
+    const raw = window.localStorage?.getItem(AVATAR_OVERRIDE_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveAvatarOverrides(map) {
+  try {
+    window.localStorage?.setItem(AVATAR_OVERRIDE_STORAGE_KEY, JSON.stringify(map || {}));
+  } catch {
+    // 某些沙盒环境可能禁用 localStorage，忽略即可
+  }
+}
+
+const avatarOverrides = loadAvatarOverrides();
+
+function normalizeModelOverrideKey(modelName) {
+  const raw = String(modelName || '').trim().toLowerCase();
+  return raw || '__default__';
+}
+
+function getActiveModelForSkinSelect() {
+  const st = state.missionState;
+  const workers = getWorkers();
+  if (workers.length >= 2 && state.selectedWorkerId) {
+    const w = workers.find((item) => item.workerId === state.selectedWorkerId);
+    if (w) return w.model || '';
+  }
+  return st?.agents?.dsh?.model || '';
+}
+
+function populateAvatarSkinSelect() {
+  if (!el.avatarSkinSelect) return;
+  const assets = window.__DSH_ASSETS__ || {};
+  const modelKeys = Object.keys(assets.models || {}).sort();
+  const options = [
+    { value: '', label: '🎨 头像: 自动' },
+    { value: 'dsh', label: AVATAR_SKIN_LABELS.dsh },
+    ...modelKeys.map((k) => ({
+      value: k,
+      label: AVATAR_SKIN_LABELS[k] || k,
+    })),
+  ];
+  el.avatarSkinSelect.innerHTML = options
+    .map((o) => `<option value="${esc(o.value)}">${esc(o.label)}</option>`)
+    .join('');
+}
+
+function syncAvatarSkinSelectValue() {
+  if (!el.avatarSkinSelect) return;
+  const activeModel = getActiveModelForSkinSelect();
+  const key = normalizeModelOverrideKey(activeModel);
+  const currentOverride = avatarOverrides[key] || '';
+  if (el.avatarSkinSelect.value !== currentOverride) {
+    el.avatarSkinSelect.value = currentOverride;
+  }
+  const modelTip = activeModel ? `当前模型: ${activeModel}` : '当前默认模型';
+  el.avatarSkinSelect.title = `手动切换头像（${modelTip}）`;
+}
+
+// 去掉供应商前缀（如 @huai_xin/...:: 或 zai::），只保留干净的模型型号
+function stripProviderPrefix(modelName) {
+  const s = String(modelName || '').trim();
+  if (!s) return '未指定模型';
+  const idx = s.lastIndexOf('::');
+  return idx >= 0 ? s.slice(idx + 2) : s;
+}
+
+// 根据模型名推断 Agent + 模型 显示名称（如 DSH-GLM、DSH-DeepSeek、DSH-GPT）
+function inferAgentDisplayName(modelName, explicitName) {
+  const raw = String(modelName || '').toLowerCase();
+  let family = '';
+  if (/codex/.test(raw)) family = 'Codex';
+  else if (/zcode/.test(raw)) family = 'ZCode';
+  else if (/chatgpt|gpt-|openai/.test(raw)) family = 'GPT';
+  else if (/claude|anthropic/.test(raw)) family = 'Claude';
+  else if (/deepseek/.test(raw)) family = 'DeepSeek';
+  else if (/glm|zhipu|zai::/.test(raw)) family = 'GLM';
+  else if (/qwen|dashscope/.test(raw)) family = 'Qwen';
+  else if (/hy\d|hunyuan/.test(raw)) family = 'Hunyuan';
+  else if (/kimi|moonshot/.test(raw)) family = 'Kimi';
+  else if (/minimax/.test(raw)) family = 'MiniMax';
+  else if (/grok|xai/.test(raw)) family = 'Grok';
+  else if (/gemini|google/.test(raw)) family = 'Gemini';
+  if (family) return `DSH-${family}`;
+  return explicitName || 'DSH';
+}
+
+// 格式化右侧模型详情（纯模型型号 + 最近一次耗时/速度）
+function formatModelMeta(modelName, runs) {
+  const base = stripProviderPrefix(modelName);
+  const latest = Array.isArray(runs) && runs.length > 0 ? runs[runs.length - 1] : null;
+  if (!latest || !latest.durationMs) return base;
+  const sec = (latest.durationMs / 1000).toFixed(1);
+  return `${base} · ${sec}s`;
+}
+
+// 根据模型名称解析对应的像素头像（优先使用手动指定，未匹配时自动回退到默认大肥鱼图标）
+function resolveModelSprite(modelName) {
+  const assets = window.__DSH_ASSETS__ || {};
+  const fallback = {
+    waiting: assets.dshWaiting || '',
+    working: assets.dshWorking || '',
+  };
+  const models = assets.models || {};
+  const overrideKey = avatarOverrides[normalizeModelOverrideKey(modelName)];
+  if (overrideKey === 'dsh') return fallback;
+  if (overrideKey && models[overrideKey]) {
+    const manual = models[overrideKey];
+    return {
+      waiting: manual.waiting || fallback.waiting,
+      working: manual.working || fallback.working,
+    };
+  }
+
+  const raw = String(modelName || '').toLowerCase();
+  if (!raw) return fallback;
+
+  let key = null;
+  if (/(^|[^a-z])(chatgpt|codex|gpt|openai|o1|o3|o4)([^a-z]|$)|gpt-|codex/.test(raw)) {
+    key = 'chatgpt';
+  } else if (/claude|anthropic/.test(raw)) {
+    key = 'claude';
+  } else if (/deepseek/.test(raw)) {
+    key = /flash|lite|mini|small|distill/.test(raw) ? 'ds-small' : 'ds-large';
+  } else if (/gemini|google/.test(raw)) {
+    key = 'gemini';
+  } else if (/glm|zhipu|zai::/.test(raw)) {
+    key = 'glm';
+  } else if (/grok|xai/.test(raw)) {
+    key = 'grok';
+  } else if (/hy\d|hunyuan/.test(raw)) {
+    key = 'hunyuan';
+  } else if (/kimi|moonshot/.test(raw)) {
+    key = 'kimi';
+  } else if (/minimax/.test(raw)) {
+    key = 'minimax';
+  } else if (/qwen|dashscope/.test(raw)) {
+    key = 'qwen';
+  }
+
+  const hit = key ? models[key] : null;
+  if (!hit) return fallback;
+  return {
+    waiting: hit.waiting || fallback.waiting,
+    working: hit.working || fallback.working,
+  };
+}
+
+// 按模型名动态更新卡片头像（仅在地址变化时赋值，避免重置 CSS 动画）
+function applyAvatarSprites(container, modelName) {
+  if (!container) return;
+  const sprite = resolveModelSprite(modelName);
+  const waitImg = container.querySelector('.sprite-waiting');
+  const workImg = container.querySelector('.sprite-sheet-img');
+  if (waitImg && sprite.waiting && waitImg.getAttribute('src') !== sprite.waiting) {
+    waitImg.setAttribute('src', sprite.waiting);
+  }
+  if (workImg && sprite.working && workImg.getAttribute('src') !== sprite.working) {
+    workImg.setAttribute('src', sprite.working);
+  }
+}
+
 function updateSwarmTile(tile, { status, selected, name, model, title }) {
   tile.classList.toggle('selected', Boolean(selected));
   if (tile.dataset.status !== status) tile.dataset.status = status;
@@ -336,6 +523,10 @@ function updateSwarmTile(tile, { status, selected, name, model, title }) {
 
   const modelEl = tile.querySelector('.swarm-tile-model');
   if (modelEl && modelEl.textContent !== model) modelEl.textContent = model;
+
+  if (tile.getAttribute('data-worker-tile') !== '__all__') {
+    applyAvatarSprites(tile, model);
+  }
 }
 
 function renderDshSwarmGrid(workers) {
@@ -364,16 +555,43 @@ function renderDshSwarmGrid(workers) {
     title: `查看全部 ${workers.length} 个 DSH 会话`,
   });
 
+  // 按子代理数量自动分配对称列数（2~4人用2列，5~6人用3列实现“三三”排布，7~8人用4列）
+  const cols = workers.length >= 7 ? 4 : workers.length >= 5 ? 3 : 2;
+  el.dshSwarmGrid.dataset.cols = String(cols);
+
+  // 动态更新 All 汇总框内的真实模型立绘合照（最多展示 8 个）
+  const allCore = allTile.querySelector('.swarm-all-core');
+  if (allCore) {
+    const shown = workers.slice(0, 8);
+    const tier = shown.length >= 7 ? 'lg' : shown.length >= 4 ? 'md' : 'sm';
+    allTile.dataset.collageTier = tier;
+    const collageKey = shown.map((w) => `${w.workerId}:${w.model || ''}`).join('|');
+    if (allCore.dataset.collageKey !== collageKey) {
+      allCore.dataset.collageKey = collageKey;
+      const itemsHtml = shown
+        .map((w) => {
+          const sp = resolveModelSprite(w.model);
+          return `<img class="collage-avatar" src="${esc(sp.waiting)}" alt="${esc(w.label || w.workerId)}" />`;
+        })
+        .join('');
+      allCore.innerHTML = `<div class="swarm-collage" data-count="${shown.length}">${itemsHtml}</div>`;
+    }
+  }
+
   for (const w of workers) {
     const tile = ensureSwarmTile(w.workerId, false);
     const stLabel = DSH_STATUS_LABELS[w.status] || w.status;
+    const cleanModel = stripProviderPrefix(w.model);
+    const displayName = inferAgentDisplayName(w.model, w.label || w.workerId);
     updateSwarmTile(tile, {
       status: w.status,
       selected: state.selectedWorkerId === w.workerId,
-      name: w.label || w.workerId,
-      model: w.model || '未指定模型',
-      title: `${w.label} · ${stLabel}\n模型: ${w.model || '未指定'}\n${w.activity || ''}`,
+      name: displayName,
+      model: cleanModel,
+      title: `${displayName} (${w.label || w.workerId}) · ${stLabel}\n模型: ${cleanModel}\n${w.activity || ''}`,
     });
+    // 仍按完整模型名匹配对应像素立绘
+    applyAvatarSprites(tile, w.model);
   }
 }
 
@@ -417,15 +635,21 @@ function renderHeaderAndAvatars() {
   el.liveBadge.dataset.state = liveState;
   el.brandDot.dataset.state = liveState;
 
+  const peerName = inferAgentDisplayName(dsh.model, dsh.name);
+  const replacePeer = (text) => (peerName && peerName !== 'DSH' ? String(text || '').replace(/\bDSH\b/g, peerName) : String(text || ''));
+  const agyStatusLabel = agyStatus === 'waiting' ? `等待 ${peerName}` : (AGY_STATUS_LABELS[agyStatus] || agyStatus);
+
   // Antigravity avatar
   el.cardAgy.dataset.status = agyStatus;
   el.agyAvatarWrap.dataset.status = agyStatus;
   el.agyStatusDot.dataset.status = agyStatus;
   el.agyStatusChip.dataset.status = agyStatus;
   el.agyName.textContent = agy.name || 'Antigravity';
-  el.agyStatusChip.textContent = AGY_STATUS_LABELS[agyStatus] || agyStatus;
-  el.agyActivity.textContent = agy.activity || '待命中';
-  el.agyMeta.textContent = `${agy.role || '主控协调者'} · ${agy.model || 'Gemini'}`;
+  el.agyStatusChip.textContent = agyStatusLabel;
+  el.agyActivity.textContent = replacePeer(agy.activity || '待命中');
+  const agyModelLabel = !agy.model || agy.model === 'Gemini' || agy.model === 'Claude Sonnet 5.5 Low' ? 'Gemini 4 Neon Low' : agy.model;
+  applyAvatarSprites(el.cardAgy, agyModelLabel);
+  el.agyMeta.textContent = `${agy.role || '主控协调者'} · ${agyModelLabel}`;
 
   // DSH slot: 1<->1 single avatar OR 1<->N Swarm grid
   el.avatarGrid.classList.toggle('multi-worker', isMulti);
@@ -443,11 +667,13 @@ function renderHeaderAndAvatars() {
     el.dshAvatarWrap.dataset.status = dshStatus;
     el.dshStatusDot.dataset.status = dshStatus;
     el.dshStatusChip.dataset.status = dshStatus;
-    el.dshName.textContent = 'DSH';
+    el.dshName.textContent = inferAgentDisplayName(dsh.model, dsh.name);
     el.dshStatusChip.textContent = DSH_STATUS_LABELS[dshStatus] || dshStatus;
     el.dshActivity.textContent = dsh.activity || '等待接收派发任务';
-    el.dshMeta.textContent = dsh.model || '未指定模型';
+    el.dshMeta.textContent = formatModelMeta(dsh.model, st.runs);
+    applyAvatarSprites(el.cardDsh, dsh.model);
   }
+  syncAvatarSkinSelectValue();
 
   // Bridge connector
   const dir = link.direction || (running ? 'active' : 'idle');
@@ -460,7 +686,7 @@ function renderHeaderAndAvatars() {
     error: '✕',
   };
   el.connectorArrow.textContent = arrowMap[dir] || '⇄';
-  el.connectorLabel.textContent = link.label || (running ? 'DSH 执行中' : '通道就绪');
+  el.connectorLabel.textContent = replacePeer(link.label || (running ? `${peerName} 执行中` : '通道就绪'));
 
   // Message badge
   const chatCount = state.transcript.filter((m) => m.kind === 'prompt' || m.kind === 'reply' || m.kind === 'note').length;
@@ -918,8 +1144,24 @@ async function refreshMissionList() {
   const sc = res?.structuredContent;
   if (sc && Array.isArray(sc.missions)) {
     state.missions = sc.missions;
-    if (!state.missionId && sc.activeMissionId) {
-      state.missionId = sc.activeMissionId;
+    // 自动跟随最新创建的任务或正在运行的任务
+    const runningMission = sc.missions.find((m) => m.activeRuns > 0);
+    const latestId = runningMission?.missionId || sc.activeMissionId || sc.missions[0]?.missionId || '';
+    const prevTop = state.lastAutoMissionId || '';
+    if (!state.missionId && latestId) {
+      state.missionId = latestId;
+      state.lastAutoMissionId = latestId;
+    } else if (latestId && latestId !== prevTop && latestId !== state.missionId) {
+      // 有全新的最新任务或新运行任务时自动切换过去
+      state.lastAutoMissionId = latestId;
+      state.missionId = latestId;
+      state.selectedRunId = null;
+      state.selectedWorkerId = null;
+      renderMissionSelect();
+      await syncState({ reset: true });
+      return;
+    } else if (latestId) {
+      state.lastAutoMissionId = latestId;
     }
     renderMissionSelect();
   }
@@ -989,8 +1231,9 @@ function scheduleNextPoll() {
   const delay = isAnyRunActive() ? 900 : 2200;
   state.pollTimer = setTimeout(async () => {
     await syncState();
-    // Periodically refresh mission dropdown when idle
-    if (!isAnyRunActive() && Math.random() < 0.25) {
+    // 定期检查是否有新任务出现并自动跟随
+    state.pollTicks = (state.pollTicks || 0) + 1;
+    if (state.pollTicks % 2 === 0) {
       refreshMissionList().catch(() => {});
     }
     scheduleNextPoll();
@@ -1025,6 +1268,23 @@ async function handleSendFollowup() {
 }
 
 function bindEvents() {
+  populateAvatarSkinSelect();
+  syncAvatarSkinSelectValue();
+  if (el.avatarSkinSelect) {
+    el.avatarSkinSelect.addEventListener('change', () => {
+      const activeModel = getActiveModelForSkinSelect();
+      const key = normalizeModelOverrideKey(activeModel);
+      const chosen = el.avatarSkinSelect.value;
+      if (chosen) {
+        avatarOverrides[key] = chosen;
+      } else {
+        delete avatarOverrides[key];
+      }
+      saveAvatarOverrides(avatarOverrides);
+      renderHeaderAndAvatars();
+    });
+  }
+
   el.missionSelect.addEventListener('change', async () => {
     const nextId = el.missionSelect.value;
     if (!nextId) return;

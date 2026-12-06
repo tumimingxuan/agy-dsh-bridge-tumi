@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   appendTranscript,
   formatToolAction,
@@ -186,22 +186,41 @@ async function main() {
 
   // Build optional override patch when provider/model/reasoningEffort differ from base
   let overridePatchPath = '';
+  const isCompositeModelKey = modelDisplay.includes('::');
+  const [parsedProvider, parsedModel] = isCompositeModelKey
+    ? [modelDisplay.slice(0, modelDisplay.indexOf('::')), modelDisplay.slice(modelDisplay.indexOf('::') + 2)]
+    : [opts.provider || 'chatgpt-siwc', modelDisplay];
   const needOverride =
+    isCompositeModelKey ||
     Boolean(opts.provider) ||
     modelDisplay !== 'gpt-6.2-sol' ||
     (opts.reasoningEffort && opts.reasoningEffort !== 'high');
 
   if (needOverride && !opts.mockCommand) {
     overridePatchPath = path.join(os.tmpdir(), `dsh-bridge-override-${process.pid}-${Date.now()}.yml`);
-    const yaml = [
-      '- id: agent-default-model',
-      '  name: "@deepseek-ai/dsh-agent-default-model"',
-      '  config:',
-      `    provider: ${opts.provider || 'chatgpt-siwc'}`,
-      `    model: ${modelDisplay}`,
-      `    reasoningEffort: ${opts.reasoningEffort || 'high'}`,
-      '',
-    ].join('\n');
+    let yaml = '';
+    if (isCompositeModelKey) {
+      try {
+        const extModPath = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'agy-beautify', 'sidecars', 'beautify_hub', 'ext_subagent.mjs');
+        if (fs.existsSync(extModPath)) {
+          const extMod = await import(pathToFileURL(extModPath).href);
+          if (typeof extMod.buildDshOverlayYaml === 'function') {
+            yaml = extMod.buildDshOverlayYaml({ provider: parsedProvider, model: parsedModel });
+          }
+        }
+      } catch {}
+    }
+    if (!yaml) {
+      yaml = [
+        '- id: agent-default-model',
+        '  name: "@deepseek-ai/dsh-agent-default-model"',
+        '  config:',
+        `    provider: "${parsedProvider}"`,
+        `    model: "${parsedModel}"`,
+        `    reasoningEffort: "${opts.reasoningEffort || 'high'}"`,
+        '',
+      ].join('\n');
+    }
     fs.writeFileSync(overridePatchPath, yaml, 'utf8');
   }
 
@@ -304,12 +323,14 @@ async function main() {
       windowsHide: true,
     });
   } else {
-    const cliArgs = [
-      '--profile',
-      opts.profile,
-      '--patch',
-      opts.patch,
-    ];
+    const cliArgs = isCompositeModelKey
+      ? ['--profile', 'headless']
+      : [
+          '--profile',
+          opts.profile,
+          '--patch',
+          opts.patch,
+        ];
     if (overridePatchPath) {
       cliArgs.push('--patch', overridePatchPath);
     }

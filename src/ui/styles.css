@@ -162,7 +162,8 @@ a { color: var(--info); text-underline-offset: .16em; }
   color: var(--text);
 }
 
-.ctrl-select { display: block; flex: 0 1 10rem; inline-size: 10rem; text-overflow: ellipsis; }
+.ctrl-select { display: block; flex: 0 1 10rem; inline-size: 10rem; text-overflow: ellipsis; color-scheme: dark; }
+.ctrl-select option { background: #161b26; color: #e6edf3; }
 .pill-btn, .mini-pill-btn, .task-run-link { border-radius: 999px; }
 .pill-icon { flex: none; font-size: .82em; }
 .quota-btn { max-inline-size: 13rem; }
@@ -915,16 +916,99 @@ a { color: var(--info); text-underline-offset: .16em; }
   align-content: start;
 }
 .avatar-grid.multi-worker {
-  grid-template-columns: minmax(112px, 0.78fr) clamp(44px, 14%, 86px) minmax(0, 1.55fr);
+  grid-template-columns: minmax(140px, 0.92fr) clamp(38px, 9%, 68px) minmax(0, 1.85fr);
   align-items: start;
+}
+/* 中间连接线精准对齐到两个 110px 大头像框的垂直正中 */
+.avatar-grid.multi-worker .bridge-connector {
+  align-self: start;
+  min-block-size: 0 !important;
+  padding-block-start: 36px !important;
+  margin-block-start: -24px;
+}
+/* 主控与 All 汇总大主卡严格保持完全一致的 110px 等大尺寸，顶部绝对平齐 */
+.avatar-grid.multi-worker #agyAvatarWrap,
+.swarm-tile[data-worker-tile="__all__"] .avatar-ring-wrap,
+.swarm-tile[data-worker-tile="__all__"][data-collage-tier="md"] .avatar-ring-wrap,
+.swarm-tile[data-worker-tile="__all__"][data-collage-tier="lg"] .avatar-ring-wrap {
+  inline-size: 110px !important;
+  block-size: 110px !important;
 }
 .dsh-swarm-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(74px, 1fr));
-  gap: 8px 6px;
-  align-items: start;
+  grid-template-columns: auto repeat(3, minmax(60px, 1fr));
+  gap: 8px 8px;
+  align-items: center;
   min-inline-size: 0;
   padding-block-start: 2px;
+}
+.dsh-swarm-grid[data-cols="2"] {
+  grid-template-columns: auto repeat(2, minmax(64px, 1fr));
+}
+.dsh-swarm-grid[data-cols="3"] {
+  grid-template-columns: auto repeat(3, minmax(60px, 1fr));
+}
+.dsh-swarm-grid[data-cols="4"] {
+  grid-template-columns: auto repeat(4, minmax(56px, 1fr));
+}
+/* All 汇总大主卡：独占最左一列，与主控头像框顶部绝对平齐 */
+.swarm-tile[data-worker-tile="__all__"] {
+  grid-column: 1;
+  grid-row: 1 / span 8;
+  align-self: start;
+  min-inline-size: 118px;
+  padding: 6px 6px 8px;
+}
+.swarm-tile[data-worker-tile="__all__"] .avatar-ring-wrap {
+  inline-size: 104px;
+}
+.swarm-tile[data-worker-tile="__all__"][data-collage-tier="md"] .avatar-ring-wrap {
+  inline-size: 110px;
+}
+.swarm-tile[data-worker-tile="__all__"][data-collage-tier="lg"] .avatar-ring-wrap {
+  inline-size: 116px;
+}
+/* 右侧单个子代理小卡略微收紧凑，与主控和 All 拉开主次差距 */
+.swarm-tile:not([data-worker-tile="__all__"]) .avatar-ring-wrap {
+  inline-size: 54px;
+}
+.swarm-collage {
+  display: grid;
+  width: 100%;
+  height: 100%;
+  place-items: center;
+  gap: 2px;
+  padding: 2px;
+}
+.swarm-collage[data-count="1"] {
+  grid-template-columns: 1fr;
+}
+.swarm-collage[data-count="2"] {
+  grid-template-columns: repeat(2, 1fr);
+}
+.swarm-collage[data-count="3"],
+.swarm-collage[data-count="4"] {
+  grid-template-columns: repeat(2, 1fr);
+  grid-template-rows: repeat(2, 1fr);
+}
+.swarm-collage[data-count="5"],
+.swarm-collage[data-count="6"] {
+  grid-template-columns: repeat(3, 1fr);
+  grid-template-rows: repeat(2, 1fr);
+}
+.swarm-collage[data-count="7"],
+.swarm-collage[data-count="8"] {
+  grid-template-columns: repeat(4, 1fr);
+  grid-template-rows: repeat(2, 1fr);
+}
+.swarm-collage .collage-avatar {
+  width: 100%;
+  height: 100%;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  image-rendering: pixelated;
+  display: block;
 }
 .swarm-tile {
   display: grid;

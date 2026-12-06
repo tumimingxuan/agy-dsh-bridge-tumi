@@ -110,7 +110,7 @@ export function createDefaultState(missionId, overrides = {}) {
       antigravity: {
         name: 'Antigravity',
         role: '主控协调者',
-        model: 'Gemini',
+        model: process.env.AGY_MAIN_MODEL || 'Gemini 4 Neon Low',
         status: 'idle',
         activity: '待命中，准备规划或派发任务',
         updatedAt: now,
