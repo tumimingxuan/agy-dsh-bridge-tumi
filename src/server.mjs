@@ -422,7 +422,23 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   }
 
   if (name === 'bridge_set_plan') {
-    const missionId = sanitizeMissionId(args.missionId || args.title || '');
+    const requestedId = typeof args.missionId === 'string' ? args.missionId.trim() : '';
+    let missionId = requestedId ? sanitizeMissionId(requestedId) : '';
+    if (!missionId) {
+      const currentActiveId = resolveActiveMissionId(DATA_DIR, '');
+      if (currentActiveId) {
+        const curState = readMissionState(DATA_DIR, currentActiveId);
+        const curStats = computePlanStats(curState.phases);
+        const sameTitle = typeof args.title === 'string' && args.title.trim() && curState.title === args.title.trim();
+        const notFinished = curStats.totalTasks === 0 || curStats.doneTasks < curStats.totalTasks;
+        if (sameTitle || notFinished) {
+          missionId = currentActiveId;
+        }
+      }
+    }
+    if (!missionId) {
+      missionId = sanitizeMissionId(args.title || '');
+    }
     const phases = normalizePhases(args.phases);
     const now = new Date().toISOString();
 
@@ -447,6 +463,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       if (args.agyStatus) st.agents.antigravity.status = args.agyStatus;
       if (typeof args.agyActivity === 'string') st.agents.antigravity.activity = args.agyActivity;
       st.agents.antigravity.updatedAt = now;
+
+      const nextStats = computePlanStats(st.phases);
+      const anyActiveWorker = (st.workers || []).some((w) => ['booting', 'thinking', 'tool', 'responding'].includes(w.status));
+      if (nextStats.totalTasks > 0 && nextStats.doneTasks === nextStats.totalTasks && !anyActiveWorker) {
+        if (!args.agyStatus || ['planning', 'delegating', 'waiting', 'reviewing', 'working'].includes(args.agyStatus)) {
+          st.agents.antigravity.status = 'done';
+          if (typeof args.agyActivity !== 'string') {
+            st.agents.antigravity.activity = '全部阶段已完成，待命中';
+          }
+        }
+        st.link = { direction: 'idle', label: '全部阶段已完成' };
+      }
 
       if (typeof args.dshModel === 'string' && args.dshModel.trim()) {
         st.agents.dsh.model = args.dshModel.trim();
@@ -513,6 +541,25 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           } else if (args.phaseId && phase.id === args.phaseId) {
             phase.status = args.status;
           }
+        }
+      }
+
+      const nextStats = computePlanStats(st.phases);
+      const anyActiveWorker = (st.workers || []).some((w) => ['booting', 'thinking', 'tool', 'responding'].includes(w.status));
+      if (nextStats.totalTasks > 0 && nextStats.doneTasks === nextStats.totalTasks && !anyActiveWorker) {
+        if (!args.agyStatus || ['planning', 'delegating', 'waiting', 'reviewing', 'working'].includes(st.agents.antigravity.status)) {
+          st.agents.antigravity.status = 'done';
+          if (typeof args.agyActivity !== 'string') {
+            st.agents.antigravity.activity = '全部阶段已完成，待命中';
+          }
+          st.agents.antigravity.updatedAt = now;
+        }
+        if (!args.linkDirection) {
+          st.link = { direction: 'idle', label: '全部阶段已完成' };
+        }
+      } else if ((st.agents.antigravity.status === 'done' || st.agents.antigravity.status === 'idle') && !anyActiveWorker && !args.linkDirection) {
+        if (['active', 'to_dsh', 'to_agy'].includes(st.link?.direction)) {
+          st.link = { direction: 'idle', label: st.agents.antigravity.status === 'done' ? '本轮已完成' : '通道就绪' };
         }
       }
       return st;

@@ -32,6 +32,7 @@ function resolveDshRuntime() {
     process.env.ProgramFiles ? path.join(process.env.ProgramFiles, 'DeepSeekHarness') : '',
     'C:\\DeepSeekHarness',
     'D:\\DeepSeekHarness',
+    'E:\\DaFeiYu\\deepseek',
   ].filter(Boolean);
   for (const dir of candidates) {
     const exe = path.join(dir, 'DeepSeek Harness.exe');
@@ -61,7 +62,7 @@ function parseArgs(argv) {
     task: '',
     profile: 'web',
     provider: '',
-    model: 'gpt-6.2-sol',
+    model: '',
     reasoningEffort: 'high',
     permissionMode: 'read-only',
     approvalPolicy: 'never',
@@ -71,6 +72,7 @@ function parseArgs(argv) {
     dataDir: '',
     prompt: '',
     promptFile: '',
+    timeoutSec: 300,
     jsonOut: false,
     mockCommand: '',
   };
@@ -99,6 +101,7 @@ function parseArgs(argv) {
     else if (arg === '--data-dir') opts.dataDir = next();
     else if (arg === '--prompt') opts.prompt = next();
     else if (arg === '--prompt-file') opts.promptFile = next();
+    else if (arg === '--timeout') opts.timeoutSec = Math.max(10, Number(next()) || 300);
     else if (arg === '--json') opts.jsonOut = true;
     else if (arg === '--mock-script') opts.mockCommand = next();
     else positional.push(arg);
@@ -157,6 +160,11 @@ async function main() {
     console.error('Error: Must provide --prompt, --prompt-file, or positional prompt text.');
     process.exit(2);
   }
+  const hasComposite = Boolean(opts.model && opts.model.includes('::'));
+  if (!opts.mockCommand && (!opts.model || (!opts.provider && !hasComposite))) {
+    console.error('Error: Must explicitly specify --provider and --model (or --model "provider::model") to avoid falling back to paid/login defaults.');
+    process.exit(2);
+  }
 
   const dataDir = resolveDataDir(opts.dataDir);
   let missionId = opts.mission
@@ -167,6 +175,48 @@ async function main() {
   }
 
   const workerId = sanitizeWorkerId(opts.worker || 'default');
+  const lockDir = path.join(dataDir, 'locks');
+  fs.mkdirSync(lockDir, { recursive: true });
+  const workerLockPath = path.join(lockDir, `${missionId}__${workerId}.lock`);
+  const acquireWorkerLock = () => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        fs.writeFileSync(workerLockPath, String(process.pid), { encoding: 'utf8', flag: 'wx' });
+        return;
+      } catch (err) {
+        if (!err || err.code !== 'EEXIST') throw err;
+        let oldPid = 0;
+        try {
+          oldPid = Number(fs.readFileSync(workerLockPath, 'utf8').trim());
+        } catch {}
+        if (Number.isInteger(oldPid) && oldPid > 0) {
+          let alive = false;
+          try {
+            process.kill(oldPid, 0);
+            alive = true;
+          } catch (kErr) {
+            alive = Boolean(kErr && kErr.code === 'EPERM');
+          }
+          if (alive) {
+            console.error(`Error: Worker "${workerId}" is already running (PID ${oldPid}) in mission "${missionId}". Use a distinct --worker ID for concurrent runs.`);
+            process.exit(3);
+          }
+        }
+        try { fs.unlinkSync(workerLockPath); } catch {}
+      }
+    }
+    console.error(`Error: Worker "${workerId}" lock contention in mission "${missionId}". Use a distinct --worker ID for concurrent runs.`);
+    process.exit(3);
+  };
+  acquireWorkerLock();
+  const releaseWorkerLock = () => {
+    try {
+      if (fs.existsSync(workerLockPath) && fs.readFileSync(workerLockPath, 'utf8').trim() === String(process.pid)) {
+        fs.unlinkSync(workerLockPath);
+      }
+    } catch {}
+  };
+  process.on('exit', releaseWorkerLock);
   const workerLabel = opts.workerLabel
     ? opts.workerLabel.trim()
     : workerId === 'default'
@@ -210,6 +260,28 @@ async function main() {
         }
       } catch {}
     }
+    if (!yaml && parsedProvider.startsWith('@huai_xin/dsh-workbuddy/')) {
+      const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+      const wbSrc = path.join(dshHome, 'profiles', 'desktop', 'node_modules', '@huai_xin', 'dsh-workbuddy', 'src', 'index.js');
+      if (fs.existsSync(wbSrc)) {
+        const wbUrl = pathToFileURL(wbSrc).href;
+        yaml = [
+          '- id: authorization',
+          '  disabled: false',
+          '- id: credentials',
+          '  disabled: false',
+          '- insert:',
+          '    - id: dsh-workbuddy',
+          `      name: "${wbUrl}"`,
+          '      disabled: false',
+          '- id: agent-default-model',
+          '  config:',
+          `    provider: "${parsedProvider}"`,
+          `    model: "${parsedModel}"`,
+          '',
+        ].join('\n');
+      }
+    }
     if (!yaml) {
       yaml = [
         '- id: agent-default-model',
@@ -227,6 +299,7 @@ async function main() {
   // 1) Initial state transition: isolated per-worker file + mission phase link
   const runRecord = {
     runId,
+    pid: process.pid,
     workerId,
     workerLabel,
     title: taskTitle,
@@ -259,6 +332,7 @@ async function main() {
   updateWorkerState(dataDir, missionId, workerId, (w) => {
     const now = new Date().toISOString();
     w.label = workerLabel;
+    w.pid = process.pid;
     w.profile = opts.profile;
     w.provider = opts.provider || w.provider || 'chatgpt-siwc';
     w.model = modelDisplay;
@@ -270,7 +344,20 @@ async function main() {
     w.turn = 0;
     w.step = 0;
     w.updatedAt = now;
-    w.runs = [runRecord, ...(Array.isArray(w.runs) ? w.runs : [])].slice(0, 25);
+    const prevRuns = (Array.isArray(w.runs) ? w.runs : []).map((r) => {
+      if (r && r.status === 'running') {
+        return {
+          ...r,
+          status: r.replyPreview ? 'done' : 'error',
+          endedAt: r.endedAt || now,
+          liveStreamText: '',
+          error: r.error || '前次运行未正常结束，已自动回收',
+          currentAction: r.replyPreview ? '✅ 已交付（自动回收）' : '⚠️ 前次运行中断（已回收）',
+        };
+      }
+      return r;
+    });
+    w.runs = [runRecord, ...prevRuns].slice(0, 25);
     return w;
   });
 
@@ -323,7 +410,8 @@ async function main() {
       windowsHide: true,
     });
   } else {
-    const cliArgs = isCompositeModelKey
+    const useHeadlessOnly = isCompositeModelKey || parsedProvider.startsWith('@huai_xin/dsh-workbuddy/');
+    const cliArgs = useHeadlessOnly
       ? ['--profile', 'headless']
       : [
           '--profile',
@@ -347,13 +435,20 @@ async function main() {
     cliArgs.push(opts.prompt);
 
     const runtime = resolveDshRuntime();
+    const safeEnv = { ELECTRON_RUN_AS_NODE: '1' };
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v === undefined) continue;
+      if (/^(GITHUB_TOKEN|GH_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|GEMINI_API_KEY)$/i.test(k)) continue;
+      if (!/^DSH_/i.test(k) && /(TOKEN|SECRET|PASSWORD|PRIVATE_KEY)$/i.test(k)) continue;
+      safeEnv[k] = v;
+    }
     if (runtime.mode === 'electron-node') {
       child = spawn(
         runtime.exe,
         ['--expose-internals', runtime.cliJs, ...cliArgs],
         {
           cwd: opts.cwd,
-          env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+          env: safeEnv,
           stdio: ['ignore', 'pipe', 'pipe'],
           windowsHide: true,
         }
@@ -372,7 +467,7 @@ async function main() {
           ],
           {
             cwd: opts.cwd,
-            env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+            env: safeEnv,
             stdio: ['ignore', 'pipe', 'pipe'],
             windowsHide: true,
           }
@@ -614,6 +709,37 @@ async function main() {
     }
   });
 
+  let finalized = false;
+  const handleAbortSignal = (sig) => {
+    if (finalized) return;
+    finalized = true;
+    try { child?.kill('SIGTERM'); } catch {}
+    const now = new Date().toISOString();
+    try {
+      updateWorkerState(dataDir, missionId, workerId, (w) => {
+        const run = (w.runs || []).find((r) => r.runId === runId);
+        if (run && run.status === 'running') {
+          run.status = 'error';
+          run.endedAt = now;
+          run.durationMs = Date.now() - startedMs;
+          run.liveStreamText = '';
+          run.error = `收到中断信号 ${sig}，已停止`;
+          run.currentAction = `⏹️ 已中断 (${sig})`;
+        }
+        w.pid = null;
+        w.status = 'idle';
+        w.currentTool = '';
+        w.activity = `已中断 (${sig})，待命中`;
+        w.updatedAt = now;
+        return w;
+      });
+    } catch {}
+    releaseWorkerLock();
+    process.exit(130);
+  };
+  process.once('SIGINT', () => handleAbortSignal('SIGINT'));
+  process.once('SIGTERM', () => handleAbortSignal('SIGTERM'));
+
   const exitCode = await new Promise((resolve) => {
     child.on('close', (code) => resolve(code ?? 1));
     child.on('error', (err) => {
@@ -621,6 +747,7 @@ async function main() {
       resolve(1);
     });
   });
+  finalized = true;
 
   if (overridePatchPath && fs.existsSync(overridePatchPath)) {
     try {
@@ -691,6 +818,7 @@ async function main() {
       });
     }
     w.sessionId = parsedSessionId || w.sessionId;
+    w.pid = null;
     w.status = ok ? 'done' : 'error';
     w.currentTool = '';
     w.activity = ok

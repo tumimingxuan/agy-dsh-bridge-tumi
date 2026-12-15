@@ -161,6 +161,99 @@ export function workerFilePath(dataDir, missionId, workerId) {
   return path.join(workersDir(dataDir, missionId), `${safeId}.json`);
 }
 
+const ACTIVE_WORKER_STATUSES = new Set(['booting', 'thinking', 'tool', 'responding']);
+const ACTIVE_AGY_STATUSES = new Set(['planning', 'delegating', 'waiting', 'reviewing', 'working']);
+const STALE_AGY_IDLE_MS = 10 * 60 * 1000; // 10 minutes without active workers -> settle to idle
+const ORPHAN_RUN_GRACE_MS = 15 * 1000; // 15s grace for runs without recorded pid/lock
+
+export function workerLockFilePath(dataDir, missionId, workerId) {
+  const safeId = sanitizeWorkerId(workerId);
+  return path.join(dataDir, 'locks', `${missionId}__${safeId}.lock`);
+}
+
+export function isPidAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (err) {
+    // EPERM means process exists but owned by another user
+    return err && err.code === 'EPERM';
+  }
+}
+
+function readLiveLockPid(dataDir, missionId, workerId) {
+  const lockPath = workerLockFilePath(dataDir, missionId, workerId);
+  if (!fs.existsSync(lockPath)) return 0;
+  try {
+    const pid = Number(fs.readFileSync(lockPath, 'utf8').trim());
+    if (isPidAlive(pid)) return pid;
+    // Clean up stale lock file
+    try { fs.unlinkSync(lockPath); } catch {}
+    return 0;
+  } catch {
+    return 0;
+  }
+}
+
+function reconcileWorkerFile(dataDir, missionId, w) {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const liveLockPid = readLiveLockPid(dataDir, missionId, w.workerId);
+  const workerPidAlive = liveLockPid > 0 || isPidAlive(w.pid);
+  let dirty = false;
+
+  const runs = Array.isArray(w.runs) ? w.runs : [];
+  for (const r of runs) {
+    if (!r || r.status !== 'running') continue;
+    const runPid = Number(r.pid || 0);
+    const hasRunPid = Number.isInteger(runPid) && runPid > 0;
+    const runAlive = hasRunPid ? isPidAlive(runPid) : workerPidAlive;
+    const refTs = Date.parse(r.updatedAt || r.startedAt || w.updatedAt || 0) || 0;
+    const staleWithoutPid = !hasRunPid && !liveLockPid && (nowMs - refTs > ORPHAN_RUN_GRACE_MS);
+
+    if ((hasRunPid && !runAlive) || (!hasRunPid && !workerPidAlive && staleWithoutPid) || (!runAlive && !ACTIVE_WORKER_STATUSES.has(w.status))) {
+      const hasReply = Boolean(r.replyPreview && String(r.replyPreview).trim());
+      r.status = hasReply ? 'done' : 'error';
+      r.endedAt = r.endedAt || nowIso;
+      if (!r.durationMs && r.startedAt) {
+        const sMs = Date.parse(r.startedAt);
+        if (Number.isFinite(sMs)) r.durationMs = Math.max(0, nowMs - sMs);
+      }
+      r.liveStreamText = '';
+      if (!hasReply && !r.error) {
+        r.error = '进程已退出，状态已自动收敛';
+      }
+      r.currentAction = hasReply ? '✅ 已交付（自动收敛）' : '⚠️ 进程已退出（自动收敛）';
+      dirty = true;
+    }
+  }
+
+  const stillRunningRuns = runs.filter((r) => r && r.status === 'running');
+  if (ACTIVE_WORKER_STATUSES.has(w.status) && !workerPidAlive && stillRunningRuns.length === 0) {
+    const latestRun = runs[0];
+    w.status = latestRun?.status === 'error' ? 'error' : latestRun?.status === 'done' ? 'done' : 'idle';
+    w.currentTool = '';
+    w.pid = null;
+    w.activity = w.status === 'done' ? '本轮已交付，待命中' : w.status === 'error' ? '前次运行已退出，已自动收敛' : '待命中';
+    w.updatedAt = nowIso;
+    dirty = true;
+  } else if (!workerPidAlive && w.pid) {
+    w.pid = null;
+    dirty = true;
+  }
+
+  if (dirty) {
+    try {
+      atomicWriteJson(workerFilePath(dataDir, missionId, w.workerId), { ...w, runs });
+    } catch {
+      // ignore persistence failure on read path
+    }
+  }
+  return { ...w, runs };
+}
+
 export function createDefaultWorker(workerId, overrides = {}) {
   const safeId = sanitizeWorkerId(workerId);
   const now = new Date().toISOString();
@@ -252,7 +345,8 @@ export function readMissionState(dataDir, missionId) {
     : base;
 
   // Merge per-worker isolated state files (zero write-contention under parallel DSH runs)
-  const workerFiles = listWorkers(dataDir, missionId);
+  const workerFiles = listWorkers(dataDir, missionId).map((w) => reconcileWorkerFile(dataDir, missionId, w));
+  let stateDirty = false;
   if (workerFiles.length > 0) {
     const runMap = new Map();
     for (const r of merged.runs) {
@@ -368,6 +462,73 @@ export function readMissionState(dataDir, missionId) {
     }
   } else {
     merged.workers = [];
+    // Also clean up any legacy top-level running runs when no worker files exist
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    for (const r of merged.runs) {
+      if (r && r.status === 'running') {
+        const runPid = Number(r.pid || 0);
+        const alive = runPid > 0 ? isPidAlive(runPid) : false;
+        const refTs = Date.parse(r.updatedAt || r.startedAt || merged.updatedAt || 0) || 0;
+        if (!alive && nowMs - refTs > ORPHAN_RUN_GRACE_MS) {
+          r.status = r.replyPreview ? 'done' : 'error';
+          r.endedAt = r.endedAt || nowIso;
+          r.currentAction = r.status === 'done' ? '✅ 已交付（自动收敛）' : '⚠️ 进程已退出（自动收敛）';
+          stateDirty = true;
+        }
+      }
+    }
+    if (ACTIVE_WORKER_STATUSES.has(merged.agents.dsh.status)) {
+      const refTs = Date.parse(merged.agents.dsh.updatedAt || merged.updatedAt || 0) || 0;
+      const anyLiveRun = merged.runs.some((r) => r && r.status === 'running');
+      if (!anyLiveRun && nowMs - refTs > ORPHAN_RUN_GRACE_MS) {
+        merged.agents.dsh.status = 'idle';
+        merged.agents.dsh.currentTool = '';
+        merged.agents.dsh.activity = '待命中';
+        merged.agents.dsh.updatedAt = nowIso;
+        stateDirty = true;
+      }
+    }
+  }
+
+  // Reconcile mission-level Antigravity / link status so completed or stale rounds never stay stuck "running"
+  const anyLiveWorker = merged.workers.some((w) => ACTIVE_WORKER_STATUSES.has(w.status));
+  const anyLiveRun = merged.runs.some((r) => r && r.status === 'running');
+  if (!anyLiveWorker && !anyLiveRun) {
+    const stats = computePlanStats(merged.phases);
+    const agyStatus = merged.agents?.antigravity?.status || 'idle';
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const agyUpdatedMs = Date.parse(merged.agents?.antigravity?.updatedAt || merged.updatedAt || 0) || 0;
+
+    if (stats.totalTasks > 0 && stats.doneTasks === stats.totalTasks && ACTIVE_AGY_STATUSES.has(agyStatus)) {
+      merged.agents.antigravity.status = 'done';
+      merged.agents.antigravity.activity = '全部阶段已完成，待命中';
+      merged.agents.antigravity.updatedAt = nowIso;
+      merged.link = { direction: 'idle', label: '全部阶段已完成' };
+      stateDirty = true;
+    } else if (ACTIVE_AGY_STATUSES.has(agyStatus) && agyUpdatedMs > 0 && nowMs - agyUpdatedMs > STALE_AGY_IDLE_MS) {
+      merged.agents.antigravity.status = 'idle';
+      merged.agents.antigravity.activity = '本轮已结束，待命中';
+      merged.agents.antigravity.updatedAt = nowIso;
+      if (merged.link && merged.link.direction !== 'error') {
+        merged.link = { direction: 'idle', label: '通道就绪' };
+      }
+      stateDirty = true;
+    } else if ((agyStatus === 'done' || agyStatus === 'idle') && merged.link && ['active', 'to_dsh', 'to_agy'].includes(merged.link.direction)) {
+      merged.link = { direction: 'idle', label: agyStatus === 'done' ? '本轮已完成' : '通道就绪' };
+      stateDirty = true;
+    }
+  }
+
+  if (stateDirty && existing) {
+    try {
+      const toPersist = { ...merged };
+      delete toPersist.workers;
+      atomicWriteJson(stateFile, { ...toPersist, missionId, updatedAt: new Date().toISOString() });
+    } catch {
+      // ignore persistence failure on read path
+    }
   }
 
   return merged;
@@ -376,8 +537,9 @@ export function readMissionState(dataDir, missionId) {
 export function writeMissionState(dataDir, missionId, state) {
   const dir = missionDir(dataDir, missionId);
   const stateFile = path.join(dir, 'state.json');
+  const { workers: _ephemeralWorkers, ...persistable } = state || {};
   const next = {
-    ...state,
+    ...persistable,
     missionId,
     updatedAt: new Date().toISOString(),
   };

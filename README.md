@@ -1,5 +1,7 @@
 # DSH 协同面板 (`dsh-bridge`)
 
+> **一句话看懂它是干啥用的**：当你让 **Antigravity（主脑）** 把任务派给本地的 **DeepSeek Harness (DSH，打工子代理)** 去干活时，这个插件会在界面里弹出一个「协同总览面板」，让你像看任务进度表一样实时看到：谁在干活、谁在睡觉、总计划完成了多少、DSH 正在调什么工具、以及两边完整的对话记录。
+
 基于 **Antigravity 原生 MCP App** 架构打造的社区可视化协同插件（界面布局灵感源自多 Agent 协同总览），让你在使用 Antigravity 遥控本地 **DeepSeek Harness (DSH)** 模型时，实时看见双端工作状态、总计划分段进度、DSH 任务执行窗口以及完整对话与工具调用分栏。
 
 ![DSH 协同面板预览](./assets/preview.jpg)
@@ -29,7 +31,7 @@
 ### 2. 克隆到 Antigravity 插件目录
 
 ```bash
-git clone https://github.com/sucking114514/dsh-bridge.git ~/.gemini/config/plugins/dsh-bridge
+git clone https://github.com/tumimingxuan/dsh-bridge.git ~/.gemini/config/plugins/dsh-bridge
 cd ~/.gemini/config/plugins/dsh-bridge
 npm install
 npm run build:ui
@@ -57,6 +59,17 @@ npm run build:ui
 - 运行期间，任务计划、对话提示词、工具调用预览及 DSH `sessionId` 会以明文 JSON/JSONL 写入本地 `data/` 目录（默认已被 `.gitignore` 忽略，不会随代码提交）。
 - 随时删除 `data/` 目录即可彻底清空历史记录；如需对外截图分享，请注意遮挡对话分栏中的敏感路径或 `sessionId`。
 - `src/runner.mjs` 默认以只读权限（`--permission-mode read-only`）运行，需修改代码时再显式传入 `--permission-mode workspace-write`。
+
+## 代码目录说明（给新手看的文件导读）
+
+| 路径 | 作用说明 |
+| :--- | :--- |
+| `plugin.json` / `mcp_config.json` | 插件元信息与 MCP 启动配置，告诉 Antigravity 如何加载本插件 |
+| `src/server.mjs` | **MCP 服务端入口**：对外提供 `open_dsh_bridge`、`bridge_set_plan`、`bridge_update_status`、`bridge_get_summary` 等工具，负责把面板打开并同步状态 |
+| `src/runner.mjs` | **DSH 流式执行器**：负责拉起本地 `dsh --json` 子进程，一行行解析它的思考过程、工具调用、Token 消耗与耗时 |
+| `src/store.mjs` | **本地状态仓库**：把计划进度、双端状态和对话日志读写到 `data/` 目录（重启不丢失） |
+| `src/ui/` | **前端可视化面板界面**：包含双端像素头像动画、分段进度条、对话分栏等网页界面代码 |
+| `skills/dsh-bridge-monitor/` | 教 Antigravity 什么时候自动打开和更新这个协同面板的技能说明 |
 
 ## 本地验证
 
