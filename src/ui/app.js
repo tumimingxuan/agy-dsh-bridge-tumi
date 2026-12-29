@@ -332,6 +332,106 @@ function dict() {
   return I18N[state.lang] || I18N.zh;
 }
 
+// Translate backend-generated Chinese system strings when viewing in English
+function localizeSystemText(text) {
+  const s = String(text ?? '');
+  if (!s || state.lang !== 'en') return s;
+
+  const exact = {
+    'DSH 桥接协同面板': 'DSH Bridge Monitor',
+    'DSH 协同面板': 'DSH Bridge Monitor',
+    '尚未开始协同任务。下次遥控 DSH 里的 GPT 时，计划、双端头像状态与实时对话将自动呈现在这里。':
+      'No active mission yet. Master plans, dual-agent avatars, and live logs will appear here once Antigravity delegates a task to DSH.',
+    'Antigravity 与 DSH 模型协同执行任务': 'Antigravity & DSH live collaboration',
+    '主控协调者': 'Orchestrator',
+    '远程执行者': 'Remote Worker',
+    '待命中，准备规划或派发任务': 'Idle, ready to plan or delegate',
+    '休眠待命，等待接收任务': 'Sleeping, waiting for tasks',
+    '等待接收派发任务': 'Waiting for delegated tasks',
+    '待命中': 'Idle',
+    '通道就绪': 'Ready',
+    '调用出错': 'Execution error',
+    '全部阶段已完成': 'All phases completed',
+    '全部阶段已完成，待命中': 'All phases completed, idle',
+    '本轮已完成': 'Round completed',
+    '本轮已结束，待命中': 'Round ended, idle',
+    '本轮已交付，待命中': 'Delivered, idle',
+    '前次运行已退出，已自动收敛': 'Previous run exited (auto-settled)',
+    '进程已退出，状态已自动收敛': 'Process exited (auto-settled)',
+    '前次运行未正常结束，已自动回收': 'Previous run interrupted (reclaimed)',
+    '✅ 已交付（自动收敛）': '✅ Delivered (auto-settled)',
+    '⚠️ 进程已退出（自动收敛）': '⚠️ Process exited (auto-settled)',
+    '✅ 已交付（自动回收）': '✅ Delivered (reclaimed)',
+    '⚠️ 前次运行中断（已回收）': '⚠️ Interrupted (reclaimed)',
+    '正在启动 DSH 会话…': 'Booting DSH session…',
+    '🚀 接收 Antigravity 派发任务': '🚀 Received task from Antigravity',
+    '会话已建立，等待模型思考…': 'Session ready, waiting for model…',
+    '会话已建立，开始分析任务…': 'Session ready, analyzing task…',
+    '深度推理中…': 'Deep reasoning…',
+    '💭 深度推理中…': '💭 Deep reasoning…',
+    '✍️ 正在生成回复…': '✍️ Generating reply…',
+    '正在向 Antigravity 回传结果…': 'Sending result back to Antigravity…',
+    '✅ 已向 Antigravity 交付回复': '✅ Reply delivered to Antigravity',
+    '交付完成 · 等待 Antigravity 验收': 'Delivered · Awaiting Antigravity review',
+    '更新内部待办': 'Update todo list',
+    '读取文件': 'Read file',
+    '写入文件': 'Write file',
+    '编辑文件': 'Edit file',
+    '检索代码': 'Search code',
+    '执行终端命令': 'Run shell command',
+    '联网检索': 'Web search',
+    '工具执行': 'Tool execution',
+    'Antigravity 协作批注': 'Antigravity Note',
+  };
+  if (exact[s]) return exact[s];
+
+  const translateAction = (a) => {
+    if (exact[a]) return exact[a];
+    return a
+      .replace(/^读取\s+/, 'Read ')
+      .replace(/^写入\s+/, 'Write ')
+      .replace(/^修改\s+/, 'Edit ')
+      .replace(/^搜索\s+/, 'Search ')
+      .replace(/^执行\s+/, 'Run ')
+      .replace(/^调用工具\s+/, 'Call tool ');
+  };
+
+  let out = s;
+  out = out.replace(/^阶段\s*(\d+)$/, 'Phase $1');
+  out = out.replace(/^任务\s*(\d+)$/, 'Task $1');
+  out = out.replace(/^(\d+)\s*路已交付$/, '$1 workers delivered');
+  out = out.replace(/^(\d+)\s*路异常$/, '$1 worker(s) failed');
+  out = out.replace(/^⚡\s*(\d+)\/(\d+)\s*并行中$/, '⚡ $1/$2 parallel');
+  out = out.replace(/^(\d+)\/(\d+)\s*个会话并行执行中$/, '$1/$2 sessions running');
+  out = out.replace(/^(\d+)\s*个会话异常$/, '$1 session(s) failed');
+  out = out.replace(/^(\d+)\s*个会话待命中$/, '$1 sessions idle');
+  out = out.replace(/^✅\s*已交付（耗时\s*([^）]+)）$/, '✅ Delivered ($1)');
+  out = out.replace(/^❌\s*执行失败（退出码\s*([^）]+)）$/, '❌ Failed (exit $1)');
+  out = out.replace(/^❌\s*异常退出\s*\(([^)]+)\)$/, '❌ Exited ($1)');
+  out = out.replace(/^⏹️\s*已中断\s*\(([^)]+)\)$/, '⏹️ Interrupted ($1)');
+  out = out.replace(/^已中断\s*\(([^)]+)\)，待命中$/, 'Interrupted ($1), idle');
+  out = out.replace(/^收到中断信号\s*(\S+)，已停止$/, 'Stopped on signal $1');
+  out = out.replace(/^正在启动 DSH 会话（([^）]+)）…$/, 'Booting DSH session ($1)…');
+  out = out.replace(/^🔗\s*会话就绪\s*\(([^)]+)\)$/, '🔗 Session ready ($1)');
+  out = out.replace(/^第\s*(\d+)\s*轮\s*·\s*步骤\s*(\d+)\s*推理中…$/, 'Turn $1 · Step $2 reasoning…');
+  out = out.replace(/^💭\s*步骤\s*(\d+)\s*推理中…$/, '💭 Step $1 reasoning…');
+  out = out.replace(/^派发任务给\s+(.+)$/, 'Delegated to $1');
+  out = out.replace(/^已派发给\s+([^：]+)：(.+)$/, 'Delegated to $1: $2');
+  out = out.replace(/^收到\s+(.+?)\s+交付，正在核查与验收…$/, 'Reviewing delivery from $1…');
+  out = out.replace(/^(.+?)\s+调用异常，准备排查或重试$/, '$1 failed, preparing retry');
+  out = out.replace(/^(.+?)\s+已交付，其余\s*(\d+)\s*路仍在运行…$/, '$1 delivered, $2 worker(s) still running…');
+  out = out.replace(/^已交付「(.+)」，等待下一指令$/, 'Delivered "$1", idle');
+  out = out.replace(/^(.+?)\s+执行失败\s*\(([^)]+)\)$/, '$1 failed ($2)');
+  out = out.replace(/^DSH 进程异常退出（exitCode=([^）]+)）$/, 'DSH exited abnormally (code $1)');
+  out = out.replace(/^DSH 正在(.+)$/, (_, rest) => `DSH: ${translateAction(rest)}`);
+  out = out.replace(/^🔧\s*(.+)$/, (_, rest) => `🔧 ${translateAction(rest)}`);
+  out = out.replace(/^✅\s*完成：(.+)$/, (_, rest) => `✅ Done: ${translateAction(rest)}`);
+  out = out.replace(/^⚠️\s*工具异常：(.+)$/, (_, rest) => `⚠️ Tool error: ${translateAction(rest)}`);
+  out = out.replace(/^已(.+?)，整理下一步…$/, (_, rest) => `Done: ${translateAction(rest)}, planning next…`);
+  if (out === s) out = translateAction(out);
+  return out;
+}
+
 const el = {
   brandDot: document.getElementById('brandDot'),
   missionTitle: document.getElementById('missionTitle'),
@@ -920,7 +1020,7 @@ function renderDshSwarmGrid(workers) {
       selected: state.selectedWorkerId === w.workerId,
       name: displayName,
       model: cleanModel,
-      title: `${displayName} (${w.label || w.workerId}) · ${stLabel}\n${L.swarmTileModelPrefix}: ${cleanModel}\n${w.activity || ''}`,
+      title: `${displayName} (${w.label || w.workerId}) · ${stLabel}\n${L.swarmTileModelPrefix}: ${cleanModel}\n${localizeSystemText(w.activity || '')}`,
     });
     // 仍按完整模型名匹配对应像素立绘
     applyAvatarSprites(tile, w.model);
@@ -932,8 +1032,8 @@ function renderHeaderAndAvatars() {
   const st = state.missionState;
   if (!st) return;
 
-  el.missionTitle.textContent = st.title || L.appTitle;
-  el.missionGoal.textContent = st.goal || L.defaultGoal;
+  el.missionTitle.textContent = localizeSystemText(st.title || L.appTitle);
+  el.missionGoal.textContent = localizeSystemText(st.goal || L.defaultGoal);
 
   const workers = getWorkers();
   const isMulti = workers.length >= 2;
@@ -979,10 +1079,10 @@ function renderHeaderAndAvatars() {
   el.agyStatusChip.dataset.status = agyStatus;
   el.agyName.textContent = agy.name || 'Antigravity';
   el.agyStatusChip.textContent = agyStatusLabel;
-  el.agyActivity.textContent = replacePeer(agy.activity || L.defaultAgyActivity);
+  el.agyActivity.textContent = replacePeer(localizeSystemText(agy.activity || L.defaultAgyActivity));
   const agyModelLabel = !agy.model || agy.model === 'Gemini' || agy.model === 'Claude Sonnet 5.5 Low' ? 'Gemini 4 Neon Low' : agy.model;
   applyAvatarSprites(el.cardAgy, agyModelLabel);
-  const agyRoleLabel = state.lang === 'en' && (!agy.role || agy.role === '主控协调者') ? L.defaultAgyRole : (agy.role || L.defaultAgyRole);
+  const agyRoleLabel = localizeSystemText(agy.role || L.defaultAgyRole);
   el.agyMeta.textContent = `${agyRoleLabel} · ${agyModelLabel}`;
 
   // DSH slot: 1<->1 single avatar OR 1<->N Swarm grid
@@ -1003,7 +1103,7 @@ function renderHeaderAndAvatars() {
     el.dshStatusChip.dataset.status = dshStatus;
     el.dshName.textContent = inferAgentDisplayName(dsh.model, dsh.name);
     el.dshStatusChip.textContent = L.dshStatus[dshStatus] || dshStatus;
-    el.dshActivity.textContent = dsh.activity || L.defaultDshActivity;
+    el.dshActivity.textContent = localizeSystemText(dsh.activity || L.defaultDshActivity);
     el.dshMeta.textContent = formatModelMeta(dsh.model, st.runs);
     applyAvatarSprites(el.cardDsh, dsh.model);
   }
@@ -1021,8 +1121,7 @@ function renderHeaderAndAvatars() {
   };
   el.connectorArrow.textContent = arrowMap[dir] || '⇄';
   const rawConnLabel = link.label || (running ? L.defaultConnectorRunning(peerName) : L.defaultConnectorReady);
-  const displayConnLabel = state.lang === 'en' && rawConnLabel === '通道就绪' ? L.defaultConnectorReady : rawConnLabel;
-  el.connectorLabel.textContent = replacePeer(displayConnLabel);
+  el.connectorLabel.textContent = replacePeer(localizeSystemText(rawConnLabel));
 
   // Message badge
   const chatCount = state.transcript.filter((m) => m.kind === 'prompt' || m.kind === 'reply' || m.kind === 'note').length;
@@ -1052,7 +1151,7 @@ function renderPlan() {
       const weight = Math.max(1, tasks.length);
       const done = tasks.filter((t) => t.status === 'done').length;
       const ratio = tasks.length > 0 ? Math.round((done / tasks.length) * 100) : p.status === 'done' ? 100 : 0;
-      const tip = `${p.title} (${L.phaseStatus[p.status] || p.status} · ${ratio}%)`;
+      const tip = `${localizeSystemText(p.title)} (${L.phaseStatus[p.status] || p.status} · ${ratio}%)`;
       return `<div class="seg-item" data-status="${esc(p.status)}" style="flex:${weight}" title="${esc(tip)}">
         <div class="seg-fill" style="width:${p.status === 'in_progress' ? Math.max(18, ratio) : p.status === 'done' ? 100 : 0}%"></div>
       </div>`;
@@ -1101,7 +1200,7 @@ function renderPlan() {
         <button class="phase-head" type="button" data-toggle-phase="${esc(p.id)}">
           <span class="phase-caret">${isExpanded ? '▾' : '▸'}</span>
           <span class="phase-index">P${idx + 1}</span>
-          <span class="phase-title">${esc(p.title)}</span>
+          <span class="phase-title">${esc(localizeSystemText(p.title))}</span>
           <span class="phase-owner ${esc(ownerCssClass(p.owner))}">${esc(ownerText)}</span>
           <span class="phase-status" data-status="${esc(p.status)}">${esc(countText)}</span>
         </button>
@@ -1168,7 +1267,7 @@ function renderRuns() {
                 .map(
                   (ev) => `<div class="mini-ev" data-status="${esc(ev.status || '')}">
                     <span class="mini-ev-time">${esc(ev.time || '')}</span>
-                    <span class="mini-ev-label">${esc(ev.label || '')}</span>
+                    <span class="mini-ev-label">${esc(localizeSystemText(ev.label || ''))}</span>
                   </div>`
                 )
                 .join('')}
@@ -1191,7 +1290,7 @@ function renderRuns() {
           <span class="run-status-pill" data-status="${esc(r.status)}">${esc(statusLabel)}</span>
         </div>
 
-        <div class="run-current-action">${esc(r.currentAction || (isRunning ? L.runDefaultRunning : L.runDefaultDone))}</div>
+        <div class="run-current-action">${esc(localizeSystemText(r.currentAction || (isRunning ? L.runDefaultRunning : L.runDefaultDone)))}</div>
 
         ${miniFeedHtml}
         ${streamPreview}
@@ -1407,7 +1506,7 @@ function renderSplitPane({ forceStream = false } = {}) {
             return `<div class="trace-row kind-call">
               <div class="trace-row-head">
                 <span class="trace-badge">🔧 ${esc(ev.tool || 'tool')}</span>
-                <span class="trace-summary">${esc(ev.summary || '')}</span>
+                <span class="trace-summary">${esc(localizeSystemText(ev.summary || ''))}</span>
                 <span class="trace-time">${esc(formatClock(ev.time))}</span>
               </div>
               ${inputStr && inputStr !== '{}' ? `<pre class="trace-json">${esc(inputStr.slice(0, 320))}</pre>` : ''}
@@ -1416,7 +1515,7 @@ function renderSplitPane({ forceStream = false } = {}) {
           return `<div class="trace-row kind-result" data-status="${esc(ev.status || 'completed')}">
             <div class="trace-row-head">
               <span class="trace-badge">${esc(ev.status === 'completed' ? L.traceResultOk : L.traceResultErr)}</span>
-              <span class="trace-summary">${esc(ev.summary || ev.tool || '')}</span>
+              <span class="trace-summary">${esc(localizeSystemText(ev.summary || ev.tool || ''))}</span>
               <span class="trace-time">${esc(formatClock(ev.time))}</span>
             </div>
             ${ev.preview ? `<pre class="trace-json">${esc(ev.preview.slice(0, 420))}</pre>` : ''}
@@ -1445,7 +1544,7 @@ function renderSplitPane({ forceStream = false } = {}) {
           : L.speakerAgyPrompt(wTag)
         : m.role === 'dsh'
           ? L.speakerDshReply(wTag, replyModel)
-          : m.title || L.speakerSystem;
+          : localizeSystemText(m.title || L.speakerSystem);
 
     const metaTags = [];
     if (m.meta?.permissionMode) metaTags.push(m.meta.permissionMode);
@@ -1467,7 +1566,7 @@ function renderSplitPane({ forceStream = false } = {}) {
       htmlParts.push(`<div class="live-stream-card">
         <div class="live-stream-head">
           <span class="run-dot" data-status="running"></span>
-          <span>${esc(L.liveStreamWorking(ar.workerLabel || 'DSH', ar.currentAction || L.runDefaultRunning))}</span>
+          <span>${esc(L.liveStreamWorking(ar.workerLabel || 'DSH', localizeSystemText(ar.currentAction || L.runDefaultRunning)))}</span>
         </div>
         ${ar.liveStreamText ? `<div class="msg-body">${renderMarkdown(ar.liveStreamText)}</div>` : ''}
       </div>`);
