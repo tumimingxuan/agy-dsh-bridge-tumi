@@ -30,9 +30,10 @@
         </button>
         <button id="toggleSplitBtn" class="pill-btn split-toggle-btn" type="button" title="展开或收起对话记录分栏">
           <span class="pill-icon">💬</span>
-          <span>对话分栏</span>
+          <span id="toggleSplitLabel">对话分栏</span>
           <span id="msgCountBadge" class="count-badge">0</span>
         </button>
+        <button id="langToggleBtn" class="icon-btn lang-btn" type="button" title="Switch to English" aria-label="Switch language">EN</button>
         <button id="refreshBtn" class="icon-btn" type="button" title="立即同步" aria-label="立即同步">↻</button>
       </div>
     </header>
@@ -100,7 +101,7 @@
                     <span class="status-chip" id="dshStatusChip" data-status="idle">休眠</span>
                   </div>
                   <div class="agent-activity" id="dshActivity">等待接收派发任务</div>
-                  <div class="agent-meta" id="dshMeta">gpt-6.2-sol</div>
+                  <div class="agent-meta" id="dshMeta">DSH</div>
                 </div>
               </button>
 
@@ -113,7 +114,7 @@
         <section class="card plan-card" aria-label="总计划分段进度">
           <div class="card-header">
             <div class="card-title-group">
-              <h2>总计划分段进度</h2>
+              <h2 id="planHeading">总计划分段进度</h2>
               <span class="card-sub" id="planProgressSummary">0 / 0 任务</span>
             </div>
             <span class="percent-pill" id="planPercentPill">0%</span>
@@ -128,8 +129,8 @@
         <section class="card runs-card" aria-label="DSH 任务执行窗口">
           <div class="card-header">
             <div class="card-title-group">
-              <h2>DSH 任务进度窗口</h2>
-              <span class="card-sub">点击任务卡片展开对话分栏</span>
+              <h2 id="runsHeading">DSH 任务进度窗口</h2>
+              <span class="card-sub" id="runsSubtitle">点击任务卡片展开对话分栏</span>
             </div>
             <span class="count-pill" id="runsCountPill">0 次调用</span>
           </div>
@@ -146,7 +147,7 @@
           <div class="split-header-top">
             <button id="closeSplitBtn" class="back-btn" type="button" title="收起分栏">
               <span class="back-arrow">←</span>
-              <span class="back-label">总览</span>
+              <span id="closeSplitLabel" class="back-label">总览</span>
             </button>
             <div class="split-title-wrap">
               <h2 id="splitTitle">反重力 ↔ DSH 对话记录</h2>

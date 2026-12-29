@@ -162,8 +162,9 @@ a { color: var(--info); text-underline-offset: .16em; }
   color: var(--text);
 }
 
-.ctrl-select { display: block; flex: 0 1 10rem; inline-size: 10rem; text-overflow: ellipsis; color-scheme: dark; }
-.ctrl-select option { background: #161b26; color: #e6edf3; }
+.ctrl-select { display: block; flex: 0 1 10rem; inline-size: 10rem; text-overflow: ellipsis; color-scheme: inherit; }
+.ctrl-select option { background: var(--surface); color: var(--text); }
+.lang-btn { inline-size: auto; min-inline-size: 32px; padding-inline: 7px; font-size: .74rem; font-weight: 700; letter-spacing: .02em; }
 .pill-btn, .mini-pill-btn, .task-run-link { border-radius: 999px; }
 .pill-icon { flex: none; font-size: .82em; }
 .quota-btn { max-inline-size: 13rem; }

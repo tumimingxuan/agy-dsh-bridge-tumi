@@ -99,8 +99,17 @@ async function queryProfile(profileName) {
 }
 
 const targets = argProfile ? [argProfile] : ['web', 'desktop'];
+let anySuccess = false;
+let lastErr = null;
 for (const name of targets) {
-  const items = await queryProfile(name);
+  let items;
+  try {
+    items = await queryProfile(name);
+    anySuccess = true;
+  } catch (err) {
+    lastErr = err;
+    continue;
+  }
   const ready = items.filter((a) => a.snapshot);
   console.log(`=== Profile: ${name} (accounts=${items.length}, ready=${ready.length}) ===`);
   for (const item of items) {
@@ -126,4 +135,7 @@ for (const name of targets) {
     }
   }
   if (!argProfile && ready.length > 0) break;
+}
+if (!anySuccess && lastErr) {
+  throw lastErr;
 }

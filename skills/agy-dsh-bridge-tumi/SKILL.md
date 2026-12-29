@@ -1,6 +1,6 @@
 ---
 name: agy-dsh-bridge-tumi
-description: Open and drive the Swarm-style visual collaboration dashboard (MCP App) whenever delegating tasks between Google Antigravity and local DeepSeek Harness (DSH) models. Displays animated dual-state pixel avatars (default AGY/DSH + 10 switchable model skins), phased plan progress bars, live DSH task windows, and clickable split-pane chat & tool traces.
+description: Open and drive the Swarm-style visual collaboration dashboard (MCP App) whenever delegating tasks between Google Antigravity and local DeepSeek Harness (DSH) models. Features a built-in EN/ZH UI toggle, animated dual-state pixel avatars (default AGY/DSH + 10 switchable model skins incl. ChatGPT 0%-quota Dragon Girl easter egg), phased plan progress bars, live DSH task windows, and clickable split-pane chat & tool traces.
 ---
 
 # AGY × DSH Visual Collaboration Dashboard (`agy-dsh-bridge-tumi`)

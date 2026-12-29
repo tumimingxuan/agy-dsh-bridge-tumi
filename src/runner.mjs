@@ -22,6 +22,20 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
 const DEFAULT_BASE_PATCH = path.join(ROOT_DIR, 'resources', 'web-as-headless-gpt62.patch.yml');
 
+function findNpmDshBinScript(startDir) {
+  const candidates = [];
+  if (startDir) {
+    candidates.push(path.join(startDir, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'));
+  }
+  if (process.env.APPDATA) {
+    candidates.push(path.join(process.env.APPDATA, 'npm', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'));
+  }
+  if (process.env.NVM_SYMLINK) {
+    candidates.push(path.join(process.env.NVM_SYMLINK, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'));
+  }
+  return candidates.find((p) => fs.existsSync(p)) || '';
+}
+
 function resolveDshRuntime() {
   if (process.env.DSH_CMD && process.env.DSH_CMD.trim()) {
     return { mode: 'cmd', cmd: process.env.DSH_CMD.trim() };
@@ -32,7 +46,6 @@ function resolveDshRuntime() {
     process.env.ProgramFiles ? path.join(process.env.ProgramFiles, 'DeepSeekHarness') : '',
     'C:\\DeepSeekHarness',
     'D:\\DeepSeekHarness',
-    'E:\\DaFeiYu\\deepseek',
   ].filter(Boolean);
   for (const dir of candidates) {
     const exe = path.join(dir, 'DeepSeek Harness.exe');
@@ -46,6 +59,10 @@ function resolveDshRuntime() {
     }
     const cmd = path.join(dir, 'resources', 'runtime', 'cli', 'bin', 'dsh.cmd');
     if (fs.existsSync(cmd)) return { mode: 'cmd', cmd };
+  }
+  const npmBinJs = findNpmDshBinScript('');
+  if (npmBinJs) {
+    return { mode: 'node-script', script: npmBinJs };
   }
   return { mode: 'cmd', cmd: 'dsh' };
 }
@@ -209,7 +226,16 @@ async function main() {
     process.exit(3);
   };
   acquireWorkerLock();
+  let overridePatchPath = '';
+  const cleanupTempPatch = () => {
+    if (overridePatchPath && fs.existsSync(overridePatchPath)) {
+      try {
+        fs.unlinkSync(overridePatchPath);
+      } catch {}
+    }
+  };
   const releaseWorkerLock = () => {
+    cleanupTempPatch();
     try {
       if (fs.existsSync(workerLockPath) && fs.readFileSync(workerLockPath, 'utf8').trim() === String(process.pid)) {
         fs.unlinkSync(workerLockPath);
@@ -235,7 +261,6 @@ async function main() {
   writePrefs(dataDir, { activeMissionId: missionId });
 
   // Build optional override patch when provider/model/reasoningEffort differ from base
-  let overridePatchPath = '';
   const isCompositeModelKey = modelDisplay.includes('::');
   const [parsedProvider, parsedModel] = isCompositeModelKey
     ? [modelDisplay.slice(0, modelDisplay.indexOf('::')), modelDisplay.slice(modelDisplay.indexOf('::') + 2)]
@@ -453,10 +478,22 @@ async function main() {
           windowsHide: true,
         }
       );
+    } else if (runtime.mode === 'node-script') {
+      child = spawn(
+        process.execPath,
+        [runtime.script, ...cliArgs],
+        {
+          cwd: opts.cwd,
+          env: safeEnv,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+        }
+      );
     } else if (/\.(cmd|bat)$/i.test(runtime.cmd)) {
       const parentInstall = path.resolve(path.dirname(runtime.cmd), '..', '..', '..', '..');
       const siblingExe = path.join(parentInstall, 'DeepSeek Harness.exe');
       const siblingAsar = path.join(parentInstall, 'resources', 'app.asar');
+      const siblingNpmBin = findNpmDshBinScript(path.dirname(runtime.cmd));
       if (fs.existsSync(siblingExe) && fs.existsSync(siblingAsar)) {
         child = spawn(
           siblingExe,
@@ -472,6 +509,17 @@ async function main() {
             windowsHide: true,
           }
         );
+      } else if (siblingNpmBin) {
+        child = spawn(
+          process.execPath,
+          [siblingNpmBin, ...cliArgs],
+          {
+            cwd: opts.cwd,
+            env: safeEnv,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            windowsHide: true,
+          }
+        );
       } else {
         throw new Error(
           `Refusing to invoke Windows batch wrapper (${runtime.cmd}) via shell. Set DSH_INSTALL_DIR or point DSH_CMD to a direct executable.`
@@ -480,6 +528,7 @@ async function main() {
     } else {
       child = spawn(runtime.cmd, cliArgs, {
         cwd: opts.cwd,
+        env: safeEnv,
         shell: false,
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
@@ -710,9 +759,25 @@ async function main() {
   });
 
   let finalized = false;
+  let timedOut = false;
+  let killFollowupTimer = null;
+  const timeoutTimer = setTimeout(() => {
+    if (finalized) return;
+    timedOut = true;
+    stderrLines.push(`Execution timed out after ${opts.timeoutSec}s`);
+    try { child?.kill('SIGTERM'); } catch {}
+    killFollowupTimer = setTimeout(() => {
+      try { child?.kill('SIGKILL'); } catch {}
+    }, 3000);
+    killFollowupTimer.unref?.();
+  }, opts.timeoutSec * 1000);
+  timeoutTimer.unref?.();
+
   const handleAbortSignal = (sig) => {
     if (finalized) return;
     finalized = true;
+    clearTimeout(timeoutTimer);
+    if (killFollowupTimer) clearTimeout(killFollowupTimer);
     try { child?.kill('SIGTERM'); } catch {}
     const now = new Date().toISOString();
     try {
@@ -741,21 +806,16 @@ async function main() {
   process.once('SIGTERM', () => handleAbortSignal('SIGTERM'));
 
   const exitCode = await new Promise((resolve) => {
-    child.on('close', (code) => resolve(code ?? 1));
+    child.on('close', (code) => resolve(code ?? (timedOut ? 124 : 1)));
     child.on('error', (err) => {
       stderrLines.push(String(err.message || err));
       resolve(1);
     });
   });
   finalized = true;
-
-  if (overridePatchPath && fs.existsSync(overridePatchPath)) {
-    try {
-      fs.unlinkSync(overridePatchPath);
-    } catch {
-      // ignore
-    }
-  }
+  clearTimeout(timeoutTimer);
+  if (killFollowupTimer) clearTimeout(killFollowupTimer);
+  cleanupTempPatch();
 
   const replyText = finalText !== null ? finalText : textChunks.join('');
   const durationMs = Date.now() - startedMs;

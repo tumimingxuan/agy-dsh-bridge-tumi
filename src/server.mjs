@@ -15,12 +15,14 @@ import {
   computePlanStats,
   createDefaultState,
   listMissions,
+  listWorkers,
   readMissionState,
   readTranscriptIncremental,
   resolveActiveMissionId,
   resolveDataDir,
   sanitizeMissionId,
   updateMissionState,
+  updateWorkerState,
   writePrefs,
 } from './store.mjs';
 
@@ -573,6 +575,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         title: 'Antigravity 协作批注',
         text: args.note.trim(),
       });
+    }
+
+    if (args.dshStatus || typeof args.dshActivity === 'string') {
+      const existingWorkers = listWorkers(DATA_DIR, missionId);
+      if (existingWorkers.length === 1) {
+        updateWorkerState(DATA_DIR, missionId, existingWorkers[0].workerId, (w) => {
+          if (args.dshStatus) w.status = args.dshStatus;
+          if (typeof args.dshActivity === 'string') w.activity = args.dshActivity;
+          w.updatedAt = now;
+          return w;
+        });
+      }
     }
 
     const stats = computePlanStats(updated.phases);

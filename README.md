@@ -10,8 +10,10 @@
 
 - **Animated Dual-State Pixel Avatars & Live Signal Link**
   - Both Antigravity and DSH display idle/sleeping (`ZZ`) vs. working (3-frame sprite sheet) pixel animations with color-coded status rings across planning, delegating, waiting, thinking, tool calls, streaming, reviewing, done, and error states (respects `prefers-reduced-motion`).
-  - **Built-in Default + 10 Model Skins**: Defaults to the classic DSH Big Fish avatar (including for DeepSeek models) and automatically matches or lets you manually switch between **ChatGPT**, **ChatGPT Dragon Girl**, **Claude**, **Gemini**, **GLM**, **Grok**, **Hunyuan**, **Kimi**, **MiniMax**, and **Qwen**.
+  - **Built-in Default + 10 Model Skins (with Quota Easter Egg)**: Defaults to the classic DSH Big Fish avatar (including for DeepSeek models) and automatically matches or lets you manually switch between **ChatGPT**, **🐉 ChatGPT Dragon Girl (0% Quota / "Aba-Aba" mode)**, **Claude**, **Gemini**, **GLM**, **Grok**, **Hunyuan**, **Kimi**, **MiniMax**, and **Qwen**. When ChatGPT quota hits `0%`, Auto mode automatically switches from normal ChatGPT to Dragon Girl!
   - Supports multi-worker concurrent Swarm grid views with clean model naming and auto-follow for the latest mission.
+- **Built-in `EN / 中` Bilingual UI Toggle**
+  - Automatically detects your system/host language on first open and provides a one-click **`EN / 中`** switch right in the top bar (persisted locally).
 - **Phased Plan Progress Bar**
   - Visualizes weighted multi-phase progress with collapsible phase cards and one-click jump to the linked DSH conversation trace.
 - **Real-Time DSH Streaming Task Window**

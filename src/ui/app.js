@@ -6,41 +6,304 @@ import {
 
 const app = new App({ name: 'DSH Bridge Monitor', version: '1.0.0' }, {});
 
-const AGY_STATUS_LABELS = {
-  idle: '待命',
-  planning: '规划中',
-  delegating: '派活中',
-  waiting: '等待 DSH',
-  reviewing: '审查验收',
-  working: '执行中',
-  done: '已完成',
-  error: '异常',
-};
+const LANG_STORAGE_KEY = 'dsh_bridge_lang_v1';
 
-const DSH_STATUS_LABELS = {
-  idle: '休眠',
-  booting: '启动中',
-  thinking: '思考中',
-  tool: '调用工具',
-  responding: '生成回复',
-  done: '已交付',
-  error: '执行失败',
-};
+function detectInitialLang() {
+  try {
+    const saved = window.localStorage?.getItem(LANG_STORAGE_KEY);
+    if (saved === 'zh' || saved === 'en') return saved;
+  } catch {}
+  const navLang = String(navigator.language || navigator.userLanguage || '').toLowerCase();
+  return navLang.startsWith('zh') ? 'zh' : 'en';
+}
 
-const PHASE_STATUS_LABELS = {
-  pending: '待开始',
-  in_progress: '进行中',
-  done: '已完成',
-  blocked: '受阻',
-};
+function saveLang(lang) {
+  try {
+    window.localStorage?.setItem(LANG_STORAGE_KEY, lang);
+  } catch {}
+}
 
-const OWNER_LABELS = {
-  antigravity: 'Antigravity',
-  dsh: 'DSH',
-  both: '协同',
+const I18N = {
+  zh: {
+    appTitle: 'DSH 协同面板',
+    defaultGoal: 'Antigravity ↔ DSH 实时协同',
+    langSwitchText: 'EN',
+    langSwitchTitle: 'Switch to English',
+    missionSelectTitle: '切换协同任务',
+    noMissions: '暂无任务',
+    quotaCheck: '查额度',
+    quotaChecking: '查询中…',
+    quotaTitleDefault: '点击查询 ChatGPT 5h / 7d 剩余额度',
+    quotaFailTitle: (e) => `额度查询失败：${e}（点击重试）`,
+    quotaWinTip: (w) => `[${w.label}] 剩余 ${w.remainingPercent}%（已用 ${w.usedPercent}%）刷新: ${w.resetsAt}`,
+    quotaClickRefresh: '点击刷新',
+    toggleSplitLabel: '对话分栏',
+    toggleSplitTitle: '展开或收起对话记录分栏',
+    refreshTitle: '立即同步',
+    liveIdle: '已连接 · 待命',
+    liveMultiRunning: (a, t) => `DSH 并行中 · ${a}/${t} 路`,
+    liveSingleRunning: (st) => `DSH 执行中 · ${st}`,
+    liveError: '存在异常',
+    liveAgyActive: (st) => `Antigravity ${st}`,
+    liveDone: '协同已完成',
+    liveRetry: '同步重试中',
+    liveBootFailed: '初始化失败',
+    agyStatus: {
+      idle: '待命',
+      planning: '规划中',
+      delegating: '派活中',
+      waiting: '等待 DSH',
+      reviewing: '审查验收',
+      working: '执行中',
+      done: '已完成',
+      error: '异常',
+    },
+    agyWaitingPeer: (peer) => `等待 ${peer}`,
+    dshStatus: {
+      idle: '休眠',
+      booting: '启动中',
+      thinking: '思考中',
+      tool: '调用工具',
+      responding: '生成回复',
+      done: '已交付',
+      error: '执行失败',
+    },
+    phaseStatus: {
+      pending: '待开始',
+      in_progress: '进行中',
+      done: '已完成',
+      blocked: '受阻',
+    },
+    ownerLabels: {
+      antigravity: 'Antigravity',
+      dsh: 'DSH',
+      both: '协同',
+    },
+    avatarAuto: '🎨 头像: 自动',
+    avatarSkins: {
+      dsh: '🐟 大肥鱼 (默认)',
+      chatgpt: 'ChatGPT',
+      'chatgpt-alt': '🐉 ChatGPT 龙娘 (无额度/降智)',
+      claude: 'Claude',
+      gemini: 'Gemini',
+      glm: 'GLM',
+      grok: 'Grok',
+      hunyuan: '混元 Hunyuan',
+      kimi: 'Kimi',
+      minimax: 'MiniMax',
+      qwen: 'Qwen',
+    },
+    avatarTip: (m) => `手动切换头像（${m ? `当前模型: ${m}` : '当前默认模型'}）`,
+    defaultAgyRole: '主控协调者',
+    defaultAgyActivity: '待命中',
+    defaultDshActivity: '等待接收派发任务',
+    defaultConnectorReady: '通道就绪',
+    defaultConnectorRunning: (peer) => `${peer} 执行中`,
+    unspecifiedModel: '未指定模型',
+    swarmRunning: (a, t) => `${a}/${t} 运行`,
+    swarmSessions: (t) => `${t} 个会话`,
+    swarmAllTitle: (t) => `查看全部 ${t} 个 DSH 会话`,
+    swarmTileModelPrefix: '模型',
+    planHeading: '总计划分段进度',
+    planSummary: (d, t) => `${d} / ${t} 任务`,
+    planEmpty: '暂无总计划分段。Antigravity 启动协同任务时会自动生成分段计划。',
+    taskViewChat: '查看对话 ↗',
+    taskViewChatTitle: '在分栏查看此次 DSH 对话',
+    runsHeading: 'DSH 任务进度窗口',
+    runsSubtitle: '点击任务卡片展开对话分栏',
+    runsCountMulti: (r, t) => `${r} 路并行 · 共 ${t} 次`,
+    runsCountSingle: (t) => `${t} 次调用`,
+    runsEmpty: '当前筛选下尚无 DSH 执行记录。派发任务后，可在此实时看到工具调用与进度，点击即可查看完整对话。',
+    runStatusRunning: '执行中',
+    runStatusDone: '已交付',
+    runStatusFailed: '失败',
+    runDefaultRunning: '正在执行…',
+    runDefaultDone: '已完成',
+    runViewing: '查看中',
+    runViewChat: '查看对话 →',
+    closeSplitLabel: '总览',
+    closeSplitTitle: '收起分栏',
+    closeSplitIconTitle: '关闭分栏',
+    splitScopeAll: '查看全部',
+    splitScopeTimeline: '全部时间轴',
+    splitScopeTitle: '切换查看单次任务或全部对话',
+    splitTabAllTimeline: '🌐 全部时间轴',
+    splitSingleTitle: '单次 DSH 任务对话',
+    splitToolsCount: (n) => `${n} 次工具`,
+    splitWorkerChannel: (label) => `${label} 对话频道`,
+    splitWorkerSub: (st, n) => `${st} · ${n} 轮调用`,
+    splitAllMultiTitle: '反重力 ↔ 全员 DSH 时间轴',
+    splitAllSingleTitle: '反重力 ↔ DSH 对话记录',
+    splitAllMultiSub: (w, r) => `${w} 个并发会话 · 共 ${r} 轮调用`,
+    splitAllSingleSub: (r) => `全部任务 · 共 ${r} 轮调用`,
+    splitCurrentSession: (sid) => `当前 DSH Session: ${sid}`,
+    filterAll: '全部',
+    filterChat: '仅对话',
+    filterTools: '工具轨迹',
+    searchPlaceholder: '搜索对话或文件…',
+    autoScroll: '自动滚动',
+    autoScrollTitle: '自动滚动到最新消息',
+    traceToolCalls: (n) => `${n} 次工具调用`,
+    traceThoughts: (n) => `${n} 段推理`,
+    traceEventsFallback: (n) => `${n} 条执行轨迹`,
+    traceHead: (txt) => `⚙️ DSH 执行轨迹：${txt}`,
+    traceThinking: '💭 推理片段',
+    traceResultOk: '✅ 返回',
+    traceResultErr: '⚠️ 异常',
+    speakerAgyNote: 'Antigravity · 协作批注',
+    speakerAgyPrompt: (w) => `Antigravity → 派发给${w || ' DSH'}`,
+    speakerDshReply: (w, m) => `DSH${w}${m ? ` (${m})` : ''} → 交付回复`,
+    speakerSystem: '系统消息',
+    liveStreamWorking: (w, act) => `${w} 正在实时工作：${act}`,
+    splitEmpty: '当前筛选条件下暂无对话或工具轨迹记录。',
+    composerPlaceholder: '给 Antigravity 留言（例如：让 DSH 接着补一下单测）… Ctrl+Enter 发送',
+    composerSend: '发送指令',
+    composerSending: '发送中…',
+    composerSent: '已发送给 Antigravity',
+    composerFailed: (e) => `发送失败：${e}`,
+  },
+  en: {
+    appTitle: 'DSH Bridge Monitor',
+    defaultGoal: 'Antigravity ↔ DSH Live Collaboration',
+    langSwitchText: '中',
+    langSwitchTitle: '切换为简体中文',
+    missionSelectTitle: 'Switch mission',
+    noMissions: 'No missions',
+    quotaCheck: 'Quota',
+    quotaChecking: 'Checking…',
+    quotaTitleDefault: 'Click to check ChatGPT 5h / 7d remaining quota',
+    quotaFailTitle: (e) => `Quota check failed: ${e} (click to retry)`,
+    quotaWinTip: (w) => `[${w.label}] ${w.remainingPercent}% left (${w.usedPercent}% used) · Resets: ${w.resetsAt}`,
+    quotaClickRefresh: 'Click to refresh',
+    toggleSplitLabel: 'Logs',
+    toggleSplitTitle: 'Toggle split-pane conversation & tool trace',
+    refreshTitle: 'Sync now',
+    liveIdle: 'Connected · Idle',
+    liveMultiRunning: (a, t) => `DSH Parallel · ${a}/${t}`,
+    liveSingleRunning: (st) => `DSH Live · ${st}`,
+    liveError: 'Error',
+    liveAgyActive: (st) => `Antigravity ${st}`,
+    liveDone: 'Completed',
+    liveRetry: 'Retrying sync…',
+    liveBootFailed: 'Init failed',
+    agyStatus: {
+      idle: 'Idle',
+      planning: 'Planning',
+      delegating: 'Delegating',
+      waiting: 'Waiting DSH',
+      reviewing: 'Reviewing',
+      working: 'Working',
+      done: 'Done',
+      error: 'Error',
+    },
+    agyWaitingPeer: (peer) => `Waiting ${peer}`,
+    dshStatus: {
+      idle: 'Sleeping',
+      booting: 'Booting',
+      thinking: 'Thinking',
+      tool: 'Running Tool',
+      responding: 'Responding',
+      done: 'Delivered',
+      error: 'Failed',
+    },
+    phaseStatus: {
+      pending: 'Pending',
+      in_progress: 'In Progress',
+      done: 'Done',
+      blocked: 'Blocked',
+    },
+    ownerLabels: {
+      antigravity: 'Antigravity',
+      dsh: 'DSH',
+      both: 'Shared',
+    },
+    avatarAuto: '🎨 Avatar: Auto',
+    avatarSkins: {
+      dsh: '🐟 Big Fish (Default)',
+      chatgpt: 'ChatGPT',
+      'chatgpt-alt': '🐉 ChatGPT Dragon Girl (0% Quota)',
+      claude: 'Claude',
+      gemini: 'Gemini',
+      glm: 'GLM',
+      grok: 'Grok',
+      hunyuan: 'Hunyuan',
+      kimi: 'Kimi',
+      minimax: 'MiniMax',
+      qwen: 'Qwen',
+    },
+    avatarTip: (m) => `Override avatar skin (${m ? `Current: ${m}` : 'Default model'})`,
+    defaultAgyRole: 'Orchestrator',
+    defaultAgyActivity: 'Idle',
+    defaultDshActivity: 'Waiting for delegated tasks',
+    defaultConnectorReady: 'Ready',
+    defaultConnectorRunning: (peer) => `${peer} running`,
+    unspecifiedModel: 'Unspecified model',
+    swarmRunning: (a, t) => `${a}/${t} active`,
+    swarmSessions: (t) => `${t} sessions`,
+    swarmAllTitle: (t) => `View all ${t} DSH sessions`,
+    swarmTileModelPrefix: 'Model',
+    planHeading: 'Master Plan Progress',
+    planSummary: (d, t) => `${d} / ${t} tasks`,
+    planEmpty: 'No master plan phases yet. Phases appear automatically when Antigravity starts a mission.',
+    taskViewChat: 'View chat ↗',
+    taskViewChatTitle: 'Open this DSH run in split pane',
+    runsHeading: 'DSH Live Task Window',
+    runsSubtitle: 'Click a task card to inspect conversation & tools',
+    runsCountMulti: (r, t) => `${r} parallel · ${t} runs`,
+    runsCountSingle: (t) => `${t} runs`,
+    runsEmpty: 'No DSH runs yet under this filter. Dispatched runs appear here in real time.',
+    runStatusRunning: 'Running',
+    runStatusDone: 'Delivered',
+    runStatusFailed: 'Failed',
+    runDefaultRunning: 'Running…',
+    runDefaultDone: 'Completed',
+    runViewing: 'Viewing',
+    runViewChat: 'View chat →',
+    closeSplitLabel: 'Overview',
+    closeSplitTitle: 'Close split pane',
+    closeSplitIconTitle: 'Close split pane',
+    splitScopeAll: 'View All',
+    splitScopeTimeline: 'All Timeline',
+    splitScopeTitle: 'Switch between single run and full timeline',
+    splitTabAllTimeline: '🌐 All Timeline',
+    splitSingleTitle: 'DSH Task Conversation',
+    splitToolsCount: (n) => `${n} tools`,
+    splitWorkerChannel: (label) => `${label} Channel`,
+    splitWorkerSub: (st, n) => `${st} · ${n} runs`,
+    splitAllMultiTitle: 'Antigravity ↔ All DSH Timeline',
+    splitAllSingleTitle: 'Antigravity ↔ DSH Conversation',
+    splitAllMultiSub: (w, r) => `${w} concurrent sessions · ${r} runs`,
+    splitAllSingleSub: (r) => `All tasks · ${r} runs`,
+    splitCurrentSession: (sid) => `Current DSH Session: ${sid}`,
+    filterAll: 'All',
+    filterChat: 'Chat',
+    filterTools: 'Tools',
+    searchPlaceholder: 'Search messages or files…',
+    autoScroll: 'Auto-scroll',
+    autoScrollTitle: 'Auto-scroll to latest message',
+    traceToolCalls: (n) => `${n} tool call${n === 1 ? '' : 's'}`,
+    traceThoughts: (n) => `${n} thought${n === 1 ? '' : 's'}`,
+    traceEventsFallback: (n) => `${n} trace events`,
+    traceHead: (txt) => `⚙️ DSH Trace: ${txt}`,
+    traceThinking: '💭 Reasoning',
+    traceResultOk: '✅ Result',
+    traceResultErr: '⚠️ Error',
+    speakerAgyNote: 'Antigravity · Note',
+    speakerAgyPrompt: (w) => `Antigravity → Delegated to${w || ' DSH'}`,
+    speakerDshReply: (w, m) => `DSH${w}${m ? ` (${m})` : ''} → Reply`,
+    speakerSystem: 'System',
+    liveStreamWorking: (w, act) => `${w} working live: ${act}`,
+    splitEmpty: 'No messages or tool traces match the current filter.',
+    composerPlaceholder: 'Send a follow-up to Antigravity (e.g. ask DSH to add unit tests)… Ctrl+Enter to send',
+    composerSend: 'Send',
+    composerSending: 'Sending…',
+    composerSent: 'Sent to Antigravity',
+    composerFailed: (e) => `Send failed: ${e}`,
+  },
 };
 
 const state = {
+  lang: detectInitialLang(),
   missionId: null,
   missions: [],
   missionState: null,
@@ -55,11 +318,19 @@ const state = {
   search: '',
   autoScroll: true,
   expandedPhases: new Map(), // phaseId -> boolean
+  accordionState: new Map(), // accordionKey -> boolean
+  lastSplitStreamKey: '',
   canMessage: false,
   pollTimer: null,
   tickTimer: null,
   inFlight: false,
+  syncSeq: 0,
+  pendingSyncOpts: null,
 };
+
+function dict() {
+  return I18N[state.lang] || I18N.zh;
+}
 
 const el = {
   brandDot: document.getElementById('brandDot'),
@@ -71,7 +342,9 @@ const el = {
   quotaBtn: document.getElementById('quotaBtn'),
   quotaText: document.getElementById('quotaText'),
   toggleSplitBtn: document.getElementById('toggleSplitBtn'),
+  toggleSplitLabel: document.getElementById('toggleSplitLabel'),
   msgCountBadge: document.getElementById('msgCountBadge'),
+  langToggleBtn: document.getElementById('langToggleBtn'),
   refreshBtn: document.getElementById('refreshBtn'),
 
   workspaceSplit: document.getElementById('workspaceSplit'),
@@ -97,17 +370,21 @@ const el = {
   dshActivity: document.getElementById('dshActivity'),
   dshMeta: document.getElementById('dshMeta'),
 
+  planHeading: document.getElementById('planHeading'),
   planProgressSummary: document.getElementById('planProgressSummary'),
   planPercentPill: document.getElementById('planPercentPill'),
   segmentedBar: document.getElementById('segmentedBar'),
   phaseList: document.getElementById('phaseList'),
 
+  runsHeading: document.getElementById('runsHeading'),
+  runsSubtitle: document.getElementById('runsSubtitle'),
   runsCountPill: document.getElementById('runsCountPill'),
   runsWorkerFilter: document.getElementById('runsWorkerFilter'),
   runsList: document.getElementById('runsList'),
 
   splitPane: document.getElementById('splitPane'),
   closeSplitBtn: document.getElementById('closeSplitBtn'),
+  closeSplitLabel: document.getElementById('closeSplitLabel'),
   closeSplitIconBtn: document.getElementById('closeSplitIconBtn'),
   splitTitle: document.getElementById('splitTitle'),
   splitSub: document.getElementById('splitSub'),
@@ -123,6 +400,54 @@ const el = {
   composerSendBtn: document.getElementById('composerSendBtn'),
   composerStatus: document.getElementById('composerStatus'),
 };
+
+function applyStaticI18n() {
+  const L = dict();
+  document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
+  document.title = L.appTitle;
+  if (el.langToggleBtn) {
+    el.langToggleBtn.textContent = L.langSwitchText;
+    el.langToggleBtn.title = L.langSwitchTitle;
+  }
+  if (el.missionSelect) {
+    el.missionSelect.title = L.missionSelectTitle;
+    el.missionSelect.setAttribute('aria-label', L.missionSelectTitle);
+  }
+  if (el.toggleSplitBtn) el.toggleSplitBtn.title = L.toggleSplitTitle;
+  if (el.toggleSplitLabel) el.toggleSplitLabel.textContent = L.toggleSplitLabel;
+  if (el.refreshBtn) {
+    el.refreshBtn.title = L.refreshTitle;
+    el.refreshBtn.setAttribute('aria-label', L.refreshTitle);
+  }
+  if (el.planHeading) el.planHeading.textContent = L.planHeading;
+  if (el.runsHeading) el.runsHeading.textContent = L.runsHeading;
+  if (el.runsSubtitle) el.runsSubtitle.textContent = L.runsSubtitle;
+  if (el.closeSplitBtn) el.closeSplitBtn.title = L.closeSplitTitle;
+  if (el.closeSplitLabel) el.closeSplitLabel.textContent = L.closeSplitLabel;
+  if (el.closeSplitIconBtn) {
+    el.closeSplitIconBtn.title = L.closeSplitIconTitle;
+    el.closeSplitIconBtn.setAttribute('aria-label', L.closeSplitIconTitle);
+  }
+  if (el.splitScopeBtn) el.splitScopeBtn.title = L.splitScopeTitle;
+  if (el.traceSearchInput) {
+    el.traceSearchInput.placeholder = L.searchPlaceholder;
+    el.traceSearchInput.setAttribute('aria-label', L.searchPlaceholder);
+  }
+  if (el.autoScrollBtn) {
+    el.autoScrollBtn.textContent = L.autoScroll;
+    el.autoScrollBtn.title = L.autoScrollTitle;
+  }
+  if (el.composerInput) el.composerInput.placeholder = L.composerPlaceholder;
+  if (el.composerSendBtn) el.composerSendBtn.textContent = L.composerSend;
+  document.querySelectorAll('.filter-btn').forEach((btn) => {
+    const f = btn.dataset.filter;
+    if (f === 'all') btn.textContent = L.filterAll;
+    else if (f === 'chat') btn.textContent = L.filterChat;
+    else if (f === 'tools') btn.textContent = L.filterTools;
+  });
+  populateAvatarSkinSelect();
+  syncAvatarSkinSelectValue();
+}
 
 function esc(s) {
   return String(s ?? '')
@@ -175,11 +500,17 @@ function renderMarkdown(md) {
     }
   };
 
-  const inline = (txt) =>
-    esc(txt)
-      .replace(/`([^`]+)`/g, '<code>$1</code>')
+  const inline = (txt) => {
+    const codeTokens = [];
+    const safe = esc(txt).replace(/`([^`]+)`/g, (_m, code) => {
+      const idx = codeTokens.push(`<code>${code}</code>`) - 1;
+      return `\u0000CODE${idx}\u0000`;
+    });
+    return safe
       .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-      .replace(/\*([^*]+)\*/g, '<em>$1</em>');
+      .replace(/\*([^*]+)\*/g, '<em>$1</em>')
+      .replace(/\u0000CODE(\d+)\u0000/g, (_m, i) => codeTokens[Number(i)] || '');
+  };
 
   for (const raw of lines) {
     const trimmed = raw.trim();
@@ -236,9 +567,10 @@ function isAnyRunActive() {
 }
 
 function renderMissionSelect() {
+  const L = dict();
   const list = state.missions || [];
   if (list.length === 0) {
-    el.missionSelect.innerHTML = '<option value="">暂无任务</option>';
+    el.missionSelect.innerHTML = `<option value="">${esc(L.noMissions)}</option>`;
     el.missionSelect.disabled = true;
     return;
   }
@@ -254,19 +586,24 @@ function renderMissionSelect() {
   el.missionSelect.innerHTML = html;
 }
 
+function isQuotaDepleted() {
+  const q = state.quota;
+  if (!q || !q.ok || !Array.isArray(q.windows) || q.windows.length === 0) return false;
+  return q.windows.some((w) => typeof w.remainingPercent === 'number' && w.remainingPercent <= 0);
+}
+
 function renderQuota() {
+  const L = dict();
   const q = state.quota;
   if (!q || !q.ok || !Array.isArray(q.windows) || q.windows.length === 0) {
-    el.quotaText.textContent = '查额度';
-    el.quotaBtn.title = q?.error ? `额度查询失败：${q.error}（点击重试）` : '点击查询 ChatGPT 5h / 7d 剩余额度';
+    el.quotaText.textContent = L.quotaCheck;
+    el.quotaBtn.title = q?.error ? L.quotaFailTitle(q.error) : L.quotaTitleDefault;
     return;
   }
   const parts = q.windows.map((w) => `${w.label} ${w.remainingPercent}%`);
   el.quotaText.textContent = parts.join(' · ');
-  const tooltip = q.windows
-    .map((w) => `[${w.label}] 剩余 ${w.remainingPercent}%（已用 ${w.usedPercent}%）刷新: ${w.resetsAt}`)
-    .join('\n');
-  el.quotaBtn.title = `ChatGPT (${q.planType || q.profile || 'SIWC'})\n${tooltip}\n点击刷新`;
+  const tooltip = q.windows.map((w) => L.quotaWinTip(w)).join('\n');
+  el.quotaBtn.title = `ChatGPT (${q.planType || q.profile || 'SIWC'})\n${tooltip}\n${L.quotaClickRefresh}`;
 }
 
 function getWorkers() {
@@ -274,8 +611,9 @@ function getWorkers() {
 }
 
 function ownerDisplay(owner) {
-  if (!owner) return '协同';
-  return OWNER_LABELS[owner] || owner;
+  const L = dict();
+  if (!owner) return L.ownerLabels.both;
+  return L.ownerLabels[owner] || owner;
 }
 
 function ownerCssClass(owner) {
@@ -323,21 +661,6 @@ function ensureSwarmTile(key, isAll) {
 
 const AVATAR_OVERRIDE_STORAGE_KEY = 'dsh_bridge_avatar_overrides_v1';
 
-// 预设角色中文显示名（新增到 assets/models 的立绘会自动以文件名加入列表）
-const AVATAR_SKIN_LABELS = {
-  dsh: '🐟 大肥鱼 (默认)',
-  chatgpt: 'ChatGPT',
-  'chatgpt-alt': '🐉 ChatGPT 龙娘',
-  claude: 'Claude',
-  gemini: 'Gemini',
-  glm: 'GLM',
-  grok: 'Grok',
-  hunyuan: '混元 Hunyuan',
-  kimi: 'Kimi',
-  minimax: 'MiniMax',
-  qwen: 'Qwen',
-};
-
 function loadAvatarOverrides() {
   try {
     const raw = window.localStorage?.getItem(AVATAR_OVERRIDE_STORAGE_KEY);
@@ -375,14 +698,15 @@ function getActiveModelForSkinSelect() {
 
 function populateAvatarSkinSelect() {
   if (!el.avatarSkinSelect) return;
+  const L = dict();
   const assets = window.__DSH_ASSETS__ || {};
   const modelKeys = Object.keys(assets.models || {}).sort();
   const options = [
-    { value: '', label: '🎨 头像: 自动' },
-    { value: 'dsh', label: AVATAR_SKIN_LABELS.dsh },
+    { value: '', label: L.avatarAuto },
+    { value: 'dsh', label: L.avatarSkins.dsh },
     ...modelKeys.map((k) => ({
       value: k,
-      label: AVATAR_SKIN_LABELS[k] || k,
+      label: L.avatarSkins[k] || k,
     })),
   ];
   el.avatarSkinSelect.innerHTML = options
@@ -392,6 +716,7 @@ function populateAvatarSkinSelect() {
 
 function syncAvatarSkinSelectValue() {
   if (!el.avatarSkinSelect) return;
+  const L = dict();
   const activeModel = getActiveModelForSkinSelect();
   const key = normalizeModelOverrideKey(activeModel);
   const assets = window.__DSH_ASSETS__ || {};
@@ -403,14 +728,13 @@ function syncAvatarSkinSelectValue() {
   if (el.avatarSkinSelect.value !== currentOverride) {
     el.avatarSkinSelect.value = currentOverride;
   }
-  const modelTip = activeModel ? `当前模型: ${activeModel}` : '当前默认模型';
-  el.avatarSkinSelect.title = `手动切换头像（${modelTip}）`;
+  el.avatarSkinSelect.title = L.avatarTip(activeModel);
 }
 
 // 去掉供应商前缀（如 @huai_xin/...:: 或 zai::），只保留干净的模型型号
 function stripProviderPrefix(modelName) {
   const s = String(modelName || '').trim();
-  if (!s) return '未指定模型';
+  if (!s) return dict().unspecifiedModel;
   const idx = s.lastIndexOf('::');
   return idx >= 0 ? s.slice(idx + 2) : s;
 }
@@ -435,16 +759,16 @@ function inferAgentDisplayName(modelName, explicitName) {
   return explicitName || 'DSH';
 }
 
-// 格式化右侧模型详情（纯模型型号 + 最近一次耗时/速度）
+// 格式化右侧模型详情（纯模型型号 + 最近一次耗时/速度；runs 已按最新优先排序）
 function formatModelMeta(modelName, runs) {
   const base = stripProviderPrefix(modelName);
-  const latest = Array.isArray(runs) && runs.length > 0 ? runs[runs.length - 1] : null;
+  const latest = Array.isArray(runs) ? runs.find((r) => r && r.durationMs) || runs[0] : null;
   if (!latest || !latest.durationMs) return base;
   const sec = (latest.durationMs / 1000).toFixed(1);
   return `${base} · ${sec}s`;
 }
 
-// 根据模型名称解析对应的像素头像（优先使用手动指定，未匹配时自动回退到默认大肥鱼图标）
+// 根据模型名称解析对应的像素头像（优先手动指定；ChatGPT 额度归零时自动切龙娘彩蛋；未匹配回退默认大肥鱼）
 function resolveModelSprite(modelName) {
   const assets = window.__DSH_ASSETS__ || {};
   const fallback = {
@@ -467,7 +791,7 @@ function resolveModelSprite(modelName) {
 
   let key = null;
   if (/(^|[^a-z])(chatgpt|codex|gpt|openai|o1|o3|o4)([^a-z]|$)|gpt-|codex/.test(raw)) {
-    key = 'chatgpt';
+    key = isQuotaDepleted() && models['chatgpt-alt'] ? 'chatgpt-alt' : 'chatgpt';
   } else if (/claude|anthropic/.test(raw)) {
     key = 'claude';
   } else if (/gemini|google/.test(raw)) {
@@ -531,6 +855,7 @@ function updateSwarmTile(tile, { status, selected, name, model, title }) {
 }
 
 function renderDshSwarmGrid(workers) {
+  const L = dict();
   const activeCount = workers.filter((w) =>
     ['booting', 'thinking', 'tool', 'responding'].includes(w.status)
   ).length;
@@ -552,8 +877,8 @@ function renderDshSwarmGrid(workers) {
     status: allStatus,
     selected: state.selectedWorkerId === null,
     name: 'All',
-    model: activeCount > 0 ? `${activeCount}/${workers.length} 运行` : `${workers.length} 个会话`,
-    title: `查看全部 ${workers.length} 个 DSH 会话`,
+    model: activeCount > 0 ? L.swarmRunning(activeCount, workers.length) : L.swarmSessions(workers.length),
+    title: L.swarmAllTitle(workers.length),
   });
 
   // 按子代理数量自动分配对称列数（2~4人用2列，5~6人用3列实现“三三”排布，7~8人用4列）
@@ -566,7 +891,13 @@ function renderDshSwarmGrid(workers) {
     const shown = workers.slice(0, 8);
     const tier = shown.length >= 7 ? 'lg' : shown.length >= 4 ? 'md' : 'sm';
     allTile.dataset.collageTier = tier;
-    const collageKey = shown.map((w) => `${w.workerId}:${w.model || ''}`).join('|');
+    const quotaDepletedFlag = isQuotaDepleted() ? '1' : '0';
+    const collageKey =
+      quotaDepletedFlag +
+      '|' +
+      shown
+        .map((w) => `${w.workerId}:${w.model || ''}:${avatarOverrides[normalizeModelOverrideKey(w.model)] || ''}`)
+        .join('|');
     if (allCore.dataset.collageKey !== collageKey) {
       allCore.dataset.collageKey = collageKey;
       const itemsHtml = shown
@@ -581,7 +912,7 @@ function renderDshSwarmGrid(workers) {
 
   for (const w of workers) {
     const tile = ensureSwarmTile(w.workerId, false);
-    const stLabel = DSH_STATUS_LABELS[w.status] || w.status;
+    const stLabel = L.dshStatus[w.status] || w.status;
     const cleanModel = stripProviderPrefix(w.model);
     const displayName = inferAgentDisplayName(w.model, w.label || w.workerId);
     updateSwarmTile(tile, {
@@ -589,7 +920,7 @@ function renderDshSwarmGrid(workers) {
       selected: state.selectedWorkerId === w.workerId,
       name: displayName,
       model: cleanModel,
-      title: `${displayName} (${w.label || w.workerId}) · ${stLabel}\n模型: ${cleanModel}\n${w.activity || ''}`,
+      title: `${displayName} (${w.label || w.workerId}) · ${stLabel}\n${L.swarmTileModelPrefix}: ${cleanModel}\n${w.activity || ''}`,
     });
     // 仍按完整模型名匹配对应像素立绘
     applyAvatarSprites(tile, w.model);
@@ -597,11 +928,12 @@ function renderDshSwarmGrid(workers) {
 }
 
 function renderHeaderAndAvatars() {
+  const L = dict();
   const st = state.missionState;
   if (!st) return;
 
-  el.missionTitle.textContent = st.title || 'DSH 协同面板';
-  el.missionGoal.textContent = st.goal || 'Antigravity ↔ DSH 实时协同';
+  el.missionTitle.textContent = st.title || L.appTitle;
+  el.missionGoal.textContent = st.goal || L.defaultGoal;
 
   const workers = getWorkers();
   const isMulti = workers.length >= 2;
@@ -615,22 +947,22 @@ function renderHeaderAndAvatars() {
 
   // Top live badge
   let liveState = 'idle';
-  let liveText = '已连接 · 待命';
+  let liveText = L.liveIdle;
   if (running) {
     liveState = 'running';
     const activeW = workers.filter((w) => ['booting', 'thinking', 'tool', 'responding'].includes(w.status)).length;
     liveText = isMulti
-      ? `DSH 并行中 · ${activeW}/${workers.length} 路`
-      : `DSH 执行中 · ${DSH_STATUS_LABELS[dshStatus] || dshStatus}`;
+      ? L.liveMultiRunning(activeW, workers.length)
+      : L.liveSingleRunning(L.dshStatus[dshStatus] || dshStatus);
   } else if (dshStatus === 'error' || agyStatus === 'error') {
     liveState = 'error';
-    liveText = '存在异常';
+    liveText = L.liveError;
   } else if (agyStatus !== 'idle' && agyStatus !== 'done') {
     liveState = 'active';
-    liveText = `Antigravity ${AGY_STATUS_LABELS[agyStatus] || agyStatus}`;
+    liveText = L.liveAgyActive(L.agyStatus[agyStatus] || agyStatus);
   } else if (agyStatus === 'done') {
     liveState = 'done';
-    liveText = '协同已完成';
+    liveText = L.liveDone;
   }
   el.liveBadge.textContent = liveText;
   el.liveBadge.dataset.state = liveState;
@@ -638,7 +970,7 @@ function renderHeaderAndAvatars() {
 
   const peerName = inferAgentDisplayName(dsh.model, dsh.name);
   const replacePeer = (text) => (peerName && peerName !== 'DSH' ? String(text || '').replace(/\bDSH\b/g, peerName) : String(text || ''));
-  const agyStatusLabel = agyStatus === 'waiting' ? `等待 ${peerName}` : (AGY_STATUS_LABELS[agyStatus] || agyStatus);
+  const agyStatusLabel = agyStatus === 'waiting' ? L.agyWaitingPeer(peerName) : (L.agyStatus[agyStatus] || agyStatus);
 
   // Antigravity avatar
   el.cardAgy.dataset.status = agyStatus;
@@ -647,10 +979,11 @@ function renderHeaderAndAvatars() {
   el.agyStatusChip.dataset.status = agyStatus;
   el.agyName.textContent = agy.name || 'Antigravity';
   el.agyStatusChip.textContent = agyStatusLabel;
-  el.agyActivity.textContent = replacePeer(agy.activity || '待命中');
+  el.agyActivity.textContent = replacePeer(agy.activity || L.defaultAgyActivity);
   const agyModelLabel = !agy.model || agy.model === 'Gemini' || agy.model === 'Claude Sonnet 5.5 Low' ? 'Gemini 4 Neon Low' : agy.model;
   applyAvatarSprites(el.cardAgy, agyModelLabel);
-  el.agyMeta.textContent = `${agy.role || '主控协调者'} · ${agyModelLabel}`;
+  const agyRoleLabel = state.lang === 'en' && (!agy.role || agy.role === '主控协调者') ? L.defaultAgyRole : (agy.role || L.defaultAgyRole);
+  el.agyMeta.textContent = `${agyRoleLabel} · ${agyModelLabel}`;
 
   // DSH slot: 1<->1 single avatar OR 1<->N Swarm grid
   el.avatarGrid.classList.toggle('multi-worker', isMulti);
@@ -669,8 +1002,8 @@ function renderHeaderAndAvatars() {
     el.dshStatusDot.dataset.status = dshStatus;
     el.dshStatusChip.dataset.status = dshStatus;
     el.dshName.textContent = inferAgentDisplayName(dsh.model, dsh.name);
-    el.dshStatusChip.textContent = DSH_STATUS_LABELS[dshStatus] || dshStatus;
-    el.dshActivity.textContent = dsh.activity || '等待接收派发任务';
+    el.dshStatusChip.textContent = L.dshStatus[dshStatus] || dshStatus;
+    el.dshActivity.textContent = dsh.activity || L.defaultDshActivity;
     el.dshMeta.textContent = formatModelMeta(dsh.model, st.runs);
     applyAvatarSprites(el.cardDsh, dsh.model);
   }
@@ -687,7 +1020,9 @@ function renderHeaderAndAvatars() {
     error: '✕',
   };
   el.connectorArrow.textContent = arrowMap[dir] || '⇄';
-  el.connectorLabel.textContent = replacePeer(link.label || (running ? `${peerName} 执行中` : '通道就绪'));
+  const rawConnLabel = link.label || (running ? L.defaultConnectorRunning(peerName) : L.defaultConnectorReady);
+  const displayConnLabel = state.lang === 'en' && rawConnLabel === '通道就绪' ? L.defaultConnectorReady : rawConnLabel;
+  el.connectorLabel.textContent = replacePeer(displayConnLabel);
 
   // Message badge
   const chatCount = state.transcript.filter((m) => m.kind === 'prompt' || m.kind === 'reply' || m.kind === 'note').length;
@@ -695,18 +1030,18 @@ function renderHeaderAndAvatars() {
 }
 
 function renderPlan() {
+  const L = dict();
   const st = state.missionState;
   const phases = Array.isArray(st?.phases) ? st.phases : [];
   const stats = state.planStats || { totalTasks: 0, doneTasks: 0, percent: 0 };
 
-  el.planProgressSummary.textContent = `${stats.doneTasks} / ${stats.totalTasks} 任务`;
+  el.planProgressSummary.textContent = L.planSummary(stats.doneTasks, stats.totalTasks);
   el.planPercentPill.textContent = `${stats.percent}%`;
   el.segmentedBar.setAttribute('aria-valuenow', String(stats.percent));
 
   if (phases.length === 0) {
     el.segmentedBar.innerHTML = '<div class="seg-item" data-status="pending" style="flex:1"></div>';
-    el.phaseList.innerHTML =
-      '<div class="empty-hint">暂无总计划分段。Antigravity 启动协同任务时会自动生成分段计划。</div>';
+    el.phaseList.innerHTML = `<div class="empty-hint">${esc(L.planEmpty)}</div>`;
     return;
   }
 
@@ -717,7 +1052,7 @@ function renderPlan() {
       const weight = Math.max(1, tasks.length);
       const done = tasks.filter((t) => t.status === 'done').length;
       const ratio = tasks.length > 0 ? Math.round((done / tasks.length) * 100) : p.status === 'done' ? 100 : 0;
-      const tip = `${p.title}（${PHASE_STATUS_LABELS[p.status] || p.status} · ${ratio}%）`;
+      const tip = `${p.title} (${L.phaseStatus[p.status] || p.status} · ${ratio}%)`;
       return `<div class="seg-item" data-status="${esc(p.status)}" style="flex:${weight}" title="${esc(tip)}">
         <div class="seg-fill" style="width:${p.status === 'in_progress' ? Math.max(18, ratio) : p.status === 'done' ? 100 : 0}%"></div>
       </div>`;
@@ -732,7 +1067,7 @@ function renderPlan() {
       const defaultExpanded = p.status === 'in_progress' || p.status === 'blocked' || phases.length <= 2;
       const isExpanded = state.expandedPhases.has(p.id) ? state.expandedPhases.get(p.id) : defaultExpanded;
       const ownerText = ownerDisplay(p.owner);
-      const statusText = PHASE_STATUS_LABELS[p.status] || p.status;
+      const statusText = L.phaseStatus[p.status] || p.status;
       const countText = tasks.length > 0 ? `${doneCount}/${tasks.length}` : statusText;
 
       const tasksHtml =
@@ -749,7 +1084,7 @@ function renderPlan() {
                           ? '!'
                           : '○';
                   const runBtn = t.runId
-                    ? `<button class="task-run-link" type="button" data-open-run="${esc(t.runId)}" title="在分栏查看此次 DSH 对话">查看对话 ↗</button>`
+                    ? `<button class="task-run-link" type="button" data-open-run="${esc(t.runId)}" title="${esc(L.taskViewChatTitle)}">${esc(L.taskViewChat)}</button>`
                     : '';
                   return `<div class="task-row" data-status="${esc(t.status)}">
                     <span class="task-check" data-status="${esc(t.status)}">${icon}</span>
@@ -778,6 +1113,7 @@ function renderPlan() {
 }
 
 function renderRuns() {
+  const L = dict();
   const allRuns = Array.isArray(state.missionState?.runs) ? state.missionState.runs : [];
   const workers = getWorkers();
   const isMulti = workers.length >= 2;
@@ -804,11 +1140,10 @@ function renderRuns() {
 
   const runningCount = allRuns.filter((r) => r.status === 'running').length;
   el.runsCountPill.textContent =
-    runningCount > 1 ? `${runningCount} 路并行 · 共 ${allRuns.length} 次` : `${allRuns.length} 次调用`;
+    runningCount > 1 ? L.runsCountMulti(runningCount, allRuns.length) : L.runsCountSingle(allRuns.length);
 
   if (runs.length === 0) {
-    el.runsList.innerHTML =
-      '<div class="empty-hint">当前筛选下尚无 DSH 执行记录。派发任务后，可在此实时看到工具调用与进度，点击即可查看完整对话。</div>';
+    el.runsList.innerHTML = `<div class="empty-hint">${esc(L.runsEmpty)}</div>`;
     return;
   }
 
@@ -818,12 +1153,13 @@ function renderRuns() {
       const isRunning = r.status === 'running';
       const isSelected = state.splitOpen && state.selectedRunId === r.runId;
       const liveMs = isRunning && r.startedAt ? Math.max(0, nowMs - Date.parse(r.startedAt)) : r.durationMs || 0;
-      const statusLabel = isRunning ? '执行中' : r.status === 'done' ? '已交付' : '失败';
+      const statusLabel = isRunning ? L.runStatusRunning : r.status === 'done' ? L.runStatusDone : L.runStatusFailed;
       const totalTok = r.usage?.totalTokens || 0;
       const recent = Array.isArray(r.recentEvents) ? r.recentEvents.slice(-3) : [];
       const workerBadge = isMulti
         ? `<span class="meta-tag worker-tag">${esc(r.workerLabel || r.workerId || 'DSH')}</span>`
         : '';
+      const cleanModel = stripProviderPrefix(r.model);
 
       const miniFeedHtml =
         recent.length > 0
@@ -855,7 +1191,7 @@ function renderRuns() {
           <span class="run-status-pill" data-status="${esc(r.status)}">${esc(statusLabel)}</span>
         </div>
 
-        <div class="run-current-action">${esc(r.currentAction || (isRunning ? '正在执行…' : '已完成'))}</div>
+        <div class="run-current-action">${esc(r.currentAction || (isRunning ? L.runDefaultRunning : L.runDefaultDone))}</div>
 
         ${miniFeedHtml}
         ${streamPreview}
@@ -863,13 +1199,13 @@ function renderRuns() {
         <div class="run-footer">
           <div class="run-badges">
             ${workerBadge}
-            <span class="meta-tag">${esc(r.model || 'gpt-6.2-sol')}</span>
-            <span class="meta-tag">${esc(r.permissionMode || 'workspace-write')}</span>
+            <span class="meta-tag" title="${esc(r.model || '')}">${esc(cleanModel)}</span>
+            <span class="meta-tag">${esc(r.permissionMode || 'read-only')}</span>
             <span class="meta-tag" data-live-timer="${isRunning ? esc(r.startedAt || '') : ''}">⏱ ${esc(formatDuration(liveMs))}</span>
             <span class="meta-tag">🔧 ${r.toolCount || 0}</span>
             ${totalTok > 0 ? `<span class="meta-tag">🪙 ${esc(formatTokens(totalTok))}</span>` : ''}
           </div>
-          <span class="open-split-hint">${isSelected ? '查看中' : '查看对话 →'}</span>
+          <span class="open-split-hint">${esc(isSelected ? L.runViewing : L.runViewChat)}</span>
         </div>
       </div>`;
     })
@@ -887,7 +1223,8 @@ function updateLiveTimersOnly() {
   }
 }
 
-function renderSplitPane() {
+function renderSplitPane({ forceStream = false } = {}) {
+  const L = dict();
   el.workspaceSplit.classList.toggle('split-open', state.splitOpen);
   el.toggleSplitBtn.classList.toggle('active', state.splitOpen);
   if (!state.splitOpen) return;
@@ -904,7 +1241,7 @@ function renderSplitPane() {
   if (isMulti) {
     const tabAllActive = !selectedRun && state.selectedWorkerId === null;
     const tabsHtml = [
-      `<button class="worker-pill${tabAllActive ? ' active' : ''}" type="button" data-channel-worker="__all__">🌐 全部时间轴</button>`,
+      `<button class="worker-pill${tabAllActive ? ' active' : ''}" type="button" data-channel-worker="__all__">${esc(L.splitTabAllTimeline)}</button>`,
       ...workers.map((w) => {
         const isTabActive = !selectedRun && state.selectedWorkerId === w.workerId;
         return `<button class="worker-pill${isTabActive ? ' active' : ''}" type="button" data-channel-worker="${esc(w.workerId)}">
@@ -917,17 +1254,17 @@ function renderSplitPane() {
   }
 
   if (selectedRun) {
-    el.splitTitle.textContent = selectedRun.title || '单次 DSH 任务对话';
+    el.splitTitle.textContent = selectedRun.title || L.splitSingleTitle;
     el.splitSub.textContent = `${selectedRun.workerLabel ? `${selectedRun.workerLabel} · ` : ''}${selectedRun.runId.slice(0, 14)} · ${formatClock(selectedRun.startedAt)}`;
-    el.splitScopeBtn.textContent = '查看全部';
+    el.splitScopeBtn.textContent = L.splitScopeAll;
     el.splitScopeBtn.classList.remove('hidden');
 
     const chips = [
       ...(isMulti && selectedRun.workerLabel ? [`<span class="meta-tag worker-tag">${esc(selectedRun.workerLabel)}</span>`] : []),
-      `<span class="meta-tag">${esc(selectedRun.model || 'gpt-6.2-sol')}</span>`,
-      `<span class="meta-tag">${esc(selectedRun.permissionMode || 'workspace-write')}</span>`,
+      `<span class="meta-tag" title="${esc(selectedRun.model || '')}">${esc(stripProviderPrefix(selectedRun.model))}</span>`,
+      `<span class="meta-tag">${esc(selectedRun.permissionMode || 'read-only')}</span>`,
       `<span class="meta-tag">⏱ ${esc(formatDuration(selectedRun.durationMs || 0))}</span>`,
-      `<span class="meta-tag">🔧 ${selectedRun.toolCount || 0} 次工具</span>`,
+      `<span class="meta-tag">🔧 ${esc(L.splitToolsCount(selectedRun.toolCount || 0))}</span>`,
     ];
     if (selectedRun.usage?.totalTokens) {
       chips.push(
@@ -940,13 +1277,13 @@ function renderSplitPane() {
     el.splitMetaBar.innerHTML = chips.join('');
     el.splitMetaBar.classList.remove('hidden');
   } else if (selectedWorker) {
-    el.splitTitle.textContent = `${selectedWorker.label || selectedWorker.workerId} 对话频道`;
-    el.splitSub.textContent = `${DSH_STATUS_LABELS[selectedWorker.status] || selectedWorker.status} · ${selectedWorker.totalRuns || 0} 轮调用`;
-    el.splitScopeBtn.textContent = '全部时间轴';
+    el.splitTitle.textContent = L.splitWorkerChannel(selectedWorker.label || selectedWorker.workerId);
+    el.splitSub.textContent = L.splitWorkerSub(L.dshStatus[selectedWorker.status] || selectedWorker.status, selectedWorker.totalRuns || 0);
+    el.splitScopeBtn.textContent = L.splitScopeTimeline;
     el.splitScopeBtn.classList.remove('hidden');
     const chips = [
       `<span class="meta-tag worker-tag">${esc(selectedWorker.label || selectedWorker.workerId)}</span>`,
-      `<span class="meta-tag">${esc(selectedWorker.model || '未指定模型')}</span>`,
+      `<span class="meta-tag" title="${esc(selectedWorker.model || '')}">${esc(stripProviderPrefix(selectedWorker.model))}</span>`,
     ];
     if (selectedWorker.sessionId) {
       chips.push(`<span class="meta-tag mono" title="${esc(selectedWorker.sessionId)}">SID ${esc(selectedWorker.sessionId.slice(0, 14))}…</span>`);
@@ -954,21 +1291,51 @@ function renderSplitPane() {
     el.splitMetaBar.innerHTML = chips.join('');
     el.splitMetaBar.classList.remove('hidden');
   } else {
-    el.splitTitle.textContent = isMulti ? '反重力 ↔ 全员 DSH 时间轴' : '反重力 ↔ DSH 对话记录';
+    el.splitTitle.textContent = isMulti ? L.splitAllMultiTitle : L.splitAllSingleTitle;
     el.splitSub.textContent = isMulti
-      ? `${workers.length} 个并发会话 · 共 ${runs.length} 轮调用`
-      : `全部任务 · 共 ${runs.length} 轮调用`;
+      ? L.splitAllMultiSub(workers.length, runs.length)
+      : L.splitAllSingleSub(runs.length);
     el.splitScopeBtn.classList.add('hidden');
     const sid = state.missionState?.agents?.dsh?.sessionId || '';
     el.splitMetaBar.innerHTML = !isMulti && sid
-      ? `<span class="meta-tag mono" title="${esc(sid)}">当前 DSH Session: ${esc(sid)}</span>`
+      ? `<span class="meta-tag mono" title="${esc(sid)}">${esc(L.splitCurrentSession(sid))}</span>`
       : '';
     el.splitMetaBar.classList.toggle('hidden', isMulti || !sid);
   }
 
+  // Live streaming runs matching current scope
+  const activeRuns = selectedRun
+    ? selectedRun.status === 'running'
+      ? [selectedRun]
+      : []
+    : runs.filter(
+        (r) => r.status === 'running' && (!state.selectedWorkerId || (r.workerId || 'default') === state.selectedWorkerId)
+      );
+
+  // Skip rewriting conversationStream DOM when nothing relevant changed (preserves text selection & scroll)
+  const liveSig = activeRuns
+    .map((r) => `${r.runId}:${r.currentAction || ''}:${(r.liveStreamText || '').length}:${(r.liveStreamText || '').slice(-32)}`)
+    .join('|');
+  const streamKey = [
+    state.lang,
+    state.missionId || '',
+    state.selectedRunId || '',
+    state.selectedWorkerId || '',
+    state.filter,
+    state.search.trim().toLowerCase(),
+    state.transcript.length,
+    state.transcriptTotal,
+    liveSig,
+  ].join('::');
+
+  if (!forceStream && streamKey === state.lastSplitStreamKey) {
+    return;
+  }
+  state.lastSplitStreamKey = streamKey;
+
   // Filter transcript
   const q = state.search.trim().toLowerCase();
-  let items = state.transcript.filter((m) => {
+  const items = state.transcript.filter((m) => {
     if (selectedRun) {
       if (m.runId && m.runId !== selectedRun.runId) return false;
     } else if (state.selectedWorkerId) {
@@ -1002,7 +1369,7 @@ function renderSplitPane() {
     if (item.kind === 'tool_call' || item.kind === 'tool_result' || item.kind === 'thinking') {
       if (!toolBucket || toolBucket.runId !== item.runId) {
         flushTools();
-        toolBucket = { type: 'tool_group', runId: item.runId, time: item.time, events: [] };
+        toolBucket = { type: 'tool_group', runId: item.runId, time: item.time, firstId: item.id || item.index || '', events: [] };
       }
       toolBucket.events.push(item);
     } else {
@@ -1012,22 +1379,26 @@ function renderSplitPane() {
   }
   flushTools();
 
-  const htmlParts = blocks.map((blk) => {
+  const htmlParts = blocks.map((blk, blkIdx) => {
     if (blk.type === 'tool_group') {
       const callCount = blk.events.filter((e) => e.kind === 'tool_call').length;
       const thinkCount = blk.events.filter((e) => e.kind === 'thinking').length;
       const runObj = runs.find((r) => r.runId === blk.runId);
       const isRunLive = runObj?.status === 'running';
       const summaryParts = [];
-      if (callCount > 0) summaryParts.push(`${callCount} 次工具调用`);
-      if (thinkCount > 0) summaryParts.push(`${thinkCount} 段推理`);
-      const headText = summaryParts.join(' · ') || `${blk.events.length} 条执行轨迹`;
+      if (callCount > 0) summaryParts.push(L.traceToolCalls(callCount));
+      if (thinkCount > 0) summaryParts.push(L.traceThoughts(thinkCount));
+      const headText = summaryParts.join(' · ') || L.traceEventsFallback(blk.events.length);
+      const accKey = `${blk.runId || 'run'}:${blk.firstId || blkIdx}`;
+      const isOpen = state.accordionState.has(accKey)
+        ? state.accordionState.get(accKey)
+        : (isRunLive || state.filter === 'tools');
 
       const rows = blk.events
         .map((ev) => {
           if (ev.kind === 'thinking') {
             return `<div class="thinking-block">
-              <div class="trace-row-head"><span>💭 推理片段</span><span class="trace-time">${esc(formatClock(ev.time))}</span></div>
+              <div class="trace-row-head"><span>${esc(L.traceThinking)}</span><span class="trace-time">${esc(formatClock(ev.time))}</span></div>
               <div class="trace-body">${esc(ev.text || '')}</div>
             </div>`;
           }
@@ -1044,7 +1415,7 @@ function renderSplitPane() {
           }
           return `<div class="trace-row kind-result" data-status="${esc(ev.status || 'completed')}">
             <div class="trace-row-head">
-              <span class="trace-badge">${ev.status === 'completed' ? '✅ 返回' : '⚠️ 异常'}</span>
+              <span class="trace-badge">${esc(ev.status === 'completed' ? L.traceResultOk : L.traceResultErr)}</span>
               <span class="trace-summary">${esc(ev.summary || ev.tool || '')}</span>
               <span class="trace-time">${esc(formatClock(ev.time))}</span>
             </div>
@@ -1053,9 +1424,9 @@ function renderSplitPane() {
         })
         .join('');
 
-      return `<details class="tool-accordion"${isRunLive || state.filter === 'tools' ? ' open' : ''}>
+      return `<details class="tool-accordion" data-acc-key="${esc(accKey)}"${isOpen ? ' open' : ''}>
         <summary class="tool-accordion-head">
-          <span>⚙️ DSH 执行轨迹：${esc(headText)}</span>
+          <span>${esc(L.traceHead(headText))}</span>
           <span class="trace-time">${esc(formatClock(blk.time))}</span>
         </summary>
         <div class="tool-accordion-body">${rows}</div>
@@ -1066,14 +1437,15 @@ function renderSplitPane() {
     const roleClass = `role-${m.role || 'system'}`;
     const isNote = m.kind === 'note';
     const wTag = m.workerLabel && m.workerLabel !== 'DSH' ? ` ${m.workerLabel}` : '';
+    const replyModel = m.meta?.model ? stripProviderPrefix(m.meta.model) : '';
     const speaker =
       m.role === 'antigravity'
         ? isNote
-          ? 'Antigravity · 协作批注'
-          : `Antigravity → 派发给${wTag || ' DSH'}`
+          ? L.speakerAgyNote
+          : L.speakerAgyPrompt(wTag)
         : m.role === 'dsh'
-          ? `DSH${wTag} (${m.meta?.model || 'GPT-6.2'}) → 交付回复`
-          : m.title || '系统消息';
+          ? L.speakerDshReply(wTag, replyModel)
+          : m.title || L.speakerSystem;
 
     const metaTags = [];
     if (m.meta?.permissionMode) metaTags.push(m.meta.permissionMode);
@@ -1090,20 +1462,12 @@ function renderSplitPane() {
     </article>`;
   });
 
-  // Live streaming card if active run(s) are currently outputting text
-  const activeRuns = selectedRun
-    ? selectedRun.status === 'running'
-      ? [selectedRun]
-      : []
-    : runs.filter(
-        (r) => r.status === 'running' && (!state.selectedWorkerId || (r.workerId || 'default') === state.selectedWorkerId)
-      );
   if (activeRuns.length > 0 && state.filter !== 'tools') {
     for (const ar of activeRuns) {
       htmlParts.push(`<div class="live-stream-card">
         <div class="live-stream-head">
           <span class="run-dot" data-status="running"></span>
-          <span>${esc(ar.workerLabel || 'DSH')} 正在实时工作：${esc(ar.currentAction || '执行中…')}</span>
+          <span>${esc(L.liveStreamWorking(ar.workerLabel || 'DSH', ar.currentAction || L.runDefaultRunning))}</span>
         </div>
         ${ar.liveStreamText ? `<div class="msg-body">${renderMarkdown(ar.liveStreamText)}</div>` : ''}
       </div>`);
@@ -1111,8 +1475,7 @@ function renderSplitPane() {
   }
 
   if (htmlParts.length === 0) {
-    el.conversationStream.innerHTML =
-      '<div class="empty-hint">当前筛选条件下暂无对话或工具轨迹记录。</div>';
+    el.conversationStream.innerHTML = `<div class="empty-hint">${esc(L.splitEmpty)}</div>`;
   } else {
     el.conversationStream.innerHTML = htmlParts.join('');
     if (state.autoScroll) {
@@ -1169,18 +1532,30 @@ async function refreshMissionList() {
 }
 
 async function syncState({ reset = false, savePreference = false } = {}) {
-  if (state.inFlight) return;
+  if (state.inFlight) {
+    // Queue user-initiated reset / mission switch so it is never silently dropped
+    if (reset || savePreference) {
+      state.pendingSyncOpts = {
+        reset: Boolean(reset || state.pendingSyncOpts?.reset),
+        savePreference: Boolean(savePreference || state.pendingSyncOpts?.savePreference),
+      };
+    }
+    return;
+  }
   state.inFlight = true;
+  const seq = ++state.syncSeq;
+  const requestedMissionId = state.missionId || '';
   try {
     const sinceLine = reset ? 0 : state.transcriptTotal;
     const res = await app.callServerTool({
       name: 'bridge_get_state',
       arguments: {
-        missionId: state.missionId || '',
+        missionId: requestedMissionId,
         sinceLine,
         savePreference,
       },
     });
+    if (seq !== state.syncSeq) return;
     const sc = res?.structuredContent;
     if (!sc) return;
 
@@ -1193,6 +1568,7 @@ async function syncState({ reset = false, savePreference = false } = {}) {
     if (reset || switched || sc.transcriptTotal < state.transcriptTotal) {
       state.transcript = Array.isArray(sc.transcriptDelta) ? sc.transcriptDelta : [];
       state.transcriptTotal = sc.transcriptTotal || state.transcript.length;
+      state.lastSplitStreamKey = '';
     } else if (Array.isArray(sc.transcriptDelta) && sc.transcriptDelta.length > 0) {
       state.transcript.push(...sc.transcriptDelta);
       state.transcriptTotal = sc.transcriptTotal || state.transcript.length;
@@ -1200,17 +1576,22 @@ async function syncState({ reset = false, savePreference = false } = {}) {
 
     renderAll();
   } catch (err) {
-    el.liveBadge.textContent = '同步重试中';
+    el.liveBadge.textContent = dict().liveRetry;
     el.liveBadge.dataset.state = 'error';
     console.error('syncState failed:', err);
   } finally {
     state.inFlight = false;
+    if (state.pendingSyncOpts) {
+      const nextOpts = state.pendingSyncOpts;
+      state.pendingSyncOpts = null;
+      syncState(nextOpts);
+    }
   }
 }
 
 async function refreshQuota(force = false) {
   el.quotaBtn.disabled = true;
-  el.quotaText.textContent = '查询中…';
+  el.quotaText.textContent = dict().quotaChecking;
   try {
     const res = await app.callServerTool({
       name: 'bridge_check_quota',
@@ -1224,6 +1605,8 @@ async function refreshQuota(force = false) {
   } finally {
     el.quotaBtn.disabled = false;
     renderQuota();
+    // Re-render avatars so ChatGPT Dragon Girl auto-easter-egg reacts immediately to 0% quota
+    renderHeaderAndAvatars();
   }
 }
 
@@ -1242,10 +1625,11 @@ function scheduleNextPoll() {
 }
 
 async function handleSendFollowup() {
+  const L = dict();
   const text = el.composerInput.value.trim();
   if (!text || !state.canMessage) return;
   el.composerSendBtn.disabled = true;
-  el.composerStatus.textContent = '发送中…';
+  el.composerStatus.textContent = L.composerSending;
   try {
     const runs = state.missionState?.runs || [];
     const sel = state.selectedRunId ? runs.find((r) => r.runId === state.selectedRunId) : null;
@@ -1257,20 +1641,29 @@ async function handleSendFollowup() {
       content: [{ type: 'text', text: prefix + text }],
     });
     el.composerInput.value = '';
-    el.composerStatus.textContent = '已发送给 Antigravity';
+    el.composerStatus.textContent = L.composerSent;
     setTimeout(() => {
       el.composerStatus.textContent = '';
     }, 3000);
   } catch (err) {
-    el.composerStatus.textContent = `发送失败：${String(err)}`;
+    el.composerStatus.textContent = L.composerFailed(String(err));
   } finally {
     el.composerSendBtn.disabled = false;
   }
 }
 
 function bindEvents() {
-  populateAvatarSkinSelect();
-  syncAvatarSkinSelectValue();
+  applyStaticI18n();
+  if (el.langToggleBtn) {
+    el.langToggleBtn.addEventListener('click', () => {
+      state.lang = state.lang === 'zh' ? 'en' : 'zh';
+      saveLang(state.lang);
+      state.lastSplitStreamKey = '';
+      applyStaticI18n();
+      renderAll();
+    });
+  }
+
   if (el.avatarSkinSelect) {
     el.avatarSkinSelect.addEventListener('change', () => {
       const activeModel = getActiveModelForSkinSelect();
@@ -1291,8 +1684,23 @@ function bindEvents() {
     if (!nextId) return;
     state.missionId = nextId;
     state.selectedRunId = null;
+    state.selectedWorkerId = null;
+    state.lastSplitStreamKey = '';
     await syncState({ reset: true, savePreference: true });
   });
+
+  // Track manually toggled <details> accordions so polling preserves user's open/close choice
+  el.conversationStream.addEventListener(
+    'toggle',
+    (e) => {
+      const target = e.target;
+      if (target && target.tagName === 'DETAILS') {
+        const key = target.getAttribute('data-acc-key');
+        if (key) state.accordionState.set(key, target.open);
+      }
+    },
+    true
+  );
 
   el.refreshBtn.addEventListener('click', async () => {
     await refreshMissionList();
@@ -1476,7 +1884,7 @@ async function bootstrap() {
 }
 
 bootstrap().catch((err) => {
-  el.liveBadge.textContent = '初始化失败';
+  el.liveBadge.textContent = dict().liveBootFailed;
   el.liveBadge.dataset.state = 'error';
   el.missionGoal.textContent = String(err);
   console.error('DSH Bridge Monitor bootstrap error:', err);
