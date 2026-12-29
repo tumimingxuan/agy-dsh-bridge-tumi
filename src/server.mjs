@@ -244,7 +244,7 @@ function buildStatePayload(missionId, sinceLine = 0) {
 const server = new Server(
   {
     name: 'dsh-bridge-monitor',
-    version: '1.0.2',
+    version: '1.0.3',
   },
   {
     capabilities: {
@@ -630,9 +630,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         }
       }
 
-      if (matchedTasks.length === 1 && matchedTasks[0].task.runId) {
-        resolvedTaskRunId = matchedTasks[0].task.runId;
-      } else if (matchedPhase && Array.isArray(matchedPhase.tasks)) {
+      if (matchedTasks.length === 1) {
+        if (args.runId && matchedTasks[0].task.runId && args.runId !== matchedTasks[0].task.runId) {
+          validationError = `指定的 runId (${args.runId}) 已过期，子任务「${matchedTasks[0].task.id}」当前已关联更新的执行记录 (${matchedTasks[0].task.runId})，已拒绝覆盖。`;
+          return st;
+        }
+        if (matchedTasks[0].task.runId) {
+          resolvedTaskRunId = matchedTasks[0].task.runId;
+        }
+      } else if (!args.taskId && matchedPhase && Array.isArray(matchedPhase.tasks)) {
         const withRun = [...matchedPhase.tasks].reverse().find((t) => t.runId);
         if (withRun) resolvedTaskRunId = withRun.runId;
       }

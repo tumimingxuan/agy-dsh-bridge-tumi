@@ -4,10 +4,11 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
-const app = new App({ name: 'DSH Bridge Monitor', version: '1.0.2' }, {});
+const app = new App({ name: 'DSH Bridge Monitor', version: '1.0.3' }, {});
 
 const LANG_STORAGE_KEY = 'dsh_bridge_lang_v1';
 const PIN_MISSION_STORAGE_KEY = 'dsh_bridge_pin_mission_v1';
+const PIN_MISSION_ID_STORAGE_KEY = 'dsh_bridge_pin_mission_id_v1';
 
 function loadPinnedPref() {
   try {
@@ -17,9 +18,22 @@ function loadPinnedPref() {
   }
 }
 
-function savePinnedPref(val) {
+function loadPinnedMissionId() {
+  try {
+    return String(window.localStorage?.getItem(PIN_MISSION_ID_STORAGE_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function savePinnedPref(val, missionId = '') {
   try {
     window.localStorage?.setItem(PIN_MISSION_STORAGE_KEY, val ? '1' : '0');
+    if (val && missionId) {
+      window.localStorage?.setItem(PIN_MISSION_ID_STORAGE_KEY, String(missionId));
+    } else if (!val) {
+      window.localStorage?.removeItem(PIN_MISSION_ID_STORAGE_KEY);
+    }
   } catch {}
 }
 
@@ -324,6 +338,7 @@ const I18N = {
 const state = {
   lang: detectInitialLang(),
   pinnedMission: loadPinnedPref(),
+  pinnedMissionId: loadPinnedMissionId(),
   missionId: null,
   missions: [],
   missionState: null,
@@ -1724,9 +1739,18 @@ async function refreshMissionList() {
     const runningMission = sc.missions.find((m) => m.activeRuns > 0);
     const latestId = runningMission?.missionId || sc.activeMissionId || sc.missions[0]?.missionId || '';
     const prevTop = state.lastAutoMissionId || '';
-    if (!state.missionId && latestId) {
-      state.missionId = latestId;
-      state.lastAutoMissionId = latestId;
+    const pinnedExists =
+      state.pinnedMission &&
+      state.pinnedMissionId &&
+      sc.missions.some((m) => m.missionId === state.pinnedMissionId);
+    if (!state.missionId) {
+      if (pinnedExists) {
+        state.missionId = state.pinnedMissionId;
+        if (latestId) state.lastAutoMissionId = latestId;
+      } else if (latestId) {
+        state.missionId = latestId;
+        state.lastAutoMissionId = latestId;
+      }
     } else if (!state.pinnedMission && latestId && latestId !== prevTop && latestId !== state.missionId) {
       state.lastAutoMissionId = latestId;
       state.missionId = latestId;
@@ -1902,7 +1926,8 @@ function bindEvents() {
   if (el.pinMissionBtn) {
     el.pinMissionBtn.addEventListener('click', () => {
       state.pinnedMission = !state.pinnedMission;
-      savePinnedPref(state.pinnedMission);
+      state.pinnedMissionId = state.pinnedMission ? (state.missionId || '') : '';
+      savePinnedPref(state.pinnedMission, state.pinnedMissionId);
       renderPinButton();
       if (!state.pinnedMission) {
         // Re-sync auto-follow anchor so currently running mission can be followed if user unpins
@@ -1917,8 +1942,9 @@ function bindEvents() {
     if (!nextId) return;
     state.missionId = nextId;
     state.pinnedMission = true;
+    state.pinnedMissionId = nextId;
     try {
-      if (typeof savePinnedPref === 'function') savePinnedPref(true);
+      if (typeof savePinnedPref === 'function') savePinnedPref(true, nextId);
       if (typeof renderPinButton === 'function') renderPinButton();
     } catch {}
     state.selectedRunId = null;
