@@ -244,7 +244,7 @@ function buildStatePayload(missionId, sinceLine = 0) {
 const server = new Server(
   {
     name: 'dsh-bridge-monitor',
-    version: '1.1.0',
+    version: '1.1.1',
   },
   {
     capabilities: {

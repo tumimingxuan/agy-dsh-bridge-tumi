@@ -98,7 +98,7 @@ a { color: var(--info); text-underline-offset: .16em; }
 :where(.brand-dot, .live-badge):is([data-state="active"], [data-state="connecting"], [data-state="running"]) {
   --live-tint: var(--info);
 }
-:where(.brand-dot, .live-badge):is([data-state="offline"], [data-state="stale"])
+:where(.brand-dot, .live-badge):is([data-state="offline"], [data-state="stale"], [data-state="partial"])
   { --live-tint: var(--warning); }
 :where(.brand-dot, .live-badge)[data-state="error"] { --live-tint: var(--danger); }
 
@@ -275,7 +275,7 @@ a { color: var(--info); text-underline-offset: .16em; }
 :where([data-status="idle"], [data-status="pending"]) { --status-color: var(--muted); }
 :where([data-status="planning"], [data-status="thinking"]) { --status-color: var(--violet); }
 :where([data-status="delegating"], [data-status="booting"], [data-status="working"], [data-status="in_progress"], [data-status="running"]) { --status-color: var(--info); }
-:where([data-status="waiting"], [data-status="tool"], [data-status="blocked"]) { --status-color: var(--warning); }
+:where([data-status="waiting"], [data-status="tool"], [data-status="blocked"], [data-status="partial"]) { --status-color: var(--warning); }
 :where([data-status="reviewing"]) { --status-color: var(--cyan); }
 :where([data-status="responding"]) { --status-color: var(--emerald); }
 :where([data-status="done"]) { --status-color: var(--success); }

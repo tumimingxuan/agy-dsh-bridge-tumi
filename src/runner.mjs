@@ -2,11 +2,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   buildCodexSpawnSpec,
   detectCodexCli,
+  formatCodexRuntimeDiagnostics,
   normalizeCodexEvent,
   normalizeOpenAiBaseUrl,
   redactSecret,
@@ -46,18 +47,55 @@ function findNpmDshBinScript(startDir) {
   return candidates.find((p) => fs.existsSync(p)) || '';
 }
 
-function resolveDshRuntime() {
-  if (process.env.DSH_CMD && process.env.DSH_CMD.trim()) {
-    return { mode: 'cmd', cmd: process.env.DSH_CMD.trim() };
+let cachedWinDshRegDirs = null;
+
+function discoverWindowsDshInstallDirs() {
+  if (process.platform !== 'win32') return [];
+  if (cachedWinDshRegDirs !== null) return cachedWinDshRegDirs;
+  const found = [];
+  const pushDir = (raw) => {
+    let dir = String(raw || '').trim().replace(/^["']|["']$/g, '');
+    if (!dir) return;
+    if (/\.exe(?:,\d+)?$/i.test(dir)) {
+      dir = path.dirname(dir.replace(/,\d+$/, ''));
+    }
+    if (dir && !found.includes(dir)) found.push(dir);
+  };
+  try {
+    const psCmd =
+      "Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match 'DeepSeek\\s*Harness' } | ForEach-Object { if ($_.InstallLocation) { $_.InstallLocation }; if ($_.DisplayIcon) { $_.DisplayIcon } }";
+    const res = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCmd], {
+      encoding: 'utf8',
+      timeout: 2500,
+      windowsHide: true,
+    });
+    if (res.status === 0 && res.stdout) {
+      for (const line of String(res.stdout).split(/\r?\n/)) {
+        pushDir(line);
+      }
+    }
+  } catch {}
+  cachedWinDshRegDirs = found;
+  return found;
+}
+
+export function resolveDshRuntime({ env = process.env, extraInstallDirs = [] } = {}) {
+  if (env.DSH_CMD && env.DSH_CMD.trim()) {
+    return { mode: 'cmd', cmd: env.DSH_CMD.trim() };
   }
   const candidates = [
-    process.env.DSH_INSTALL_DIR,
-    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs', 'DeepSeekHarness') : '',
-    process.env.ProgramFiles ? path.join(process.env.ProgramFiles, 'DeepSeekHarness') : '',
+    env.DSH_INSTALL_DIR,
+    ...extraInstallDirs,
+    env.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, 'Programs', 'DeepSeekHarness') : '',
+    env.ProgramFiles ? path.join(env.ProgramFiles, 'DeepSeekHarness') : '',
     'C:\\DeepSeekHarness',
     'D:\\DeepSeekHarness',
+    ...discoverWindowsDshInstallDirs(),
   ].filter(Boolean);
+  const seen = new Set();
   for (const dir of candidates) {
+    if (seen.has(dir)) continue;
+    seen.add(dir);
     const exe = path.join(dir, 'DeepSeek Harness.exe');
     const asar = path.join(dir, 'resources', 'app.asar');
     if (fs.existsSync(exe) && fs.existsSync(asar)) {
@@ -815,9 +853,11 @@ async function main() {
       const spec = buildCodexSpawnSpec({
         detected,
         permissionMode: opts.permissionMode,
+        approvalPolicy: opts.approvalPolicy,
         model: opts.model,
         reasoningEffort: effReasoningEffort,
         sessionId: effectiveSessionId,
+        cwd: opts.cwd,
         env: codexEnv,
       });
       child = spawn(spec.command, spec.args, {
@@ -959,9 +999,16 @@ async function main() {
   const replyText = finalText !== null ? finalText : textChunks.join('');
   const durationMs = Date.now() - startedMs;
   const ok = exitCode === 0 && !timedOut && !hasUnrecoveredError && Boolean(replyText && replyText.trim());
-  const errDetail = ok
-    ? null
-    : stderrLines.join('\n') || (timedOut ? `Execution timed out after ${opts.timeoutSec}s` : `DSH 进程异常退出（exitCode=${exitCode}）`);
+  const rawErrText = stderrLines.join('\n') || (timedOut ? `Execution timed out after ${opts.timeoutSec}s` : `${defaultWorkerLabel} 进程异常退出（exitCode=${exitCode}）`);
+  const codexDiag =
+    !ok && effectiveEngine === 'codex'
+      ? formatCodexRuntimeDiagnostics(rawErrText, {
+          timedOut,
+          sessionId: parsedSessionId,
+          permissionMode: opts.permissionMode,
+        })
+      : '';
+  const errDetail = ok ? null : [rawErrText, codexDiag].filter(Boolean).join('\n');
 
   if (ok) {
     appendTranscript(dataDir, missionId, {
@@ -1088,7 +1135,13 @@ async function main() {
   process.exit(ok ? 0 : exitCode || 1);
 }
 
-main().catch((err) => {
-  console.error('DSH bridge runner fatal error:', err);
-  process.exit(1);
-});
+const isDirectCliEntry =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isDirectCliEntry) {
+  main().catch((err) => {
+    console.error('DSH bridge runner fatal error:', err);
+    process.exit(1);
+  });
+}

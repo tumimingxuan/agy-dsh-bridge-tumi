@@ -144,12 +144,74 @@ export function detectCodexCli({ customPath = '', home = os.homedir(), env = pro
   return { installed: false, binPath: '', source: 'none' };
 }
 
+const codexCapabilitiesCache = new Map();
+
+export function probeCodexCliCapabilities(binPath, { env = process.env } = {}) {
+  const clean = String(binPath || '').trim();
+  if (!clean) {
+    return { supportsEffortFlag: false, supportsCdFlag: true, supportsConfigFlag: true };
+  }
+  if (codexCapabilitiesCache.has(clean)) {
+    return codexCapabilitiesCache.get(clean);
+  }
+  const caps = { supportsEffortFlag: false, supportsCdFlag: true, supportsConfigFlag: true };
+  try {
+    let cmd = clean;
+    let args = ['exec', '--help'];
+    if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(clean)) {
+      const npmEntry = path.join(path.dirname(clean), 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
+      if (fs.existsSync(npmEntry)) {
+        cmd = process.execPath;
+        args = [npmEntry, 'exec', '--help'];
+      }
+    }
+    const res = spawnSync(cmd, args, {
+      encoding: 'utf8',
+      env,
+      timeout: 2500,
+      windowsHide: true,
+    });
+    const helpText = `${res.stdout || ''}\n${res.stderr || ''}`;
+    if (helpText) {
+      caps.supportsEffortFlag = /--effort\b/.test(helpText);
+      caps.supportsCdFlag = /(?:^|\s)(?:-C,\s*)?--cd\b/m.test(helpText);
+      caps.supportsConfigFlag = /(?:^|\s)(?:-c,\s*)?--config\b/m.test(helpText);
+    }
+  } catch {}
+  codexCapabilitiesCache.set(clean, caps);
+  return caps;
+}
+
+export function formatCodexRuntimeDiagnostics(stderrText, { timedOut = false, sessionId = '', permissionMode = 'read-only' } = {}) {
+  const raw = String(stderrText || '');
+  const hints = [];
+  if (/orchestrator_helper_exit_nonzero|Failed to create unified exec process/i.test(raw)) {
+    hints.push(
+      `[Windows Codex Sandbox Hint] Local Codex Desktop reported a restricted-token helper failure under --sandbox ${permissionMode} (sandbox was NOT relaxed for safety).`
+    );
+  }
+  if (/approval request failed|configured to ask a human for approval/i.test(raw)) {
+    hints.push(
+      '[Codex Approval Hint] Thread approval policy conflicted with non-interactive exec; Bridge passes approval_policy="never" without disabling sandboxing.'
+    );
+  }
+  if (sessionId && (timedOut || hints.length > 0)) {
+    hints.push(
+      `[Resume Hint] Preserved sessionId "${sessionId}" — resume the existing session via --session-id ${sessionId} instead of re-dispatching a duplicate task.`
+    );
+  }
+  return hints.join('\n');
+}
+
 export function buildCodexSpawnSpec({
   detected,
   permissionMode = 'read-only',
+  approvalPolicy = 'never',
   model = '',
   reasoningEffort = '',
   sessionId = '',
+  cwd = '',
+  capabilities = null,
   env = process.env,
 } = {}) {
   if (!detected?.installed || !detected.binPath) {
@@ -160,23 +222,48 @@ export function buildCodexSpawnSpec({
   const safePerm = ['read-only', 'workspace-write', 'danger-full-access'].includes(permissionMode)
     ? permissionMode
     : 'read-only';
+  const safeApproval = ['never', 'on-request'].includes(String(approvalPolicy || '').trim())
+    ? String(approvalPolicy).trim()
+    : 'never';
   const cleanModel = String(model || '').trim();
   const useModel = cleanModel && cleanModel !== 'default' && /^[a-zA-Z0-9._:/-]{1,96}$/.test(cleanModel) ? cleanModel : '';
   const cleanEffort = String(reasoningEffort || '').trim().toLowerCase();
   const useEffort = cleanEffort && cleanEffort !== 'default' && REASONING_EFFORTS.has(cleanEffort) ? cleanEffort : '';
   const cleanSid = String(sessionId || '').trim();
   const isResume = Boolean(cleanSid && /^[a-zA-Z0-9._-]{4,120}$/.test(cleanSid));
+  const cleanCwd = String(cwd || '').trim();
 
-  const args = ['-a', 'never', 'exec'];
+  const caps = capabilities || probeCodexCliCapabilities(detected.binPath, { env });
+  const pushEffort = (target) => {
+    if (!useEffort) return;
+    if (caps.supportsEffortFlag) {
+      target.push('--effort', useEffort);
+    } else {
+      target.push('-c', `model_reasoning_effort=${useEffort}`);
+    }
+  };
+  const pushApprovalConfig = (target) => {
+    if (caps.supportsConfigFlag !== false) {
+      target.push('--config', `approval_policy="${safeApproval}"`);
+    }
+  };
+
+  // Preserve strict --sandbox isolation (never emit --dangerously-bypass-approvals-and-sandbox).
+  const args = ['-a', safeApproval, 'exec'];
   if (isResume) {
     args.push('--sandbox', safePerm, 'resume', '--json', '--skip-git-repo-check');
+    pushApprovalConfig(args);
     if (useModel) args.push('-m', useModel);
-    if (useEffort) args.push('-c', `model_reasoning_effort=${useEffort}`);
+    pushEffort(args);
     args.push(cleanSid, '-');
   } else {
     args.push('--json', '--skip-git-repo-check', '--sandbox', safePerm);
+    pushApprovalConfig(args);
+    if (cleanCwd && caps.supportsCdFlag !== false) {
+      args.push('-C', cleanCwd);
+    }
     if (useModel) args.push('-m', useModel);
-    if (useEffort) args.push('-c', `model_reasoning_effort=${useEffort}`);
+    pushEffort(args);
     args.push('-');
   }
 

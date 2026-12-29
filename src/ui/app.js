@@ -4,7 +4,7 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
-const app = new App({ name: 'DSH Bridge Monitor', version: '1.1.0' }, {});
+const app = new App({ name: 'DSH Bridge Monitor', version: '1.1.1' }, {});
 
 const LANG_STORAGE_KEY = 'dsh_bridge_lang_v1';
 const PIN_MISSION_STORAGE_KEY = 'dsh_bridge_pin_mission_v1';
@@ -78,6 +78,7 @@ const I18N = {
     liveError: '存在异常',
     liveAgyActive: (st) => `Antigravity ${st}`,
     liveDone: '协同已完成',
+    liveDoneWithErrors: (n) => `已完成（含 ${n} 路异常）`,
     liveRetry: '同步重试中',
     liveBootFailed: '初始化失败',
     agyStatus: {
@@ -219,6 +220,7 @@ const I18N = {
     liveError: 'Error',
     liveAgyActive: (st) => `Antigravity ${st}`,
     liveDone: 'Completed',
+    liveDoneWithErrors: (n) => `Completed (${n} failed)`,
     liveRetry: 'Retrying sync…',
     liveBootFailed: 'Init failed',
     agyStatus: {
@@ -437,6 +439,7 @@ function localizeSystemText(text) {
   out = out.replace(/^阶段\s*(\d+)$/, 'Phase $1');
   out = out.replace(/^任务\s*(\d+)$/, 'Task $1');
   out = out.replace(/^(\d+)\s*路已交付$/, '$1 workers delivered');
+  out = out.replace(/^(\d+)\s*路已交付\s*·\s*(\d+)\s*路异常$/, '$1 delivered · $2 failed');
   out = out.replace(/^(\d+)\s*路异常$/, '$1 worker(s) failed');
   out = out.replace(/^⚡\s*(\d+)\/(\d+)\s*并行中$/, '⚡ $1/$2 parallel');
   out = out.replace(/^(\d+)\/(\d+)\s*个会话并行执行中$/, '$1/$2 sessions running');
@@ -981,8 +984,18 @@ function engineBadgeHtml(engine) {
   return '<span class="meta-tag engine-tag" data-engine="dsh">⚡ DSH</span>';
 }
 
-// 根据模型名和引擎推断 Agent + 模型 显示名称（如 Codex、API-Qwen、DSH-GLM、DSH-DeepSeek）
+// 判断是否为有意义的自定义 Worker 标签（B8: 避免覆盖用户显式 --worker-label 如 WB-Pilot / WB-Batch / Codex-Review）
+function isCustomWorkerLabel(explicitName) {
+  const clean = String(explicitName || '').trim();
+  if (!clean) return false;
+  return !/^(?:dsh|codex|api|default|@default)$/i.test(clean);
+}
+
+// 根据模型名、引擎与自定义标签推断显示名称（优先保留用户自定义 --worker-label，否则按引擎+模型族推断）
 function inferAgentDisplayName(modelName, explicitName, engine = '') {
+  if (isCustomWorkerLabel(explicitName)) {
+    return String(explicitName).trim();
+  }
   const eng = String(engine || '').toLowerCase();
   const raw = String(modelName || '').toLowerCase();
   let family = '';
@@ -1004,6 +1017,14 @@ function inferAgentDisplayName(modelName, explicitName, engine = '') {
   return explicitName || 'DSH';
 }
 
+function formatSwarmModelSubtitle(modelName, engine = '', hasCustomLabel = false) {
+  const clean = stripProviderPrefix(modelName);
+  if (!hasCustomLabel) return clean;
+  const eng = String(engine || '').toLowerCase();
+  const prefix = eng === 'codex' ? '🧬 ' : eng === 'api' ? '🔌 ' : eng === 'dsh' ? '⚡ ' : '';
+  return `${prefix}${clean}`;
+}
+
 // 格式化右侧模型详情（纯模型型号 + 最近一次耗时/速度；runs 已按最新优先排序）
 function formatModelMeta(modelName, runs) {
   const base = stripProviderPrefix(modelName);
@@ -1013,8 +1034,25 @@ function formatModelMeta(modelName, runs) {
   return `${base} · ${sec}s`;
 }
 
-// 根据模型名称解析对应的像素头像（优先手动指定；ChatGPT 额度归零时自动切龙娘彩蛋；未匹配回退默认大肥鱼）
-function resolveModelSprite(modelName) {
+function matchSpriteKeyFromString(text, models) {
+  const raw = String(text || '').toLowerCase();
+  if (!raw) return null;
+  if (/(^|[^a-z])(chatgpt|codex|gpt|openai|o1|o3|o4)([^a-z]|$)|gpt-|codex/.test(raw)) {
+    return isQuotaDepleted() && models['chatgpt-alt'] ? 'chatgpt-alt' : 'chatgpt';
+  }
+  if (/claude|anthropic/.test(raw)) return 'claude';
+  if (/gemini|google/.test(raw)) return 'gemini';
+  if (/glm|zhipu|zai::/.test(raw)) return 'glm';
+  if (/grok|xai/.test(raw)) return 'grok';
+  if (/hy\d|hunyuan/.test(raw)) return 'hunyuan';
+  if (/kimi|moonshot/.test(raw)) return 'kimi';
+  if (/minimax/.test(raw)) return 'minimax';
+  if (/qwen|dashscope/.test(raw)) return 'qwen';
+  return null;
+}
+
+// 根据模型名称 + 引擎/provider 兜底解析像素头像（B7: 修复 --engine codex --model default 误回退大肥鱼）
+function resolveModelSprite(modelName, meta = {}) {
   const assets = window.__DSH_ASSETS__ || {};
   const fallback = {
     waiting: assets.dshWaiting || '',
@@ -1031,28 +1069,14 @@ function resolveModelSprite(modelName) {
     };
   }
 
-  const raw = String(modelName || '').toLowerCase();
-  if (!raw) return fallback;
-
-  let key = null;
-  if (/(^|[^a-z])(chatgpt|codex|gpt|openai|o1|o3|o4)([^a-z]|$)|gpt-|codex/.test(raw)) {
-    key = isQuotaDepleted() && models['chatgpt-alt'] ? 'chatgpt-alt' : 'chatgpt';
-  } else if (/claude|anthropic/.test(raw)) {
-    key = 'claude';
-  } else if (/gemini|google/.test(raw)) {
-    key = 'gemini';
-  } else if (/glm|zhipu|zai::/.test(raw)) {
-    key = 'glm';
-  } else if (/grok|xai/.test(raw)) {
-    key = 'grok';
-  } else if (/hy\d|hunyuan/.test(raw)) {
-    key = 'hunyuan';
-  } else if (/kimi|moonshot/.test(raw)) {
-    key = 'kimi';
-  } else if (/minimax/.test(raw)) {
-    key = 'minimax';
-  } else if (/qwen|dashscope/.test(raw)) {
-    key = 'qwen';
+  let key = matchSpriteKeyFromString(modelName, models);
+  if (!key && meta && typeof meta === 'object') {
+    const eng = String(meta.engine || '').toLowerCase();
+    if (eng === 'codex') {
+      key = isQuotaDepleted() && models['chatgpt-alt'] ? 'chatgpt-alt' : 'chatgpt';
+    } else if (meta.provider) {
+      key = matchSpriteKeyFromString(meta.provider, models);
+    }
   }
 
   const hit = key ? models[key] : null;
@@ -1063,10 +1087,10 @@ function resolveModelSprite(modelName) {
   };
 }
 
-// 按模型名动态更新卡片头像（仅在地址变化时赋值，避免重置 CSS 动画）
-function applyAvatarSprites(container, modelName) {
+// 按模型名与引擎元数据动态更新卡片头像（仅在地址变化时赋值，避免重置 CSS 动画）
+function applyAvatarSprites(container, modelName, meta = {}) {
   if (!container) return;
-  const sprite = resolveModelSprite(modelName);
+  const sprite = resolveModelSprite(modelName, meta);
   const waitImg = container.querySelector('.sprite-waiting');
   const workImg = container.querySelector('.sprite-sheet-img');
   if (waitImg && sprite.waiting && waitImg.getAttribute('src') !== sprite.waiting) {
@@ -1077,7 +1101,7 @@ function applyAvatarSprites(container, modelName) {
   }
 }
 
-function updateSwarmTile(tile, { status, selected, name, model, title }) {
+function updateSwarmTile(tile, { status, selected, name, model, title, spriteModel, engine, provider }) {
   tile.classList.toggle('selected', Boolean(selected));
   if (tile.dataset.status !== status) tile.dataset.status = status;
   if (tile.title !== title) tile.title = title;
@@ -1095,16 +1119,25 @@ function updateSwarmTile(tile, { status, selected, name, model, title }) {
   if (modelEl && modelEl.textContent !== model) modelEl.textContent = model;
 
   if (tile.getAttribute('data-worker-tile') !== '__all__') {
-    applyAvatarSprites(tile, model);
+    applyAvatarSprites(tile, spriteModel !== undefined ? spriteModel : model, { engine, provider });
   }
 }
 
-function renderDshSwarmGrid(workers) {
+function renderDshSwarmGrid(workers, agyStatus = 'idle') {
   const L = dict();
   const activeCount = workers.filter((w) =>
     ['booting', 'thinking', 'tool', 'responding'].includes(w.status)
   ).length;
-  const allStatus = activeCount > 0 ? 'working' : workers.some((w) => w.status === 'error') ? 'error' : 'done';
+  const errorCount = workers.filter((w) => w.status === 'error').length;
+  const doneCount = workers.filter((w) => w.status === 'done').length;
+  const allStatus =
+    activeCount > 0
+      ? 'working'
+      : errorCount > 0 && doneCount > 0 && agyStatus === 'done'
+        ? 'partial'
+        : errorCount > 0
+          ? 'error'
+          : 'done';
   const expectedKeys = ['__all__', ...workers.map((w) => w.workerId)];
   const expectedSet = new Set(expectedKeys);
 
@@ -1141,13 +1174,13 @@ function renderDshSwarmGrid(workers) {
       quotaDepletedFlag +
       '|' +
       shown
-        .map((w) => `${w.workerId}:${w.model || ''}:${avatarOverrides[normalizeModelOverrideKey(w.model)] || ''}`)
+        .map((w) => `${w.workerId}:${w.engine || ''}:${w.provider || ''}:${w.model || ''}:${avatarOverrides[normalizeModelOverrideKey(w.model)] || ''}`)
         .join('|');
     if (allCore.dataset.collageKey !== collageKey) {
       allCore.dataset.collageKey = collageKey;
       const itemsHtml = shown
         .map((w) => {
-          const sp = resolveModelSprite(w.model);
+          const sp = resolveModelSprite(w.model, { engine: w.engine, provider: w.provider });
           return `<img class="collage-avatar" src="${esc(sp.waiting)}" alt="${esc(w.label || w.workerId)}" />`;
         })
         .join('');
@@ -1159,16 +1192,19 @@ function renderDshSwarmGrid(workers) {
     const tile = ensureSwarmTile(w.workerId, false);
     const stLabel = L.dshStatus[w.status] || w.status;
     const cleanModel = stripProviderPrefix(w.model);
+    const hasCustom = isCustomWorkerLabel(w.label);
     const displayName = inferAgentDisplayName(w.model, w.label || w.workerId, w.engine);
+    const subtitleModel = formatSwarmModelSubtitle(w.model, w.engine, hasCustom);
     updateSwarmTile(tile, {
       status: w.status,
       selected: state.selectedWorkerId === w.workerId,
       name: displayName,
-      model: cleanModel,
+      model: subtitleModel,
+      spriteModel: w.model,
+      engine: w.engine,
+      provider: w.provider,
       title: `${displayName} (${w.label || w.workerId}) · ${stLabel}\n${L.swarmTileModelPrefix}: ${cleanModel}\n${localizeSystemText(w.activity || '')}`,
     });
-    // 仍按完整模型名匹配对应像素立绘
-    applyAvatarSprites(tile, w.model);
   }
 }
 
@@ -1190,7 +1226,10 @@ function renderHeaderAndAvatars() {
   const agyStatus = agy.status || 'idle';
   const dshStatus = dsh.status || 'idle';
 
-  // Top live badge
+  // Top live badge (B5: finalized mission with successful peers + historical failed worker shows amber partial)
+  const failedWorkerCount = workers.filter((w) => w.status === 'error').length;
+  const deliveredWorkerCount = workers.filter((w) => w.status === 'done').length;
+  const partialFinalized = isMulti && agyStatus === 'done' && deliveredWorkerCount > 0 && failedWorkerCount > 0;
   let liveState = 'idle';
   let liveText = L.liveIdle;
   if (running) {
@@ -1199,6 +1238,9 @@ function renderHeaderAndAvatars() {
     liveText = isMulti
       ? L.liveMultiRunning(activeW, workers.length)
       : L.liveSingleRunning(L.dshStatus[dshStatus] || dshStatus);
+  } else if (partialFinalized) {
+    liveState = 'partial';
+    liveText = L.liveDoneWithErrors(failedWorkerCount);
   } else if (dshStatus === 'error' || agyStatus === 'error') {
     liveState = 'error';
     liveText = L.liveError;
@@ -1239,7 +1281,7 @@ function renderHeaderAndAvatars() {
     if (state.selectedWorkerId && !workers.some((w) => w.workerId === state.selectedWorkerId)) {
       state.selectedWorkerId = null;
     }
-    renderDshSwarmGrid(workers);
+    renderDshSwarmGrid(workers, agyStatus);
   } else {
     state.selectedWorkerId = null;
     el.cardDsh.dataset.status = dshStatus;
@@ -1250,7 +1292,7 @@ function renderHeaderAndAvatars() {
     el.dshStatusChip.textContent = L.dshStatus[dshStatus] || dshStatus;
     el.dshActivity.textContent = localizeSystemText(dsh.activity || L.defaultDshActivity);
     el.dshMeta.textContent = formatModelMeta(dsh.model, st.runs);
-    applyAvatarSprites(el.cardDsh, dsh.model);
+    applyAvatarSprites(el.cardDsh, dsh.model, { engine: dsh.engine, provider: dsh.provider });
   }
   syncAvatarSkinSelectValue();
 

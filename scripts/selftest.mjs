@@ -6,8 +6,21 @@ import path from 'node:path';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 const execFileAsync = promisify(execFile);
-import { createDefaultState, readMissionState, readTranscriptIncremental, writeMissionState } from '../src/store.mjs';
+import {
+  buildCodexSpawnSpec,
+  formatCodexRuntimeDiagnostics,
+} from '../src/engines.mjs';
+import { resolveDshRuntime } from '../src/runner.mjs';
+import {
+  createDefaultState,
+  readMissionState,
+  readTranscriptIncremental,
+  updateMissionState,
+  updateWorkerState,
+  writeMissionState,
+} from '../src/store.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
@@ -468,9 +481,134 @@ async function testMcpServer() {
   }
 }
 
+async function testV111Fixes() {
+  // B1 & B2 & B3: Codex CLI spawn args (--effort capability, approval_policy="never", strict --sandbox, -C on exec only)
+  const fakeDet = { installed: true, binPath: 'C:\\fake\\codex.exe', source: 'custom' };
+  const modernSpec = buildCodexSpawnSpec({
+    detected: fakeDet,
+    permissionMode: 'read-only',
+    approvalPolicy: 'never',
+    model: 'default',
+    reasoningEffort: 'medium',
+    cwd: 'C:\\work\\repo',
+    capabilities: { supportsEffortFlag: true, supportsCdFlag: true, supportsConfigFlag: true },
+  });
+  assert.ok(modernSpec.args.includes('--effort') && modernSpec.args.includes('medium'), 'B1: modern CLI uses --effort');
+  assert.ok(!modernSpec.args.some((a) => a.includes('model_reasoning_effort=')), 'B1: must not emit deprecated config key');
+  assert.ok(modernSpec.args.includes('--config') && modernSpec.args.includes('approval_policy="never"'), 'B2: explicit approval_policy');
+  assert.ok(modernSpec.args.includes('--sandbox') && modernSpec.args.includes('read-only'), 'B2/B3: preserve read-only sandbox');
+  assert.ok(!modernSpec.args.includes('--dangerously-bypass-approvals-and-sandbox'), 'B2/B3: never bypass sandbox');
+  assert.ok(modernSpec.args.includes('-C') && modernSpec.args.includes('C:\\work\\repo'), 'B3: pass -C on fresh exec');
+
+  const legacySpec = buildCodexSpawnSpec({
+    detected: fakeDet,
+    permissionMode: 'read-only',
+    reasoningEffort: 'high',
+    sessionId: '01a2c0d9-767f-7ad2-98d8-e9d619776532',
+    cwd: 'C:\\work\\repo',
+    capabilities: { supportsEffortFlag: false, supportsCdFlag: true, supportsConfigFlag: true },
+  });
+  assert.ok(legacySpec.args.includes('resume'), 'B3: resume subcommand');
+  assert.ok(!legacySpec.args.includes('-C'), 'B3: resume must not pass -C');
+  assert.ok(legacySpec.args.includes('model_reasoning_effort=high'), 'B1: legacy fallback preserved');
+
+  const diag = formatCodexRuntimeDiagnostics('orchestrator_helper_exit_nonzero', {
+    timedOut: true,
+    sessionId: 'sid-1234',
+    permissionMode: 'read-only',
+  });
+  assert.ok(diag.includes('NOT relaxed') && diag.includes('--session-id sid-1234'), 'B3: sandbox & resume hint');
+
+  // B4: resolveDshRuntime discovers Electron app from extra/custom install dir
+  const fakeDshDir = path.join(tmpDir, 'custom-dsh');
+  fs.mkdirSync(path.join(fakeDshDir, 'resources'), { recursive: true });
+  fs.writeFileSync(path.join(fakeDshDir, 'DeepSeek Harness.exe'), 'stub');
+  fs.writeFileSync(path.join(fakeDshDir, 'resources', 'app.asar'), 'stub');
+  const rt = resolveDshRuntime({ env: {}, extraInstallDirs: [fakeDshDir] });
+  assert.equal(rt.mode, 'electron-node');
+  assert.equal(rt.exe, path.join(fakeDshDir, 'DeepSeek Harness.exe'));
+
+  // B5: Multi-worker aggregation keeps error while mission active, switches to partial-done once Antigravity marks done
+  const b5Mission = 'b5-partial-mission';
+  readMissionState(tmpDir, b5Mission);
+  updateWorkerState(tmpDir, b5Mission, 'wb-pilot', (w) => {
+    w.label = 'WB-Pilot';
+    w.status = 'done';
+    w.model = 'deepseek-v4.1-flash';
+    return w;
+  });
+  updateWorkerState(tmpDir, b5Mission, 'fault-probe', (w) => {
+    w.label = 'Fault-Probe';
+    w.status = 'error';
+    w.model = 'nonexistent-model';
+    return w;
+  });
+  updateMissionState(tmpDir, b5Mission, (st) => {
+    st.agents.antigravity.status = 'working';
+    return st;
+  });
+  const whileWorking = readMissionState(tmpDir, b5Mission);
+  assert.equal(whileWorking.agents.dsh.status, 'error', 'B5: active mission with failed worker must stay error');
+  assert.equal(whileWorking.link.direction, 'error');
+
+  updateMissionState(tmpDir, b5Mission, (st) => {
+    st.agents.antigravity.status = 'done';
+    return st;
+  });
+  const afterDone = readMissionState(tmpDir, b5Mission);
+  assert.equal(afterDone.agents.dsh.status, 'done', 'B5: finalized mission with successful peers clears global red lock');
+  assert.equal(afterDone.link.direction, 'idle');
+  assert.ok(afterDone.link.label.includes('1 路已交付') && afterDone.link.label.includes('1 路异常'));
+  assert.equal(afterDone.workers.find((w) => w.workerId === 'fault-probe').status, 'error', 'B5: failed worker stays red');
+
+  // B7 & B8: UI resolveModelSprite engine/provider fallback & custom worker label preservation
+  const appSrc = fs.readFileSync(path.join(rootDir, 'src', 'ui', 'app.js'), 'utf8');
+  const startIdx = appSrc.indexOf('// 判断是否为有意义的自定义 Worker 标签');
+  const endIdx = appSrc.indexOf('// 按模型名与引擎元数据动态更新卡片头像');
+  assert.ok(startIdx > 0 && endIdx > startIdx, 'UI helper markers must exist');
+  const snippet = appSrc.slice(startIdx, endIdx);
+  const ctx = {
+    window: {
+      __DSH_ASSETS__: {
+        dshWaiting: 'dsh-wait.png',
+        dshWorking: 'dsh-work.png',
+        models: {
+          chatgpt: { waiting: 'gpt-wait.png', working: 'gpt-work.png' },
+          'chatgpt-alt': { waiting: 'dragon-wait.png', working: 'dragon-work.png' },
+          qwen: { waiting: 'qwen-wait.png', working: 'qwen-work.png' },
+        },
+      },
+    },
+    avatarOverrides: {},
+    normalizeModelOverrideKey: (s) => String(s || '').toLowerCase(),
+    stripProviderPrefix: (s) => String(s || '').split('::').pop(),
+    isQuotaDepleted: () => false,
+  };
+  vm.runInNewContext(snippet, ctx);
+
+  // B7: Codex with model="default" must get chatgpt sprite (not fallback dsh Big Fish)
+  const codexSprite = ctx.resolveModelSprite('default', { engine: 'codex', provider: 'codex-cli' });
+  assert.equal(codexSprite.waiting, 'gpt-wait.png', 'B7: Codex default model uses chatgpt avatar');
+  ctx.isQuotaDepleted = () => true;
+  const dragonSprite = ctx.resolveModelSprite('default', { engine: 'codex', provider: 'codex-cli' });
+  assert.equal(dragonSprite.waiting, 'dragon-wait.png', 'B7: Codex default model still triggers 0% quota Dragon Girl');
+  const providerSprite = ctx.resolveModelSprite('custom-alias', { engine: 'api', provider: 'dashscope' });
+  assert.equal(providerSprite.waiting, 'qwen-wait.png', 'B7: provider fallback works');
+
+  // B8: Custom worker labels must not be overwritten by DSH-DeepSeek / Codex
+  assert.equal(ctx.inferAgentDisplayName('deepseek-v4.1-flash', 'WB-Pilot', 'dsh'), 'WB-Pilot');
+  assert.equal(ctx.inferAgentDisplayName('deepseek-v4.1-flash', 'WB-Batch', 'dsh'), 'WB-Batch');
+  assert.equal(ctx.inferAgentDisplayName('default', 'Codex-Review', 'codex'), 'Codex-Review');
+  assert.equal(ctx.inferAgentDisplayName('deepseek-v4.1-flash', 'DSH', 'dsh'), 'DSH-DeepSeek');
+  assert.equal(ctx.inferAgentDisplayName('default', 'Codex', 'codex'), 'Codex');
+
+  console.log('[PASS] v1.1.1 B1-B8 fixes (Codex args/sandbox, DSH registry/custom path, partial-done state, avatar fallback & custom labels)');
+}
+
 try {
   await testRunnerStreaming();
   await testMcpServer();
+  await testV111Fixes();
   console.log('ALL SELFTESTS PASSED');
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });

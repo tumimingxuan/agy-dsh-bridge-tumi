@@ -538,11 +538,14 @@ export function readMissionState(dataDir, missionId, { persistReconcile = true }
         merged.link = { direction: 'error', label: '调用出错' };
       }
     } else {
-      // Multi-worker aggregate summary
+      // Multi-worker aggregate summary (B5: preserve per-worker error visibility while avoiding
+      // permanent full-red mission lock when Antigravity has finalized a mission with successful peers)
       const latestUpdated = merged.workers.reduce(
         (acc, w) => ((Date.parse(w.updatedAt || 0) || 0) > (Date.parse(acc.updatedAt || 0) || 0) ? w : acc),
         merged.workers[0]
       );
+      const missionFinalized = (merged.agents?.antigravity?.status || 'idle') === 'done';
+      const partialFinalized = missionFinalized && doneWorkers.length > 0 && errorWorkers.length > 0;
       merged.agents.dsh = {
         ...merged.agents.dsh,
         name: 'DSH',
@@ -551,23 +554,32 @@ export function readMissionState(dataDir, missionId, { persistReconcile = true }
         status:
           activeWorkers.length > 0
             ? activeWorkers[0].status
-            : errorWorkers.length > 0
-              ? 'error'
-              : doneWorkers.length > 0
-                ? 'done'
-                : 'idle',
+            : partialFinalized
+              ? 'done'
+              : errorWorkers.length > 0
+                ? 'error'
+                : doneWorkers.length > 0
+                  ? 'done'
+                  : 'idle',
         activity:
           activeWorkers.length > 0
             ? `${activeWorkers.length}/${merged.workers.length} 个会话并行执行中`
-            : errorWorkers.length > 0
-              ? `${errorWorkers.length} 个会话异常`
-              : `${merged.workers.length} 个会话待命中`,
+            : partialFinalized
+              ? `${doneWorkers.length} 路已交付 · ${errorWorkers.length} 路异常`
+              : errorWorkers.length > 0
+                ? `${errorWorkers.length} 个会话异常`
+                : `${merged.workers.length} 个会话待命中`,
         updatedAt: latestUpdated.updatedAt,
       };
       if (activeWorkers.length > 0) {
         merged.link = {
           direction: 'active',
           label: `⚡ ${activeWorkers.length}/${merged.workers.length} 并行中`,
+        };
+      } else if (partialFinalized) {
+        merged.link = {
+          direction: 'idle',
+          label: `${doneWorkers.length} 路已交付 · ${errorWorkers.length} 路异常`,
         };
       } else if (errorWorkers.length > 0) {
         merged.link = { direction: 'error', label: `${errorWorkers.length} 路异常` };
