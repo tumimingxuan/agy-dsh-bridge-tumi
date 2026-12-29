@@ -4,9 +4,24 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
-const app = new App({ name: 'DSH Bridge Monitor', version: '1.0.0' }, {});
+const app = new App({ name: 'DSH Bridge Monitor', version: '1.0.2' }, {});
 
 const LANG_STORAGE_KEY = 'dsh_bridge_lang_v1';
+const PIN_MISSION_STORAGE_KEY = 'dsh_bridge_pin_mission_v1';
+
+function loadPinnedPref() {
+  try {
+    return window.localStorage?.getItem(PIN_MISSION_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function savePinnedPref(val) {
+  try {
+    window.localStorage?.setItem(PIN_MISSION_STORAGE_KEY, val ? '1' : '0');
+  } catch {}
+}
 
 function detectInitialLang() {
   try {
@@ -30,6 +45,8 @@ const I18N = {
     langSwitchText: 'EN',
     langSwitchTitle: 'Switch to English',
     missionSelectTitle: '切换协同任务',
+    pinAutoTitle: '当前：🔄 自动跟随最新/运行中任务（点击固定当前任务）',
+    pinLockedTitle: '当前：📌 已固定当前任务（点击恢复自动跟随）',
     noMissions: '暂无任务',
     quotaCheck: '查额度',
     quotaChecking: '查询中…',
@@ -168,6 +185,8 @@ const I18N = {
     langSwitchText: '中',
     langSwitchTitle: '切换为简体中文',
     missionSelectTitle: 'Switch mission',
+    pinAutoTitle: 'Auto-follow latest/running mission (click to pin current)',
+    pinLockedTitle: 'Pinned to current mission (click to resume auto-follow)',
     noMissions: 'No missions',
     quotaCheck: 'Quota',
     quotaChecking: 'Checking…',
@@ -304,6 +323,7 @@ const I18N = {
 
 const state = {
   lang: detectInitialLang(),
+  pinnedMission: loadPinnedPref(),
   missionId: null,
   missions: [],
   missionState: null,
@@ -438,6 +458,7 @@ const el = {
   missionGoal: document.getElementById('missionGoal'),
   liveBadge: document.getElementById('liveBadge'),
   missionSelect: document.getElementById('missionSelect'),
+  pinMissionBtn: document.getElementById('pinMissionBtn'),
   avatarSkinSelect: document.getElementById('avatarSkinSelect'),
   quotaBtn: document.getElementById('quotaBtn'),
   quotaText: document.getElementById('quotaText'),
@@ -501,6 +522,16 @@ const el = {
   composerStatus: document.getElementById('composerStatus'),
 };
 
+function renderPinButton() {
+  if (!el.pinMissionBtn) return;
+  const L = dict();
+  const pinned = Boolean(state.pinnedMission);
+  el.pinMissionBtn.textContent = pinned ? '📌' : '🔄';
+  el.pinMissionBtn.classList.toggle('active', pinned);
+  el.pinMissionBtn.setAttribute('aria-pressed', String(pinned));
+  el.pinMissionBtn.title = pinned ? L.pinLockedTitle : L.pinAutoTitle;
+}
+
 function applyStaticI18n() {
   const L = dict();
   document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
@@ -547,6 +578,7 @@ function applyStaticI18n() {
   });
   populateAvatarSkinSelect();
   syncAvatarSkinSelectValue();
+  renderPinButton();
 }
 
 function esc(s) {
@@ -1688,21 +1720,20 @@ async function refreshMissionList() {
   const sc = res?.structuredContent;
   if (sc && Array.isArray(sc.missions)) {
     state.missions = sc.missions;
-    // 自动跟随最新创建的任务或正在运行的任务
+    // 自动跟随最新创建的任务或新启动的运行中任务（手动切换或固定当前任务时不抢焦点）
     const runningMission = sc.missions.find((m) => m.activeRuns > 0);
     const latestId = runningMission?.missionId || sc.activeMissionId || sc.missions[0]?.missionId || '';
     const prevTop = state.lastAutoMissionId || '';
     if (!state.missionId && latestId) {
       state.missionId = latestId;
       state.lastAutoMissionId = latestId;
-    } else if (latestId && latestId !== prevTop && latestId !== state.missionId) {
-      // 有全新的最新任务或新运行任务时自动切换过去
+    } else if (!state.pinnedMission && latestId && latestId !== prevTop && latestId !== state.missionId) {
       state.lastAutoMissionId = latestId;
       state.missionId = latestId;
       state.selectedRunId = null;
       state.selectedWorkerId = null;
       renderMissionSelect();
-      await syncState({ reset: true });
+      await syncState({ reset: true, missionId: latestId });
       return;
     } else if (latestId) {
       state.lastAutoMissionId = latestId;
@@ -1868,11 +1899,28 @@ function bindEvents() {
     });
   }
 
+  if (el.pinMissionBtn) {
+    el.pinMissionBtn.addEventListener('click', () => {
+      state.pinnedMission = !state.pinnedMission;
+      savePinnedPref(state.pinnedMission);
+      renderPinButton();
+      if (!state.pinnedMission) {
+        // Re-sync auto-follow anchor so currently running mission can be followed if user unpins
+        state.lastAutoMissionId = '';
+        refreshMissionList().catch(() => {});
+      }
+    });
+  }
+
   el.missionSelect.addEventListener('change', async () => {
     const nextId = el.missionSelect.value;
     if (!nextId) return;
     state.missionId = nextId;
-    state.lastAutoMissionId = nextId;
+    state.pinnedMission = true;
+    try {
+      if (typeof savePinnedPref === 'function') savePinnedPref(true);
+      if (typeof renderPinButton === 'function') renderPinButton();
+    } catch {}
     state.selectedRunId = null;
     state.selectedWorkerId = null;
     state.lastSplitStreamKey = '';

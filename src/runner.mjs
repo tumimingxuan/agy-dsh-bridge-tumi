@@ -16,6 +16,7 @@ import {
   sanitizeWorkerId,
   updateMissionState,
   updateWorkerState,
+  workerLockFilePath,
   writePrefs,
 } from './store.mjs';
 
@@ -188,9 +189,8 @@ async function main() {
   }
 
   const workerId = sanitizeWorkerId(opts.worker || 'default');
-  const lockDir = path.join(dataDir, 'locks');
-  fs.mkdirSync(lockDir, { recursive: true });
-  const workerLockPath = path.join(lockDir, `${missionId}__${workerId}.lock`);
+  const workerLockPath = workerLockFilePath(dataDir, missionId, workerId);
+  fs.mkdirSync(path.dirname(workerLockPath), { recursive: true });
   const acquireWorkerLock = () => {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {

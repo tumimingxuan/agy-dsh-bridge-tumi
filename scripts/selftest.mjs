@@ -136,6 +136,28 @@ for (const e of events) {
   }
   console.log('[PASS] parallel 8-worker zero-race concurrency & task/run link preservation');
 
+  // Worker named "state" must NOT collide with mission state lock
+  const stateWorkerOut = execFileSync(
+    process.execPath,
+    [
+      path.join(rootDir, 'src', 'runner.mjs'),
+      '--data-dir',
+      tmpDir,
+      '--mission',
+      'lock-namespace-test',
+      '--worker',
+      'state',
+      '--mock-script',
+      mockPath,
+      '--json',
+      '--prompt',
+      '测试 worker 命名为 state',
+    ],
+    { encoding: 'utf8' }
+  );
+  assert.equal(JSON.parse(stateWorkerOut.trim()).ok, true);
+  console.log('[PASS] worker named "state" does not collide with mission state lock');
+
   // Unrecovered error after partial text must fail
   const errMockPath = path.join(tmpDir, 'mock-err-dsh.mjs');
   fs.writeFileSync(
@@ -290,7 +312,36 @@ async function testMcpServer() {
     });
     assert.equal(reopened.result.structuredContent.state.phases[0].status, 'pending');
 
-    console.log('[PASS] MCP server stdio handshake, ui:// resource, plan, strict missionId & reopen sync');
+    // Review note for an earlier task must bind to that task's runId, not runs[0]
+    await rpc('tools/call', {
+      name: 'bridge_set_plan',
+      arguments: {
+        missionId: 'multi-mission',
+        title: '8路并发测试',
+        phases: [
+          {
+            id: 'p1',
+            title: '并发阶段',
+            tasks: [
+              { id: 't0', title: '子任务 0', status: 'in_progress' },
+              { id: 't7', title: '子任务 7', status: 'in_progress' },
+            ],
+          },
+        ],
+      },
+    });
+    const multiBeforeNote = readMissionState(tmpDir, 'multi-mission');
+    const t0RunId = multiBeforeNote.phases[0].tasks.find((t) => t.id === 't0').runId;
+    assert.ok(t0RunId);
+    await rpc('tools/call', {
+      name: 'bridge_update_status',
+      arguments: { missionId: 'multi-mission', phaseId: 'p1', taskId: 't0', status: 'done', note: 'note-for-t0' },
+    });
+    const multiTr = readTranscriptIncremental(tmpDir, 'multi-mission', 0);
+    const t0Note = multiTr.items.find((m) => m.kind === 'note' && m.text === 'note-for-t0');
+    assert.ok(t0Note && t0Note.runId === t0RunId, 'note must bind to target task runId');
+
+    console.log('[PASS] MCP server stdio handshake, ui:// resource, plan, strict missionId, note routing & reopen sync');
   } finally {
     srv.kill();
   }

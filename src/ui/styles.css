@@ -165,6 +165,11 @@ a { color: var(--info); text-underline-offset: .16em; }
 .ctrl-select { display: block; flex: 0 1 10rem; inline-size: 10rem; text-overflow: ellipsis; color-scheme: inherit; }
 .ctrl-select option { background: var(--surface); color: var(--text); }
 .lang-btn { inline-size: auto; min-inline-size: 32px; padding-inline: 7px; font-size: .74rem; font-weight: 700; letter-spacing: .02em; }
+.pin-btn.active {
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 14%, var(--surface));
+  border-color: color-mix(in srgb, var(--warning) 48%, var(--edge));
+}
 .pill-btn, .mini-pill-btn, .task-run-link { border-radius: 999px; }
 .pill-icon { flex: none; font-size: .82em; }
 .quota-btn { max-inline-size: 13rem; }

@@ -244,7 +244,7 @@ function buildStatePayload(missionId, sinceLine = 0) {
 const server = new Server(
   {
     name: 'dsh-bridge-monitor',
-    version: '1.0.0',
+    version: '1.0.2',
   },
   {
     capabilities: {
@@ -593,6 +593,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
     const now = new Date().toISOString();
     let validationError = '';
+    let resolvedTaskRunId = '';
     const updated = updateMissionState(DATA_DIR, missionId, (st) => {
       // Validate phaseId / taskId before applying any mutation
       let matchedTasks = [];
@@ -627,6 +628,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             return st;
           }
         }
+      }
+
+      if (matchedTasks.length === 1 && matchedTasks[0].task.runId) {
+        resolvedTaskRunId = matchedTasks[0].task.runId;
+      } else if (matchedPhase && Array.isArray(matchedPhase.tasks)) {
+        const withRun = [...matchedPhase.tasks].reverse().find((t) => t.runId);
+        if (withRun) resolvedTaskRunId = withRun.runId;
       }
 
       if (args.agyStatus) st.agents.antigravity.status = args.agyStatus;
@@ -685,8 +693,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     if (typeof args.note === 'string' && args.note.trim()) {
+      const targetRunId =
+        args.runId ||
+        resolvedTaskRunId ||
+        (!args.taskId && !args.phaseId ? updated.runs?.[0]?.runId || '' : '');
+      const linkedRun = targetRunId
+        ? (updated.runs || []).find((r) => r.runId === targetRunId) || null
+        : null;
       appendTranscript(DATA_DIR, missionId, {
-        runId: args.runId || updated.runs?.[0]?.runId || '',
+        runId: targetRunId,
+        ...(linkedRun?.workerId ? { workerId: linkedRun.workerId } : {}),
+        ...(linkedRun?.workerLabel ? { workerLabel: linkedRun.workerLabel } : {}),
         role: 'antigravity',
         kind: 'note',
         title: 'Antigravity 协作批注',

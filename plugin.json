@@ -1,7 +1,7 @@
 {
   "name": "agy-dsh-bridge-tumi",
   "displayName": "DSH 协同面板",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Swarm-style live collaboration dashboard (MCP App) for Antigravity & DeepSeek Harness (DSH): animated dual-state pixel avatars, 10+ switchable model skins, phased plan progress bar, real-time DSH task window & clickable split-pane chat/tool logs.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

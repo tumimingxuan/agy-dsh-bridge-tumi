@@ -203,15 +203,18 @@ const STALE_AGY_IDLE_MS = 10 * 60 * 1000; // 10 minutes without active workers -
 const ORPHAN_RUN_GRACE_MS = 15 * 1000; // 15s grace for runs without recorded pid/lock
 
 export function workerLockFilePath(dataDir, missionId, workerId) {
+  if (!isSafeMissionId(missionId)) {
+    throw new Error(`Invalid missionId: ${missionId}`);
+  }
   const safeId = sanitizeWorkerId(workerId);
-  return path.join(dataDir, 'locks', `${missionId}__${safeId}.lock`);
+  return path.join(dataDir, 'locks', 'workers', missionId, `${safeId}.lock`);
 }
 
 export function missionStateLockPath(dataDir, missionId) {
   if (!isSafeMissionId(missionId)) {
     throw new Error(`Invalid missionId: ${missionId}`);
   }
-  return path.join(dataDir, 'locks', `${missionId}__state.lock`);
+  return path.join(dataDir, 'locks', 'missions', `${missionId}.lock`);
 }
 
 export function withMissionLock(dataDir, missionId, fn, { timeoutMs = 10_000, staleMs = 15_000 } = {}) {
