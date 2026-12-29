@@ -1,8 +1,8 @@
 {
-  "name": "dsh-bridge",
+  "name": "agy-dsh-bridge-tumi",
   "displayName": "DSH 协同面板",
   "version": "1.0.0",
-  "description": "Antigravity 与 DeepSeek Harness (DSH) 远程模型的 Swarm 风格可视化协同插件：实时观察总计划分段进度、双端动态像素头像状态、DSH 当前工作窗口，并支持点击展开反重力与 DSH 的完整对话与工具调用分栏。",
+  "description": "Swarm-style live collaboration dashboard (MCP App) for Antigravity & DeepSeek Harness (DSH): animated dual-state pixel avatars, 10+ switchable model skins, phased plan progress bar, real-time DSH task window & clickable split-pane chat/tool logs.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "打开 DSH 协同面板，查看当前任务进度和反重力与 DSH 的对话记录",

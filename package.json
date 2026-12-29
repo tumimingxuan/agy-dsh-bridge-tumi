@@ -1,7 +1,7 @@
 {
-  "name": "dsh-bridge-monitor",
+  "name": "agy-dsh-bridge-tumi",
   "version": "1.0.0",
-  "description": "Swarm-inspired Antigravity MCP App monitor and streaming bridge runner for DeepSeek Harness (DSH) models",
+  "description": "Swarm-style visual collaboration dashboard (MCP App) for Antigravity & local DeepSeek Harness (DSH): animated dual-state pixel avatars, 10+ model skins, phased plan progress bar, live task window & split-pane tool/chat logs",
   "type": "module",
   "scripts": {
     "build:ui": "node scripts/build-ui.mjs",

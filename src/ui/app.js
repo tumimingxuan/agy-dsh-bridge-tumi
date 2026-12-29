@@ -329,8 +329,6 @@ const AVATAR_SKIN_LABELS = {
   chatgpt: 'ChatGPT',
   'chatgpt-alt': '🐉 ChatGPT 龙娘',
   claude: 'Claude',
-  'ds-large': 'DeepSeek 大号',
-  'ds-small': 'DeepSeek 小号',
   gemini: 'Gemini',
   glm: 'GLM',
   grok: 'Grok',
@@ -396,7 +394,12 @@ function syncAvatarSkinSelectValue() {
   if (!el.avatarSkinSelect) return;
   const activeModel = getActiveModelForSkinSelect();
   const key = normalizeModelOverrideKey(activeModel);
-  const currentOverride = avatarOverrides[key] || '';
+  const assets = window.__DSH_ASSETS__ || {};
+  const rawOverride = avatarOverrides[key] || '';
+  const currentOverride =
+    rawOverride === '' || rawOverride === 'dsh' || Boolean(assets.models?.[rawOverride])
+      ? rawOverride
+      : '';
   if (el.avatarSkinSelect.value !== currentOverride) {
     el.avatarSkinSelect.value = currentOverride;
   }
@@ -467,8 +470,6 @@ function resolveModelSprite(modelName) {
     key = 'chatgpt';
   } else if (/claude|anthropic/.test(raw)) {
     key = 'claude';
-  } else if (/deepseek/.test(raw)) {
-    key = /flash|lite|mini|small|distill/.test(raw) ? 'ds-small' : 'ds-large';
   } else if (/gemini|google/.test(raw)) {
     key = 'gemini';
   } else if (/glm|zhipu|zai::/.test(raw)) {
