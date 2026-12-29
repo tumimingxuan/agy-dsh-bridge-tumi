@@ -170,6 +170,21 @@ a { color: var(--info); text-underline-offset: .16em; }
   background: color-mix(in srgb, var(--warning) 14%, var(--surface));
   border-color: color-mix(in srgb, var(--warning) 48%, var(--edge));
 }
+.engine-tag[data-engine="codex"] {
+  color: var(--violet);
+  border-color: color-mix(in srgb, var(--violet) 42%, var(--edge));
+  background: color-mix(in srgb, var(--violet) 12%, var(--surface));
+}
+.engine-tag[data-engine="api"] {
+  color: var(--cyan);
+  border-color: color-mix(in srgb, var(--cyan) 42%, var(--edge));
+  background: color-mix(in srgb, var(--cyan) 12%, var(--surface));
+}
+.engine-tag[data-engine="dsh"] {
+  color: var(--info);
+  border-color: color-mix(in srgb, var(--info) 38%, var(--edge));
+  background: color-mix(in srgb, var(--info) 10%, var(--surface));
+}
 .pill-btn, .mini-pill-btn, .task-run-link { border-radius: 999px; }
 .pill-icon { flex: none; font-size: .82em; }
 .quota-btn { max-inline-size: 13rem; }

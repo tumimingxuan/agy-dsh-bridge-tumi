@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
+const execFileAsync = promisify(execFile);
 import { createDefaultState, readMissionState, readTranscriptIncremental, writeMissionState } from '../src/store.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -196,6 +199,114 @@ console.log(JSON.stringify({ type: 'error', message: 'stream failed mid-way' }))
   assert.equal(errParsed.ok, false);
   assert.equal(readMissionState(tmpDir, 'err-mission').runs[0].status, 'error');
   console.log('[PASS] unrecovered stream error after partial text fails cleanly');
+
+  // Codex CLI engine JSONL event normalization test
+  const codexMockPath = path.join(tmpDir, 'mock-codex.mjs');
+  fs.writeFileSync(
+    codexMockPath,
+    `
+const events = [
+  { type: 'thread.started', thread_id: 'thread_codex_test_01' },
+  { type: 'turn.started' },
+  { type: 'item.started', item: { id: 'cmd_1', type: 'command_execution', command: 'npm test' } },
+  { type: 'item.completed', item: { id: 'r_1', type: 'reasoning', text: 'Checking test results' } },
+  { type: 'item.completed', item: { id: 'cmd_1', type: 'command_execution', exit_code: 0, aggregated_output: 'All green' } },
+  { type: 'item.completed', item: { id: 'm_1', type: 'agent_message', text: 'Codex review complete.' } },
+  { type: 'turn.completed', usage: { input_tokens: 500, cached_input_tokens: 200, output_tokens: 90 } }
+];
+for (const e of events) console.log(JSON.stringify(e));
+`,
+    'utf8'
+  );
+  const codexOut = execFileSync(
+    process.execPath,
+    [
+      path.join(rootDir, 'src', 'runner.mjs'),
+      '--engine',
+      'codex',
+      '--data-dir',
+      tmpDir,
+      '--mission',
+      'codex-mission',
+      '--worker',
+      'reviewer',
+      '--model',
+      'gpt-5.4-codex',
+      '--mock-script',
+      codexMockPath,
+      '--json',
+      '--prompt',
+      'Run Codex review',
+    ],
+    { encoding: 'utf8' }
+  );
+  const codexParsed = JSON.parse(codexOut.trim());
+  assert.equal(codexParsed.ok, true);
+  assert.equal(codexParsed.engine, 'codex');
+  assert.equal(codexParsed.sessionId, 'thread_codex_test_01');
+  assert.equal(codexParsed.text, 'Codex review complete.');
+  const codexSt = readMissionState(tmpDir, 'codex-mission');
+  assert.equal(codexSt.runs[0].engine, 'codex');
+  assert.equal(codexSt.runs[0].toolCount, 1);
+  assert.equal(codexSt.runs[0].usage.totalTokens, 590);
+  console.log('[PASS] Codex CLI engine (--engine codex) JSONL event normalization');
+
+  // OpenAI-compatible API engine SSE streaming + secret redaction test
+  const apiSrv = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c.toString('utf8')));
+    req.on('end', () => {
+      assert.equal(req.url, '/v1/chat/completions');
+      assert.equal(req.headers.authorization, 'Bearer test-secret-key-999');
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: 'Planning reply' } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Hello from ' } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'API engine!' } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ usage: { prompt_tokens: 120, completion_tokens: 30, total_tokens: 150 } })}\n\n`);
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+  });
+  await new Promise((resolve) => apiSrv.listen(0, '127.0.0.1', resolve));
+  const apiPort = apiSrv.address().port;
+  try {
+    const { stdout: apiOut } = await execFileAsync(
+      process.execPath,
+      [
+        path.join(rootDir, 'src', 'runner.mjs'),
+        '--engine',
+        'api',
+        '--data-dir',
+        tmpDir,
+        '--mission',
+        'api-mission',
+        '--worker',
+        'api-writer',
+        '--base-url',
+        `http://127.0.0.1:${apiPort}/v1`,
+        '--api-key',
+        'test-secret-key-999',
+        '--model',
+        'qwen-3-coder',
+        '--timeout',
+        '15',
+        '--json',
+        '--prompt',
+        'Say hi',
+      ],
+      { encoding: 'utf8' }
+    );
+    const apiParsed = JSON.parse(apiOut.trim());
+    assert.equal(apiParsed.ok, true);
+    assert.equal(apiParsed.engine, 'api');
+    assert.equal(apiParsed.text, 'Hello from API engine!');
+    const apiSt = readMissionState(tmpDir, 'api-mission');
+    assert.equal(apiSt.runs[0].engine, 'api');
+    assert.equal(apiSt.runs[0].usage.totalTokens, 150);
+    console.log('[PASS] OpenAI-compatible API engine (--engine api) SSE streaming');
+  } finally {
+    apiSrv.close();
+  }
 }
 
 async function testMcpServer() {
@@ -341,7 +452,17 @@ async function testMcpServer() {
     const t0Note = multiTr.items.find((m) => m.kind === 'note' && m.text === 'note-for-t0');
     assert.ok(t0Note && t0Note.runId === t0RunId, 'note must bind to target task runId');
 
-    console.log('[PASS] MCP server stdio handshake, ui:// resource, plan, strict missionId, note routing & reopen sync');
+    // One-click Demo Mode tool must seed a 3-engine Swarm showcase
+    const demoRes = await rpc('tools/call', { name: 'bridge_seed_demo', arguments: {} });
+    assert.equal(demoRes.result.structuredContent.missionId, 'demo-multi-engine-swarm');
+    const demoState = await rpc('tools/call', {
+      name: 'bridge_get_state',
+      arguments: { missionId: 'demo-multi-engine-swarm', sinceLine: 0 },
+    });
+    assert.equal(demoState.result.structuredContent.state.workers.length, 3);
+    assert.ok(demoState.result.structuredContent.transcriptTotal >= 4);
+
+    console.log('[PASS] MCP server stdio handshake, ui:// resource, plan, strict missionId, note routing, Demo seed & reopen sync');
   } finally {
     srv.kill();
   }

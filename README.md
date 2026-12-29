@@ -2,7 +2,7 @@
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
-> **Make multi-agent delegation visible.** Most bridges between **Google Antigravity (AGY)** and **DeepSeek Harness (DSH)** are invisible pipes. `agy-dsh-bridge-tumi` turns that handoff into a live **Swarm-style MCP App dashboard** — complete with animated dual-state pixel avatars, 10+ model skins, phased plan progress bars, a real-time DSH execution window, and clickable split-pane chat & tool traces.
+> **Make multi-agent delegation visible.** Most bridges between **Google Antigravity (AGY)** and external agents are invisible pipes. `agy-dsh-bridge-tumi` turns that handoff into a live **Swarm-style MCP App dashboard** supporting **⚡ DeepSeek Harness (DSH)**, **🧬 OpenAI Codex CLI**, and **🔌 OpenAI-compatible APIs** (DeepSeek, OpenRouter, SiliconFlow, Ollama, LM Studio, etc.) — complete with animated dual-state pixel avatars, 10+ model skins, phased plan progress bars, one-click Demo mode, and clickable split-pane chat & tool traces.
 
 ![DSH Bridge Live Dashboard Preview](./assets/preview.jpg)
 
@@ -12,8 +12,14 @@
   - Both Antigravity and DSH display idle/sleeping (`ZZ`) vs. working (3-frame sprite sheet) pixel animations with color-coded status rings across planning, delegating, waiting, thinking, tool calls, streaming, reviewing, done, and error states (respects `prefers-reduced-motion`).
   - **Built-in Default + 10 Model Skins (with Quota Easter Egg)**: Defaults to the classic DSH Big Fish avatar (including for DeepSeek models) and automatically matches or lets you manually switch between **ChatGPT**, **🐉 ChatGPT Dragon Girl (0% Quota / "Aba-Aba" mode)**, **Claude**, **Gemini**, **GLM**, **Grok**, **Hunyuan**, **Kimi**, **MiniMax**, and **Qwen**. When ChatGPT quota hits `0%`, Auto mode automatically switches from normal ChatGPT to Dragon Girl!
   - Supports multi-worker concurrent Swarm grid views with clean model naming and auto-follow for the latest mission.
-- **Built-in `EN / 中` Bilingual UI Toggle**
-  - Automatically detects your system/host language on first open and provides a one-click **`EN / 中`** switch right in the top bar (persisted locally).
+- **Multi-Engine Runner (`--engine dsh | codex | api`)**
+  - **⚡ DSH**: Streams `dsh --json` events line-by-line with cross-process mission state locks for safe 8+ worker swarms.
+  - **🧬 OpenAI Codex CLI**: Auto-detects `codex` CLI or Codex Desktop (`codex exec --json` / `codex exec resume --json`) so Antigravity and Codex can collaborate and review side-by-side inside the same live dashboard.
+  - **🔌 OpenAI-Compatible API**: Streams SSE `/chat/completions` (reasoning + content + usage) from DeepSeek, OpenAI, OpenRouter, SiliconFlow, Ollama, or LM Studio with local multi-turn `--session-id` persistence and automatic secret redaction.
+- **One-Click Demo Mode (`🎬`)**
+  - Click `🎬` in the top bar to load a zero-account multi-engine Swarm showcase (DSH + Codex + API) immediately.
+- **Built-in `EN / 中` Bilingual UI Toggle & `📌 / 🔄` Mission Pinning**
+  - Automatically detects your system/host language on first open and provides a one-click **`EN / 中`** switch plus **`📌 / 🔄`** pin/auto-follow toggle right in the top bar (persisted locally).
 - **Phased Plan Progress Bar**
   - Visualizes weighted multi-phase progress with collapsible phase cards and one-click jump to the linked DSH conversation trace.
 - **Real-Time DSH Streaming Task Window**
@@ -29,7 +35,32 @@
 ### 1. Prerequisites
 - **Google Antigravity** (with MCP Apps support)
 - **Node.js 20+**
-- Local **DeepSeek Harness (`dsh`)** CLI installed and authenticated
+- At least one backend engine (or use the built-in **`🎬` Demo Mode** with no account required):
+  - **DeepSeek Harness (`dsh`)** CLI, **or**
+  - **Official OpenAI Codex CLI / Codex Desktop** (`codex exec --json`), **or**
+  - Any **OpenAI-compatible API** endpoint (DeepSeek, OpenRouter, Ollama, LM Studio, etc.)
+
+### Multi-Engine Quick Examples
+
+```bash
+# 1) DSH engine (default)
+node "$HOME/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs" \
+  --engine dsh --mission "$MISSION_ID" --worker dev \
+  --provider "$PROVIDER" --model "$MODEL" --permission-mode read-only \
+  --prompt "Inspect src/store.mjs" --json
+
+# 2) Official OpenAI Codex CLI engine (auto-detects CLI or Codex Desktop)
+node "$HOME/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs" \
+  --engine codex --mission "$MISSION_ID" --worker reviewer \
+  --model gpt-5.4-codex --permission-mode read-only \
+  --prompt "Audit concurrency locks" --json
+
+# 3) Universal OpenAI-compatible API engine (DeepSeek / OpenRouter / Ollama / LM Studio)
+node "$HOME/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs" \
+  --engine api --mission "$MISSION_ID" --worker writer \
+  --base-url "https://api.deepseek.com/v1" --api-key-env DEEPSEEK_API_KEY \
+  --model deepseek-chat --prompt "Summarize today's commits" --json
+```
 
 ### 2. Install into Antigravity Plugins
 

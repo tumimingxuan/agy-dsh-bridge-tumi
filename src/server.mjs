@@ -244,7 +244,7 @@ function buildStatePayload(missionId, sinceLine = 0) {
 const server = new Server(
   {
     name: 'dsh-bridge-monitor',
-    version: '1.0.3',
+    version: '1.1.0',
   },
   {
     capabilities: {
@@ -452,6 +452,15 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
           properties: {
             force: { type: 'boolean' },
           },
+        },
+        _meta: { ui: { visibility: ['app'] } },
+      },
+      {
+        name: 'bridge_seed_demo',
+        description: '仅面板前端调用：一键生成多引擎（DSH + Codex + OpenAI API）Swarm 演示任务，无需登录账号即可体验面板全部功能。',
+        inputSchema: {
+          type: 'object',
+          properties: {},
         },
         _meta: { ui: { visibility: ['app'] } },
       },
@@ -829,6 +838,245 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     return {
       content: [{ type: 'text', text: quota.ok ? '已刷新 ChatGPT 额度。' : `额度查询失败：${quota.error}` }],
       structuredContent: quota,
+    };
+  }
+
+  if (name === 'bridge_seed_demo') {
+    const demoId = 'demo-multi-engine-swarm';
+    const now = Date.now();
+    const iso = (offsetSec) => new Date(now + offsetSec * 1000).toISOString();
+    const runCodex = 'demo-run-codex-1';
+    const runDsh = 'demo-run-dsh-1';
+    const runApi = 'demo-run-api-1';
+
+    updateMissionState(DATA_DIR, demoId, (st) => {
+      st.title = 'Demo: Multi-Engine Swarm (DSH + Codex + API)';
+      st.goal = 'Antigravity orchestrating Codex CLI review, DSH DeepSeek coding & OpenAI-compatible API benchmark in parallel';
+      st.agents.antigravity = {
+        ...st.agents.antigravity,
+        status: 'done',
+        activity: 'All 3 engines delivered & independently verified!',
+        updatedAt: iso(0),
+      };
+      st.link = { direction: 'idle', label: '3 workers delivered' };
+      st.phases = [
+        {
+          id: 'p1',
+          title: 'Phase 1 · Parallel Implementation & Audit',
+          owner: 'both',
+          status: 'done',
+          summary: 'DSH implements core patch while Codex audits edge cases and API summarizes docs.',
+          tasks: [
+            { id: 't1', title: 'Implement cross-process state lock', status: 'done', owner: '@dev-dsh', runId: runDsh, note: '' },
+            { id: 't2', title: 'Independent regression audit via Codex CLI', status: 'done', owner: '@reviewer-codex', runId: runCodex, note: '' },
+            { id: 't3', title: 'Generate bilingual release summary via API', status: 'done', owner: '@writer-api', runId: runApi, note: '' },
+          ],
+        },
+        {
+          id: 'p2',
+          title: 'Phase 2 · Antigravity Verification',
+          owner: 'antigravity',
+          status: 'done',
+          summary: 'All 21 regression checks passed.',
+          tasks: [
+            { id: 't4', title: 'Run selftest & publish v1.1.0', status: 'done', owner: 'antigravity', runId: null, note: '' },
+          ],
+        },
+      ];
+      return st;
+    });
+
+    updateWorkerState(DATA_DIR, demoId, 'reviewer-codex', (w) => {
+      w.label = '@reviewer-codex';
+      w.engine = 'codex';
+      w.profile = 'codex';
+      w.provider = 'codex-cli';
+      w.model = 'gpt-5.4-codex';
+      w.sessionId = 'thread_demo_codex_01';
+      w.status = 'done';
+      w.activity = 'Delivered audit report, idle';
+      w.updatedAt = iso(-8);
+      w.runs = [
+        {
+          runId: runCodex,
+          engine: 'codex',
+          workerId: 'reviewer-codex',
+          workerLabel: '@reviewer-codex',
+          title: 'Codex CLI Security & Concurrency Audit',
+          phaseId: 'p1',
+          taskId: 't2',
+          status: 'done',
+          profile: 'codex',
+          provider: 'codex-cli',
+          model: 'gpt-5.4-codex',
+          permissionMode: 'read-only',
+          sessionId: 'thread_demo_codex_01',
+          startedAt: iso(-52),
+          endedAt: iso(-8),
+          durationMs: 44_200,
+          turn: 2,
+          step: 3,
+          toolCount: 4,
+          currentAction: '✅ Delivered (44.2s)',
+          recentEvents: [
+            { time: '13:10:12', kind: 'tool_call', label: '🔧 Read src/store.mjs', status: 'completed' },
+            { time: '13:10:25', kind: 'tool_call', label: '🔧 Run node scripts/selftest.mjs', status: 'completed' },
+            { time: '13:10:56', kind: 'done', label: '✅ Reply delivered to Antigravity', status: 'completed' },
+          ],
+          usage: { inputTokens: 8420, outputTokens: 1120, reasoningTokens: 480, cacheReadTokens: 4100, totalTokens: 9540 },
+          replyPreview: 'All 16 regression checks passed across 3 rounds of 8-worker concurrency.',
+        },
+      ];
+      return w;
+    });
+
+    updateWorkerState(DATA_DIR, demoId, 'dev-dsh', (w) => {
+      w.label = '@dev-dsh';
+      w.engine = 'dsh';
+      w.profile = 'headless';
+      w.provider = 'deepseek';
+      w.model = 'DeepSeek-V4.1';
+      w.sessionId = 'sess_demo_dsh_01';
+      w.status = 'done';
+      w.activity = 'Delivered lock implementation, idle';
+      w.updatedAt = iso(-15);
+      w.runs = [
+        {
+          runId: runDsh,
+          engine: 'dsh',
+          workerId: 'dev-dsh',
+          workerLabel: '@dev-dsh',
+          title: 'DSH DeepSeek Lock Implementation',
+          phaseId: 'p1',
+          taskId: 't1',
+          status: 'done',
+          profile: 'headless',
+          provider: 'deepseek',
+          model: 'DeepSeek-V4.1',
+          permissionMode: 'workspace-write',
+          sessionId: 'sess_demo_dsh_01',
+          startedAt: iso(-48),
+          endedAt: iso(-15),
+          durationMs: 33_100,
+          turn: 1,
+          step: 2,
+          toolCount: 3,
+          currentAction: '✅ Delivered (33.1s)',
+          recentEvents: [
+            { time: '13:10:18', kind: 'tool_call', label: '🔧 Edit src/store.mjs', status: 'completed' },
+            { time: '13:10:39', kind: 'tool_call', label: '🔧 Edit src/runner.mjs', status: 'completed' },
+            { time: '13:10:49', kind: 'done', label: '✅ Reply delivered to Antigravity', status: 'completed' },
+          ],
+          usage: { inputTokens: 6150, outputTokens: 980, reasoningTokens: 320, cacheReadTokens: 2800, totalTokens: 7130 },
+          replyPreview: 'Separated mission and worker lock namespaces under locks/missions and locks/workers.',
+        },
+      ];
+      return w;
+    });
+
+    updateWorkerState(DATA_DIR, demoId, 'writer-api', (w) => {
+      w.label = '@writer-api';
+      w.engine = 'api';
+      w.profile = 'api';
+      w.provider = 'openai-api';
+      w.model = 'qwen-3-coder';
+      w.sessionId = 'api_demo_01';
+      w.status = 'done';
+      w.activity = 'Delivered bilingual summary, idle';
+      w.updatedAt = iso(-22);
+      w.runs = [
+        {
+          runId: runApi,
+          engine: 'api',
+          workerId: 'writer-api',
+          workerLabel: '@writer-api',
+          title: 'OpenAI-Compatible API Release Summary',
+          phaseId: 'p1',
+          taskId: 't3',
+          status: 'done',
+          profile: 'api',
+          provider: 'openai-api',
+          model: 'qwen-3-coder',
+          permissionMode: 'api-chat',
+          sessionId: 'api_demo_01',
+          startedAt: iso(-34),
+          endedAt: iso(-22),
+          durationMs: 11_800,
+          turn: 1,
+          step: 1,
+          toolCount: 0,
+          currentAction: '✅ Delivered (11.8s)',
+          recentEvents: [
+            { time: '13:10:30', kind: 'session', label: '🔗 Session ready (api_demo_01…)', status: 'completed' },
+            { time: '13:10:42', kind: 'done', label: '✅ Reply delivered to Antigravity', status: 'completed' },
+          ],
+          usage: { inputTokens: 1840, outputTokens: 520, reasoningTokens: 0, cacheReadTokens: 0, totalTokens: 2360 },
+          replyPreview: 'Generated concise EN/ZH release notes with engine comparison table.',
+        },
+      ];
+      return w;
+    });
+
+    // Seed clean demo transcript only if empty
+    const existingTr = readTranscriptIncremental(DATA_DIR, demoId, 0);
+    if (existingTr.total === 0) {
+      appendTranscript(DATA_DIR, demoId, {
+        runId: runCodex,
+        workerId: 'reviewer-codex',
+        workerLabel: '@reviewer-codex',
+        role: 'antigravity',
+        kind: 'prompt',
+        title: 'Codex CLI Security & Concurrency Audit',
+        text: 'Audit `src/store.mjs` and `src/server.mjs` for 8-worker concurrency safety, stale runId handling, and lock namespace isolation.',
+        meta: { engine: 'codex', model: 'gpt-5.4-codex', permissionMode: 'read-only' },
+      });
+      appendTranscript(DATA_DIR, demoId, {
+        runId: runCodex,
+        workerId: 'reviewer-codex',
+        workerLabel: '@reviewer-codex',
+        role: 'dsh',
+        kind: 'tool_call',
+        tool: 'shell',
+        summary: 'Run node scripts/selftest.mjs',
+        input: { command: 'node scripts/selftest.mjs' },
+      });
+      appendTranscript(DATA_DIR, demoId, {
+        runId: runCodex,
+        workerId: 'reviewer-codex',
+        workerLabel: '@reviewer-codex',
+        role: 'dsh',
+        kind: 'tool_result',
+        tool: 'shell',
+        summary: 'Run node scripts/selftest.mjs',
+        status: 'completed',
+        preview: 'ALL SELFTESTS PASSED (5/5) + 24/24 parallel worker links verified',
+      });
+      appendTranscript(DATA_DIR, demoId, {
+        runId: runCodex,
+        workerId: 'reviewer-codex',
+        workerLabel: '@reviewer-codex',
+        role: 'dsh',
+        kind: 'reply',
+        title: 'Codex CLI Security & Concurrency Audit',
+        text: '### Multi-Engine Benchmark Summary\n\n| Engine | Model | Mode | Status |\n| --- | --- | --- | --- |\n| 🧬 Codex CLI | `gpt-5.4-codex` | `read-only` | ✅ 16/16 checks PASS |\n| ⚡ DSH | `DeepSeek-V4.1` | `workspace-write` | ✅ 24/24 links PASS |\n| 🔌 API | `qwen-3-coder` | `api-chat` | ✅ SSE streaming OK |',
+        meta: { engine: 'codex', model: 'gpt-5.4-codex', durationMs: 44_200 },
+      });
+      appendTranscript(DATA_DIR, demoId, {
+        runId: runApi,
+        workerId: 'writer-api',
+        workerLabel: '@writer-api',
+        role: 'dsh',
+        kind: 'reply',
+        title: 'OpenAI-Compatible API Release Summary',
+        text: 'Release **v1.1.0** adds native `--engine codex` (OpenAI Codex CLI), `--engine api` (any OpenAI-compatible SSE endpoint such as DeepSeek, OpenRouter, Ollama & LM Studio), and one-click Demo Mode.',
+        meta: { engine: 'api', model: 'qwen-3-coder', durationMs: 11_800 },
+      });
+    }
+
+    writePrefs(DATA_DIR, { activeMissionId: demoId });
+    return {
+      content: [{ type: 'text', text: 'Demo multi-engine Swarm mission ready.' }],
+      structuredContent: { missionId: demoId },
     };
   }
 

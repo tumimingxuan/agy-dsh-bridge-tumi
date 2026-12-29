@@ -1,6 +1,6 @@
 ---
 name: agy-dsh-bridge-tumi
-description: Open and drive the Swarm-style visual collaboration dashboard (MCP App) whenever delegating tasks between Google Antigravity and local DeepSeek Harness (DSH) models. Features a built-in EN/ZH UI toggle, animated dual-state pixel avatars (default AGY/DSH + 10 switchable model skins incl. ChatGPT 0%-quota Dragon Girl easter egg), phased plan progress bars, live DSH task windows, and clickable split-pane chat & tool traces.
+description: Open and drive the Swarm-style visual collaboration dashboard (MCP App) whenever delegating tasks from Google Antigravity to DeepSeek Harness (DSH), OpenAI Codex CLI, or OpenAI-compatible API models. Features multi-engine streaming (--engine dsh|codex|api), built-in EN/ZH toggle, pin/auto-follow switch, one-click Demo mode, animated dual-state pixel avatars (10 skins incl. ChatGPT 0%-quota Dragon Girl easter egg), phased plan progress bars, and clickable split-pane chat & tool traces.
 ---
 
 # AGY × DSH Visual Collaboration Dashboard (`agy-dsh-bridge-tumi`)
@@ -25,12 +25,26 @@ When delegating work from **Antigravity** to local **DeepSeek Harness (DSH)** mo
 Run the bundled `src/runner.mjs` (located under `~/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs`, or `~/.gemini/config/plugins/dsh-bridge/src/runner.mjs` for legacy installs). Default to `--permission-mode read-only` for review/analysis tasks, and pass `--permission-mode workspace-write` only when file edits are explicitly required:
 
 ```bash
+# DSH engine (default)
 node "$HOME/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs" \
-  --mission "$MISSION_ID" --title "$TASK_TITLE" \
+  --engine dsh --mission "$MISSION_ID" --title "$TASK_TITLE" \
   --phase "$PHASE_ID" --task "$TASK_ID" \
   --provider "$PROVIDER" --model "$MODEL" \
   --permission-mode read-only \
   --prompt-file "$PROMPT_FILE" --json
+
+# Official OpenAI Codex CLI engine (auto-detects CLI or Codex Desktop)
+node "$HOME/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs" \
+  --engine codex --mission "$MISSION_ID" --worker reviewer \
+  --phase "$PHASE_ID" --task "$TASK_ID" \
+  --model "$MODEL" --permission-mode read-only \
+  --prompt-file "$PROMPT_FILE" --json
+
+# Universal OpenAI-compatible API engine (DeepSeek / OpenRouter / Ollama / LM Studio)
+node "$HOME/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs" \
+  --engine api --mission "$MISSION_ID" --worker api-helper \
+  --base-url "$BASE_URL" --api-key-env "$API_KEY_ENV" \
+  --model "$MODEL" --prompt-file "$PROMPT_FILE" --json
 ```
 
 `runner.mjs` automatically:

@@ -490,6 +490,7 @@ export function readMissionState(dataDir, missionId, { persistReconcile = true }
       return {
         workerId: w.workerId,
         label: w.label,
+        engine: w.engine || 'dsh',
         profile: w.profile,
         provider: w.provider,
         model: w.model,
@@ -518,6 +519,7 @@ export function readMissionState(dataDir, missionId, { persistReconcile = true }
       merged.agents.dsh = {
         ...merged.agents.dsh,
         name: only.label || 'DSH',
+        engine: only.engine || 'dsh',
         profile: only.profile,
         provider: only.provider,
         model: only.model,

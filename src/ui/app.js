@@ -4,7 +4,7 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
-const app = new App({ name: 'DSH Bridge Monitor', version: '1.0.3' }, {});
+const app = new App({ name: 'DSH Bridge Monitor', version: '1.1.0' }, {});
 
 const LANG_STORAGE_KEY = 'dsh_bridge_lang_v1';
 const PIN_MISSION_STORAGE_KEY = 'dsh_bridge_pin_mission_v1';
@@ -70,6 +70,7 @@ const I18N = {
     quotaClickRefresh: '点击刷新',
     toggleSplitLabel: '对话分栏',
     toggleSplitTitle: '展开或收起对话记录分栏',
+    demoTitle: '加载多引擎演示任务（DSH + Codex + API，无需账号）',
     refreshTitle: '立即同步',
     liveIdle: '已连接 · 待命',
     liveMultiRunning: (a, t) => `DSH 并行中 · ${a}/${t} 路`,
@@ -210,6 +211,7 @@ const I18N = {
     quotaClickRefresh: 'Click to refresh',
     toggleSplitLabel: 'Logs',
     toggleSplitTitle: 'Toggle split-pane conversation & tool trace',
+    demoTitle: 'Load multi-engine Swarm demo (DSH + Codex + API, no account required)',
     refreshTitle: 'Sync now',
     liveIdle: 'Connected · Idle',
     liveMultiRunning: (a, t) => `DSH Parallel · ${a}/${t}`,
@@ -480,6 +482,7 @@ const el = {
   toggleSplitBtn: document.getElementById('toggleSplitBtn'),
   toggleSplitLabel: document.getElementById('toggleSplitLabel'),
   msgCountBadge: document.getElementById('msgCountBadge'),
+  demoBtn: document.getElementById('demoBtn'),
   langToggleBtn: document.getElementById('langToggleBtn'),
   refreshBtn: document.getElementById('refreshBtn'),
 
@@ -561,6 +564,10 @@ function applyStaticI18n() {
   }
   if (el.toggleSplitBtn) el.toggleSplitBtn.title = L.toggleSplitTitle;
   if (el.toggleSplitLabel) el.toggleSplitLabel.textContent = L.toggleSplitLabel;
+  if (el.demoBtn) {
+    el.demoBtn.title = L.demoTitle;
+    el.demoBtn.setAttribute('aria-label', L.demoTitle);
+  }
   if (el.refreshBtn) {
     el.refreshBtn.title = L.refreshTitle;
     el.refreshBtn.setAttribute('aria-label', L.refreshTitle);
@@ -967,8 +974,16 @@ function stripProviderPrefix(modelName) {
   return idx >= 0 ? s.slice(idx + 2) : s;
 }
 
-// 根据模型名推断 Agent + 模型 显示名称（如 DSH-GLM、DSH-DeepSeek、DSH-GPT）
-function inferAgentDisplayName(modelName, explicitName) {
+function engineBadgeHtml(engine) {
+  const e = String(engine || 'dsh').toLowerCase();
+  if (e === 'codex') return '<span class="meta-tag engine-tag" data-engine="codex">🧬 Codex</span>';
+  if (e === 'api') return '<span class="meta-tag engine-tag" data-engine="api">🔌 API</span>';
+  return '<span class="meta-tag engine-tag" data-engine="dsh">⚡ DSH</span>';
+}
+
+// 根据模型名和引擎推断 Agent + 模型 显示名称（如 Codex、API-Qwen、DSH-GLM、DSH-DeepSeek）
+function inferAgentDisplayName(modelName, explicitName, engine = '') {
+  const eng = String(engine || '').toLowerCase();
   const raw = String(modelName || '').toLowerCase();
   let family = '';
   if (/codex/.test(raw)) family = 'Codex';
@@ -983,6 +998,8 @@ function inferAgentDisplayName(modelName, explicitName) {
   else if (/minimax/.test(raw)) family = 'MiniMax';
   else if (/grok|xai/.test(raw)) family = 'Grok';
   else if (/gemini|google/.test(raw)) family = 'Gemini';
+  if (eng === 'codex') return family && family !== 'Codex' ? `Codex-${family}` : 'Codex';
+  if (eng === 'api') return family ? `API-${family}` : (explicitName || 'API');
   if (family) return `DSH-${family}`;
   return explicitName || 'DSH';
 }
@@ -1142,7 +1159,7 @@ function renderDshSwarmGrid(workers) {
     const tile = ensureSwarmTile(w.workerId, false);
     const stLabel = L.dshStatus[w.status] || w.status;
     const cleanModel = stripProviderPrefix(w.model);
-    const displayName = inferAgentDisplayName(w.model, w.label || w.workerId);
+    const displayName = inferAgentDisplayName(w.model, w.label || w.workerId, w.engine);
     updateSwarmTile(tile, {
       status: w.status,
       selected: state.selectedWorkerId === w.workerId,
@@ -1196,7 +1213,7 @@ function renderHeaderAndAvatars() {
   el.liveBadge.dataset.state = liveState;
   el.brandDot.dataset.state = liveState;
 
-  const peerName = inferAgentDisplayName(dsh.model, dsh.name);
+  const peerName = inferAgentDisplayName(dsh.model, dsh.name, dsh.engine);
   const replacePeer = (text) => (peerName && peerName !== 'DSH' ? String(text || '').replace(/\bDSH\b/g, peerName) : String(text || ''));
   const agyStatusLabel = agyStatus === 'waiting' ? L.agyWaitingPeer(peerName) : (L.agyStatus[agyStatus] || agyStatus);
 
@@ -1229,7 +1246,7 @@ function renderHeaderAndAvatars() {
     el.dshAvatarWrap.dataset.status = dshStatus;
     el.dshStatusDot.dataset.status = dshStatus;
     el.dshStatusChip.dataset.status = dshStatus;
-    el.dshName.textContent = inferAgentDisplayName(dsh.model, dsh.name);
+    el.dshName.textContent = inferAgentDisplayName(dsh.model, dsh.name, dsh.engine);
     el.dshStatusChip.textContent = L.dshStatus[dshStatus] || dshStatus;
     el.dshActivity.textContent = localizeSystemText(dsh.activity || L.defaultDshActivity);
     el.dshMeta.textContent = formatModelMeta(dsh.model, st.runs);
@@ -1426,6 +1443,7 @@ function renderRuns() {
         <div class="run-footer">
           <div class="run-badges">
             ${workerBadge}
+            ${engineBadgeHtml(r.engine)}
             <span class="meta-tag" title="${esc(r.model || '')}">${esc(cleanModel)}</span>
             <span class="meta-tag">${esc(r.permissionMode || 'read-only')}</span>
             <span class="meta-tag" data-live-timer="${isRunning ? esc(r.startedAt || '') : ''}">⏱ ${esc(formatDuration(liveMs))}</span>
@@ -1488,6 +1506,7 @@ function renderSplitPane({ forceStream = false } = {}) {
 
     const chips = [
       ...(isMulti && selectedRun.workerLabel ? [`<span class="meta-tag worker-tag">${esc(selectedRun.workerLabel)}</span>`] : []),
+      engineBadgeHtml(selectedRun.engine),
       `<span class="meta-tag" title="${esc(selectedRun.model || '')}">${esc(stripProviderPrefix(selectedRun.model))}</span>`,
       `<span class="meta-tag">${esc(selectedRun.permissionMode || 'read-only')}</span>`,
       `<span class="meta-tag">⏱ ${esc(formatDuration(selectedRun.durationMs || 0))}</span>`,
@@ -1965,6 +1984,32 @@ function bindEvents() {
     },
     true
   );
+
+  if (el.demoBtn) {
+    el.demoBtn.addEventListener('click', async () => {
+      el.demoBtn.disabled = true;
+      try {
+        const res = await app.callServerTool({ name: 'bridge_seed_demo', arguments: {} });
+        const demoId = res?.structuredContent?.missionId;
+        if (demoId) {
+          state.missionId = demoId;
+          state.pinnedMission = true;
+          state.pinnedMissionId = demoId;
+          savePinnedPref(true, demoId);
+          renderPinButton();
+          state.selectedRunId = null;
+          state.selectedWorkerId = null;
+          state.lastSplitStreamKey = '';
+          await refreshMissionList();
+          await syncState({ reset: true, savePreference: true, missionId: demoId });
+        }
+      } catch (err) {
+        console.error('Demo seed failed:', err);
+      } finally {
+        el.demoBtn.disabled = false;
+      }
+    });
+  }
 
   el.refreshBtn.addEventListener('click', async () => {
     await refreshMissionList();

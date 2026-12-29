@@ -5,6 +5,14 @@ import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
+  buildCodexSpawnSpec,
+  detectCodexCli,
+  normalizeCodexEvent,
+  normalizeOpenAiBaseUrl,
+  redactSecret,
+  runOpenAiApiEngine,
+} from './engines.mjs';
+import {
   appendTranscript,
   computePhaseStatus,
   formatToolAction,
@@ -71,6 +79,7 @@ function resolveDshRuntime() {
 
 function parseArgs(argv) {
   const opts = {
+    engine: '',
     mission: '',
     missionTitle: '',
     missionGoal: '',
@@ -82,7 +91,7 @@ function parseArgs(argv) {
     profile: 'web',
     provider: '',
     model: '',
-    reasoningEffort: 'high',
+    reasoningEffort: '',
     permissionMode: 'read-only',
     approvalPolicy: 'never',
     sessionId: '',
@@ -91,6 +100,11 @@ function parseArgs(argv) {
     dataDir: '',
     prompt: '',
     promptFile: '',
+    systemPrompt: '',
+    codexCmd: '',
+    baseUrl: '',
+    apiKey: '',
+    apiKeyEnv: '',
     timeoutSec: 300,
     jsonOut: false,
     mockCommand: '',
@@ -100,7 +114,8 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const next = () => (i + 1 < argv.length ? argv[++i] : '');
-    if (arg === '--mission') opts.mission = next();
+    if (arg === '--engine') opts.engine = next();
+    else if (arg === '--mission') opts.mission = next();
     else if (arg === '--mission-title') opts.missionTitle = next();
     else if (arg === '--mission-goal') opts.missionGoal = next();
     else if (arg === '--worker') opts.worker = next();
@@ -120,6 +135,11 @@ function parseArgs(argv) {
     else if (arg === '--data-dir') opts.dataDir = next();
     else if (arg === '--prompt') opts.prompt = next();
     else if (arg === '--prompt-file') opts.promptFile = next();
+    else if (arg === '--system') opts.systemPrompt = next();
+    else if (arg === '--codex-cmd') opts.codexCmd = next();
+    else if (arg === '--base-url') opts.baseUrl = next();
+    else if (arg === '--api-key') opts.apiKey = next();
+    else if (arg === '--api-key-env') opts.apiKeyEnv = next();
     else if (arg === '--timeout') opts.timeoutSec = Math.max(10, Number(next()) || 300);
     else if (arg === '--json') opts.jsonOut = true;
     else if (arg === '--mock-script') opts.mockCommand = next();
@@ -174,10 +194,38 @@ async function main() {
     console.error('Error: Must provide --prompt, --prompt-file, or positional prompt text.');
     process.exit(2);
   }
-  const hasComposite = Boolean(opts.model && opts.model.includes('::'));
-  if (!opts.mockCommand && (!opts.model || (!opts.provider && !hasComposite))) {
-    console.error('Error: Must explicitly specify --provider and --model (or --model "provider::model") to avoid falling back to paid/login defaults.');
+
+  // Resolve engine: dsh (default) | codex | api
+  let effectiveEngine = String(opts.engine || '').trim().toLowerCase();
+  if (!effectiveEngine) {
+    effectiveEngine = opts.baseUrl ? 'api' : 'dsh';
+  }
+  if (!['dsh', 'codex', 'api'].includes(effectiveEngine)) {
+    console.error(`Error: Unsupported --engine "${effectiveEngine}". Supported: dsh, codex, api.`);
     process.exit(2);
+  }
+
+  const resolvedBaseUrl = normalizeOpenAiBaseUrl(
+    opts.baseUrl || process.env.DSH_API_BASE_URL || process.env.OPENAI_BASE_URL || ''
+  );
+  const resolvedApiKey =
+    opts.apiKey ||
+    (opts.apiKeyEnv ? process.env[opts.apiKeyEnv] || '' : '') ||
+    process.env.DSH_API_KEY ||
+    process.env.OPENAI_API_KEY ||
+    '';
+
+  const hasComposite = Boolean(opts.model && opts.model.includes('::'));
+  if (effectiveEngine === 'dsh') {
+    if (!opts.mockCommand && (!opts.model || (!opts.provider && !hasComposite))) {
+      console.error('Error: Must explicitly specify --provider and --model (or --model "provider::model") to avoid falling back to paid/login defaults.');
+      process.exit(2);
+    }
+  } else if (effectiveEngine === 'api') {
+    if (!opts.mockCommand && (!resolvedBaseUrl || !opts.model)) {
+      console.error('Error: API engine requires --base-url (or DSH_API_BASE_URL / OPENAI_BASE_URL) and --model.');
+      process.exit(2);
+    }
   }
 
   const dataDir = resolveDataDir(opts.dataDir);
@@ -239,10 +287,12 @@ async function main() {
     } catch {}
   };
   process.on('exit', releaseWorkerLock);
+  const defaultWorkerLabel =
+    effectiveEngine === 'codex' ? 'Codex' : effectiveEngine === 'api' ? 'API' : 'DSH';
   const workerLabel = opts.workerLabel
     ? opts.workerLabel.trim()
     : workerId === 'default'
-      ? 'DSH'
+      ? defaultWorkerLabel
       : `@${workerId}`;
 
   // Ensure mission exists and remember as active mission
@@ -252,23 +302,41 @@ async function main() {
   const startedAt = new Date().toISOString();
   const startedMs = Date.now();
   const effectiveSessionId = opts.sessionId || '';
-  const modelDisplay = opts.model || 'gpt-6.2-sol';
+  const modelDisplay =
+    opts.model ||
+    (effectiveEngine === 'codex' ? 'codex' : effectiveEngine === 'api' ? 'openai-api' : 'gpt-6.2-sol');
+  const effReasoningEffort =
+    opts.reasoningEffort || (effectiveEngine === 'dsh' ? 'high' : '');
 
   writePrefs(dataDir, { activeMissionId: missionId });
 
   // Build optional override patch and unify effective profile/provider/model once
-  const isCompositeModelKey = modelDisplay.includes('::');
+  const isCompositeModelKey = effectiveEngine === 'dsh' && modelDisplay.includes('::');
   const [parsedProvider, parsedModel] = isCompositeModelKey
     ? [modelDisplay.slice(0, modelDisplay.indexOf('::')), modelDisplay.slice(modelDisplay.indexOf('::') + 2)]
-    : [opts.provider || 'chatgpt-siwc', modelDisplay];
-  const useHeadlessOnly = isCompositeModelKey || parsedProvider.startsWith('@huai_xin/dsh-workbuddy/');
-  const effectiveProfile = useHeadlessOnly ? 'headless' : opts.profile;
+    : [
+        opts.provider ||
+          (effectiveEngine === 'codex' ? 'codex-cli' : effectiveEngine === 'api' ? 'openai-api' : 'chatgpt-siwc'),
+        modelDisplay,
+      ];
+  const useHeadlessOnly =
+    effectiveEngine === 'dsh' &&
+    (isCompositeModelKey || parsedProvider.startsWith('@huai_xin/dsh-workbuddy/'));
+  const effectiveProfile =
+    effectiveEngine === 'codex'
+      ? 'codex'
+      : effectiveEngine === 'api'
+        ? 'api'
+        : useHeadlessOnly
+          ? 'headless'
+          : opts.profile;
   const effectiveProvider = parsedProvider;
   const needOverride =
-    isCompositeModelKey ||
-    Boolean(opts.provider) ||
-    modelDisplay !== 'gpt-6.2-sol' ||
-    (opts.reasoningEffort && opts.reasoningEffort !== 'high');
+    effectiveEngine === 'dsh' &&
+    (isCompositeModelKey ||
+      Boolean(opts.provider) ||
+      modelDisplay !== 'gpt-6.2-sol' ||
+      (effReasoningEffort && effReasoningEffort !== 'high'));
 
   if (needOverride && !opts.mockCommand) {
     overridePatchPath = path.join(os.tmpdir(), `dsh-bridge-override-${process.pid}-${Date.now()}.yml`);
@@ -313,7 +381,7 @@ async function main() {
         '  config:',
         `    provider: "${parsedProvider}"`,
         `    model: "${parsedModel}"`,
-        `    reasoningEffort: "${opts.reasoningEffort || 'high'}"`,
+        `    reasoningEffort: "${effReasoningEffort || 'high'}"`,
         '',
       ].join('\n');
     }
@@ -324,6 +392,7 @@ async function main() {
   const runRecord = {
     runId,
     pid: process.pid,
+    engine: effectiveEngine,
     workerId,
     workerLabel,
     title: taskTitle,
@@ -333,8 +402,8 @@ async function main() {
     profile: effectiveProfile,
     provider: effectiveProvider,
     model: modelDisplay,
-    reasoningEffort: opts.reasoningEffort || 'high',
-    permissionMode: opts.permissionMode,
+    reasoningEffort: effReasoningEffort,
+    permissionMode: effectiveEngine === 'api' ? 'api-chat' : opts.permissionMode,
     sessionId: effectiveSessionId,
     startedAt,
     endedAt: null,
@@ -342,7 +411,7 @@ async function main() {
     turn: 0,
     step: 0,
     toolCount: 0,
-    currentAction: '正在启动 DSH 会话…',
+    currentAction: `正在启动 ${defaultWorkerLabel} 会话…`,
     liveStreamText: '',
     recentEvents: [
       { time: formatHHMMSS(), kind: 'status', label: '🚀 接收 Antigravity 派发任务', status: 'running' },
@@ -357,14 +426,15 @@ async function main() {
   updateWorkerState(dataDir, missionId, workerId, (w) => {
     const now = new Date().toISOString();
     w.label = workerLabel;
+    w.engine = effectiveEngine;
     w.pid = process.pid;
     w.profile = effectiveProfile;
     w.provider = effectiveProvider;
     w.model = modelDisplay;
-    w.reasoningEffort = opts.reasoningEffort || 'high';
+    w.reasoningEffort = effReasoningEffort;
     w.sessionId = effectiveSessionId || w.sessionId || '';
     w.status = 'booting';
-    w.activity = `正在启动 DSH 会话（${opts.permissionMode}）…`;
+    w.activity = `正在启动 ${defaultWorkerLabel} 会话（${runRecord.permissionMode}）…`;
     w.currentTool = '';
     w.turn = 0;
     w.step = 0;
@@ -414,128 +484,21 @@ async function main() {
     title: taskTitle,
     text: opts.prompt,
     meta: {
+      engine: effectiveEngine,
       workerId,
       workerLabel,
       profile: effectiveProfile,
       provider: effectiveProvider,
       model: modelDisplay,
-      reasoningEffort: opts.reasoningEffort,
-      permissionMode: opts.permissionMode,
+      reasoningEffort: effReasoningEffort,
+      permissionMode: runRecord.permissionMode,
       phaseId: opts.phase || '',
       taskId: opts.task || '',
       sessionId: effectiveSessionId || '',
     },
   });
 
-  // 2) Spawn DSH headless CLI (prefer direct Electron-as-Node to avoid cmd.exe quoting issues)
-  let child;
-  if (opts.mockCommand) {
-    child = spawn(process.execPath, [path.resolve(opts.mockCommand)], {
-      cwd: opts.cwd,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-  } else {
-    const cliArgs = useHeadlessOnly
-      ? ['--profile', 'headless']
-      : [
-          '--profile',
-          effectiveProfile,
-          '--patch',
-          opts.patch,
-        ];
-    if (overridePatchPath) {
-      cliArgs.push('--patch', overridePatchPath);
-    }
-    cliArgs.push(
-      '--permission-mode',
-      opts.permissionMode,
-      '--approval-policy',
-      opts.approvalPolicy,
-      '--json'
-    );
-    if (effectiveSessionId) {
-      cliArgs.push('--session-id', effectiveSessionId);
-    }
-    cliArgs.push(opts.prompt);
-
-    const runtime = resolveDshRuntime();
-    const safeEnv = { ELECTRON_RUN_AS_NODE: '1' };
-    for (const [k, v] of Object.entries(process.env)) {
-      if (v === undefined) continue;
-      if (/^(GITHUB_TOKEN|GH_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|GEMINI_API_KEY)$/i.test(k)) continue;
-      if (!/^DSH_/i.test(k) && /(TOKEN|SECRET|PASSWORD|PRIVATE_KEY)$/i.test(k)) continue;
-      safeEnv[k] = v;
-    }
-    if (runtime.mode === 'electron-node') {
-      child = spawn(
-        runtime.exe,
-        ['--expose-internals', runtime.cliJs, ...cliArgs],
-        {
-          cwd: opts.cwd,
-          env: safeEnv,
-          stdio: ['ignore', 'pipe', 'pipe'],
-          windowsHide: true,
-        }
-      );
-    } else if (runtime.mode === 'node-script') {
-      child = spawn(
-        process.execPath,
-        [runtime.script, ...cliArgs],
-        {
-          cwd: opts.cwd,
-          env: safeEnv,
-          stdio: ['ignore', 'pipe', 'pipe'],
-          windowsHide: true,
-        }
-      );
-    } else if (/\.(cmd|bat)$/i.test(runtime.cmd)) {
-      const parentInstall = path.resolve(path.dirname(runtime.cmd), '..', '..', '..', '..');
-      const siblingExe = path.join(parentInstall, 'DeepSeek Harness.exe');
-      const siblingAsar = path.join(parentInstall, 'resources', 'app.asar');
-      const siblingNpmBin = findNpmDshBinScript(path.dirname(runtime.cmd));
-      if (fs.existsSync(siblingExe) && fs.existsSync(siblingAsar)) {
-        child = spawn(
-          siblingExe,
-          [
-            '--expose-internals',
-            path.join(siblingAsar, 'dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js'),
-            ...cliArgs,
-          ],
-          {
-            cwd: opts.cwd,
-            env: safeEnv,
-            stdio: ['ignore', 'pipe', 'pipe'],
-            windowsHide: true,
-          }
-        );
-      } else if (siblingNpmBin) {
-        child = spawn(
-          process.execPath,
-          [siblingNpmBin, ...cliArgs],
-          {
-            cwd: opts.cwd,
-            env: safeEnv,
-            stdio: ['ignore', 'pipe', 'pipe'],
-            windowsHide: true,
-          }
-        );
-      } else {
-        throw new Error(
-          `Refusing to invoke Windows batch wrapper (${runtime.cmd}) via shell. Set DSH_INSTALL_DIR or point DSH_CMD to a direct executable.`
-        );
-      }
-    } else {
-      child = spawn(runtime.cmd, cliArgs, {
-        cwd: opts.cwd,
-        env: safeEnv,
-        shell: false,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-      });
-    }
-  }
-
+  // 2) Unified event processor shared by DSH, Codex CLI & OpenAI-compatible API engines
   let parsedSessionId = effectiveSessionId;
   let finalText = null;
   let hasUnrecoveredError = false;
@@ -543,15 +506,14 @@ async function main() {
   let eventCount = 0;
   const activeToolMap = new Map();
   const stderrLines = [];
-
-  const rlErr = readline.createInterface({ input: child.stderr });
-  rlErr.on('line', (line) => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-    // Filter out benign web-only plugin warnings
-    if (trimmed.includes('did not activate')) return;
-    stderrLines.push(trimmed);
-  });
+  const codexTracker = {
+    sessionId: effectiveSessionId,
+    turn: 0,
+    step: 0,
+    seq: 0,
+    lastAgentMessage: '',
+    usage: { inputTokens: 0, outputTokens: 0, reasoningTokens: 0, cacheReadTokens: 0, totalTokens: 0 },
+  };
 
   const mutateRun = (fn) => {
     updateWorkerState(dataDir, missionId, workerId, (w) => {
@@ -564,17 +526,8 @@ async function main() {
     });
   };
 
-  const rlOut = readline.createInterface({ input: child.stdout });
-  rlOut.on('line', (rawLine) => {
-    const trimmed = rawLine.trim();
-    if (!trimmed || !trimmed.startsWith('{')) return;
-    let evt;
-    try {
-      evt = JSON.parse(trimmed);
-    } catch {
-      return;
-    }
-
+  const handleBridgeEvent = (evt) => {
+    if (!evt || typeof evt !== 'object') return;
     eventCount += 1;
     const nowIso = new Date().toISOString();
     const hhmmss = formatHHMMSS();
@@ -759,22 +712,31 @@ async function main() {
     if (evt.type === 'error') {
       hasUnrecoveredError = true;
       const errMsg = evt.message || evt.error || JSON.stringify(evt);
-      stderrLines.push(String(errMsg));
+      stderrLines.push(redactSecret(String(errMsg), resolvedApiKey));
     }
-  });
+  };
 
+  // 3) Execute selected engine (DSH | Codex CLI | OpenAI-compatible API)
+  let child = null;
+  let apiAbortController = null;
   let finalized = false;
   let timedOut = false;
   let killFollowupTimer = null;
+
   const timeoutTimer = setTimeout(() => {
     if (finalized) return;
     timedOut = true;
     stderrLines.push(`Execution timed out after ${opts.timeoutSec}s`);
-    try { child?.kill('SIGTERM'); } catch {}
-    killFollowupTimer = setTimeout(() => {
-      try { child?.kill('SIGKILL'); } catch {}
-    }, 3000);
-    killFollowupTimer.unref?.();
+    if (apiAbortController) {
+      try { apiAbortController.abort(); } catch {}
+    }
+    if (child) {
+      try { child.kill('SIGTERM'); } catch {}
+      killFollowupTimer = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch {}
+      }, 3000);
+      killFollowupTimer.unref?.();
+    }
   }, opts.timeoutSec * 1000);
   timeoutTimer.unref?.();
 
@@ -783,6 +745,7 @@ async function main() {
     finalized = true;
     clearTimeout(timeoutTimer);
     if (killFollowupTimer) clearTimeout(killFollowupTimer);
+    try { apiAbortController?.abort(); } catch {}
     try { child?.kill('SIGTERM'); } catch {}
     const now = new Date().toISOString();
     try {
@@ -810,13 +773,184 @@ async function main() {
   process.once('SIGINT', () => handleAbortSignal('SIGINT'));
   process.once('SIGTERM', () => handleAbortSignal('SIGTERM'));
 
-  const exitCode = await new Promise((resolve) => {
-    child.on('close', (code) => resolve(code ?? (timedOut ? 124 : 1)));
-    child.on('error', (err) => {
-      stderrLines.push(String(err.message || err));
-      resolve(1);
+  let exitCode = 1;
+  if (effectiveEngine === 'api' && !opts.mockCommand) {
+    apiAbortController = new AbortController();
+    try {
+      const apiRes = await runOpenAiApiEngine({
+        baseUrl: resolvedBaseUrl,
+        apiKey: resolvedApiKey,
+        model: opts.model,
+        prompt: opts.prompt,
+        systemPrompt: opts.systemPrompt,
+        reasoningEffort: effReasoningEffort,
+        sessionId: effectiveSessionId,
+        dataDir,
+        signal: apiAbortController.signal,
+        onEvent: handleBridgeEvent,
+      });
+      exitCode = timedOut ? 124 : apiRes.exitCode;
+    } catch (err) {
+      if (!timedOut) {
+        hasUnrecoveredError = true;
+        stderrLines.push(redactSecret(String(err?.message || err), resolvedApiKey));
+      }
+      exitCode = timedOut ? 124 : 1;
+    }
+  } else {
+    if (opts.mockCommand) {
+      child = spawn(process.execPath, [path.resolve(opts.mockCommand)], {
+        cwd: opts.cwd,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+    } else if (effectiveEngine === 'codex') {
+      const codexEnv = {};
+      for (const [k, v] of Object.entries(process.env)) {
+        if (v === undefined) continue;
+        if (/^(GITHUB_TOKEN|GH_TOKEN|ANTHROPIC_API_KEY|GEMINI_API_KEY)$/i.test(k)) continue;
+        codexEnv[k] = v;
+      }
+      const detected = detectCodexCli({ customPath: opts.codexCmd, env: codexEnv });
+      const spec = buildCodexSpawnSpec({
+        detected,
+        permissionMode: opts.permissionMode,
+        model: opts.model,
+        reasoningEffort: effReasoningEffort,
+        sessionId: effectiveSessionId,
+        env: codexEnv,
+      });
+      child = spawn(spec.command, spec.args, {
+        cwd: opts.cwd,
+        env: spec.env,
+        shell: spec.shell,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      try {
+        child.stdin.write(opts.prompt, 'utf8');
+        child.stdin.end();
+      } catch {}
+    } else {
+      const cliArgs = useHeadlessOnly
+        ? ['--profile', 'headless']
+        : ['--profile', effectiveProfile, '--patch', opts.patch];
+      if (overridePatchPath) {
+        cliArgs.push('--patch', overridePatchPath);
+      }
+      cliArgs.push(
+        '--permission-mode',
+        opts.permissionMode,
+        '--approval-policy',
+        opts.approvalPolicy,
+        '--json'
+      );
+      if (effectiveSessionId) {
+        cliArgs.push('--session-id', effectiveSessionId);
+      }
+      cliArgs.push(opts.prompt);
+
+      const runtime = resolveDshRuntime();
+      const safeEnv = { ELECTRON_RUN_AS_NODE: '1' };
+      for (const [k, v] of Object.entries(process.env)) {
+        if (v === undefined) continue;
+        if (/^(GITHUB_TOKEN|GH_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|GEMINI_API_KEY)$/i.test(k)) continue;
+        if (!/^DSH_/i.test(k) && /(TOKEN|SECRET|PASSWORD|PRIVATE_KEY)$/i.test(k)) continue;
+        safeEnv[k] = v;
+      }
+      if (runtime.mode === 'electron-node') {
+        child = spawn(runtime.exe, ['--expose-internals', runtime.cliJs, ...cliArgs], {
+          cwd: opts.cwd,
+          env: safeEnv,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+        });
+      } else if (runtime.mode === 'node-script') {
+        child = spawn(process.execPath, [runtime.script, ...cliArgs], {
+          cwd: opts.cwd,
+          env: safeEnv,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+        });
+      } else if (/\.(cmd|bat)$/i.test(runtime.cmd)) {
+        const parentInstall = path.resolve(path.dirname(runtime.cmd), '..', '..', '..', '..');
+        const siblingExe = path.join(parentInstall, 'DeepSeek Harness.exe');
+        const siblingAsar = path.join(parentInstall, 'resources', 'app.asar');
+        const siblingNpmBin = findNpmDshBinScript(path.dirname(runtime.cmd));
+        if (fs.existsSync(siblingExe) && fs.existsSync(siblingAsar)) {
+          child = spawn(
+            siblingExe,
+            [
+              '--expose-internals',
+              path.join(siblingAsar, 'dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js'),
+              ...cliArgs,
+            ],
+            {
+              cwd: opts.cwd,
+              env: safeEnv,
+              stdio: ['ignore', 'pipe', 'pipe'],
+              windowsHide: true,
+            }
+          );
+        } else if (siblingNpmBin) {
+          child = spawn(process.execPath, [siblingNpmBin, ...cliArgs], {
+            cwd: opts.cwd,
+            env: safeEnv,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            windowsHide: true,
+          });
+        } else {
+          throw new Error(
+            `Refusing to invoke Windows batch wrapper (${runtime.cmd}) via shell. Set DSH_INSTALL_DIR or point DSH_CMD to a direct executable.`
+          );
+        }
+      } else {
+        child = spawn(runtime.cmd, cliArgs, {
+          cwd: opts.cwd,
+          env: safeEnv,
+          shell: false,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+        });
+      }
+    }
+
+    const rlErr = readline.createInterface({ input: child.stderr });
+    rlErr.on('line', (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      if (trimmed.includes('did not activate')) return;
+      stderrLines.push(redactSecret(trimmed, resolvedApiKey));
     });
-  });
+
+    const rlOut = readline.createInterface({ input: child.stdout });
+    rlOut.on('line', (rawLine) => {
+      const trimmed = rawLine.trim();
+      if (!trimmed || !trimmed.startsWith('{')) return;
+      let evt;
+      try {
+        evt = JSON.parse(trimmed);
+      } catch {
+        return;
+      }
+      if (effectiveEngine === 'codex' && typeof evt.type === 'string' && evt.type.includes('.')) {
+        for (const normalized of normalizeCodexEvent(evt, codexTracker)) {
+          handleBridgeEvent(normalized);
+        }
+      } else {
+        handleBridgeEvent(evt);
+      }
+    });
+
+    exitCode = await new Promise((resolve) => {
+      child.on('close', (code) => resolve(code ?? (timedOut ? 124 : 1)));
+      child.on('error', (err) => {
+        stderrLines.push(String(err.message || err));
+        resolve(1);
+      });
+    });
+  }
+
   finalized = true;
   clearTimeout(timeoutTimer);
   if (killFollowupTimer) clearTimeout(killFollowupTimer);
@@ -839,6 +973,7 @@ async function main() {
       title: taskTitle,
       text: replyText,
       meta: {
+        engine: effectiveEngine,
         workerId,
         workerLabel,
         model: modelDisplay,
@@ -929,6 +1064,7 @@ async function main() {
     process.stdout.write(
       JSON.stringify({
         ok,
+        engine: effectiveEngine,
         missionId,
         workerId,
         workerLabel,

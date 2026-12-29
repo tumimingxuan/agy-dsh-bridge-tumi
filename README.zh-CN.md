@@ -2,7 +2,7 @@
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
-> **一句话看懂它是干啥用的**：别人家的 DSH 桥接大多只是看不见的“消息管道”，而 `agy-dsh-bridge-tumi` 把 **Antigravity（主脑）** 和本地 **DeepSeek Harness (DSH，打工子代理)** 的协作做成了看得见的 Swarm 风格实时面板——双端动态像素头像、10 款模型皮肤 + 默认大肥鱼、分段计划进度条、DSH 实时任务窗，以及可点击展开的对话与工具轨迹分栏。
+> **一句话看懂它是干啥用的**：别人家的桥接大多只是看不见的“消息管道”，而 `agy-dsh-bridge-tumi` 把 **Antigravity（主脑）** 和 **⚡ DeepSeek Harness (DSH)**、**🧬 官方 Codex CLI**、**🔌 任意 OpenAI 兼容 API**（DeepSeek / OpenRouter / 硅基流动 / 本地 Ollama / LM Studio）的多引擎协作做成了看得见的 Swarm 风格实时面板——双端动态像素头像、10 款模型皮肤（含龙娘无额度彩蛋）、分段计划进度条、一键零账号 Demo 演示，以及可点击展开的对话与工具轨迹分栏。
 
 ![DSH 协同面板预览](./assets/preview.jpg)
 
@@ -12,8 +12,14 @@
   - Antigravity 与 DSH 各自配备「休眠 / 等待 (`ZZ`)」与「工作中（3 帧雪碧图动画）」双态像素头像，外环颜色与流光动效随状态实时变化（规划、派活、等待、思考、工具调用、生成回复、审查验收、完成、异常），支持系统「减少动态效果」自动降级。
   - 默认使用经典 **🐟 大肥鱼** 头像（DeepSeek 系列模型直接沿用默认大肥鱼，避免重复选项），并内置 **ChatGPT（正常模式）**、**🐉 ChatGPT 龙娘（额度耗尽后只会“阿巴阿巴”的降智形态）**、**Claude、Gemini、GLM、Grok、混元 Hunyuan、Kimi、MiniMax、Qwen** 共 10 款像素皮肤；自动模式下检测到 ChatGPT 剩余额度归零（`0%`）时会自动切换成龙娘彩蛋，也可在顶栏下拉框随时手动切换。
   - 支持多 Worker 并发 Swarm 网格阵列、干净模型名称展示与最新任务自动跟随。
-- **面板内置 `中 / EN` 一键双语切换**
-  - 首次打开自动识别系统/界面语言，顶栏提供 **`中 / EN`** 开关随时无缝切换并记忆偏好。
+- **三引擎原生接入（`--engine dsh | codex | api`）**
+  - **⚡ DSH**：逐行解析 `dsh --json` 流式事件，配合跨进程任务锁稳定支撑 8+ 路并行。
+  - **🧬 Codex CLI**：自动探测本机 `codex` CLI 或 Windows/macOS Codex Desktop 客户端（`codex exec --json` / `resume`），让 Antigravity 和 Codex 直接在同一个面板里同屏开发与交叉审查。
+  - **🔌 OpenAI 兼容 API**：原生 SSE 流式接入 DeepSeek、OpenRouter、硅基流动、Ollama、LM Studio 等接口（支持推理片段、Token 统计、本地多轮 `sessionId` 续聊与密钥自动脱敏）。
+- **一键零账号 Demo 模式（`🎬`）**
+  - 点击顶栏 `🎬` 即可直接加载一套包含 DSH + Codex + API 三引擎并发的完整演示任务，没装本地工具也能立刻体验面板。
+- **面板内置 `中 / EN` 一键双语切换 & `📌 / 🔄` 固定任务开关**
+  - 首次打开自动识别系统语言，顶栏提供 **`中 / EN`** 双语开关与 **`📌 / 🔄`** 固定当前任务 / 自动跟随开关并持久化记忆。
 - **总计划分段进度条**
   - 按各阶段子任务权重展示彩色分段总进度，支持可折叠阶段卡片与一键跳转关联的 DSH 对话记录。
 - **DSH 实时任务窗口**
@@ -29,7 +35,32 @@
 ### 1. 环境要求
 - Google Antigravity（支持 MCP Apps）
 - Node.js 20+
-- 已安装并完成登录的本地 DeepSeek Harness (DSH)
+- 任选其一后端引擎即可（不装也能先点顶栏 `🎬` 体验 Demo 模式）：
+  - **DeepSeek Harness (`dsh`)**，或
+  - **官方 OpenAI Codex CLI / Codex Desktop**（`codex exec --json`），或
+  - 任意 **OpenAI 兼容 API**（DeepSeek / OpenRouter / 硅基流动 / 本地 Ollama / LM Studio 等）
+
+### 三引擎调用示例
+
+```bash
+# 1) DSH 引擎（默认）
+node "$HOME/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs" \
+  --engine dsh --mission "$MISSION_ID" --worker dev \
+  --provider "$PROVIDER" --model "$MODEL" --permission-mode read-only \
+  --prompt "检查 src/store.mjs" --json
+
+# 2) 官方 Codex CLI 引擎（自动探测本机 CLI 或 Codex Desktop）
+node "$HOME/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs" \
+  --engine codex --mission "$MISSION_ID" --worker reviewer \
+  --model gpt-5.4-codex --permission-mode read-only \
+  --prompt "独立审查并发锁与边界问题" --json
+
+# 3) 通用 OpenAI 兼容 API 引擎（DeepSeek / OpenRouter / Ollama / LM Studio）
+node "$HOME/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs" \
+  --engine api --mission "$MISSION_ID" --worker writer \
+  --base-url "https://api.deepseek.com/v1" --api-key-env DEEPSEEK_API_KEY \
+  --model deepseek-chat --prompt "总结本次发布变更" --json
+```
 
 ### 2. 克隆到 Antigravity 插件目录
 
