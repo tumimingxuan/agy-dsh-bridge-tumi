@@ -591,12 +591,12 @@ function renderMarkdown(md) {
   const out = [];
   let inCode = false;
   let codeLines = [];
-  let inList = false;
+  let listType = ''; // '' | 'ul' | 'ol'
 
   const closeList = () => {
-    if (inList) {
-      out.push('</ul>');
-      inList = false;
+    if (listType) {
+      out.push(`</${listType}>`);
+      listType = '';
     }
   };
 
@@ -612,7 +612,42 @@ function renderMarkdown(md) {
       .replace(/\u0000CODE(\d+)\u0000/g, (_m, i) => codeTokens[Number(i)] || '');
   };
 
-  for (const raw of lines) {
+  const splitTableRow = (line) => {
+    let s = line.trim();
+    if (s.startsWith('|')) s = s.slice(1);
+    if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1);
+    const cells = [];
+    let cur = '';
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === '\\' && s[i + 1] === '|') {
+        cur += '|';
+        i += 1;
+      } else if (s[i] === '|') {
+        cells.push(cur.trim());
+        cur = '';
+      } else {
+        cur += s[i];
+      }
+    }
+    cells.push(cur.trim());
+    return cells;
+  };
+
+  const isTableSep = (line) => {
+    const t = line.trim();
+    if (!t.includes('|') || !t.includes('-')) return false;
+    const cells = splitTableRow(t);
+    return cells.length >= 2 && cells.every((c) => /^:?-{3,}:?$/.test(c));
+  };
+
+  const parseAlign = (cell) => {
+    if (cell.startsWith(':') && cell.endsWith(':')) return 'center';
+    if (cell.endsWith(':')) return 'right';
+    return 'left';
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
     const trimmed = raw.trim();
     if (trimmed.startsWith('```')) {
       closeList();
@@ -633,16 +668,58 @@ function renderMarkdown(md) {
       closeList();
       continue;
     }
+    // GFM Table: header row + separator row + 0+ body rows
+    if (trimmed.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+      closeList();
+      const headers = splitTableRow(trimmed);
+      const aligns = splitTableRow(lines[i + 1]).map(parseAlign);
+      i += 1;
+      const bodyRows = [];
+      while (i + 1 < lines.length) {
+        const nextLine = lines[i + 1].trim();
+        if (!nextLine || !nextLine.includes('|') || nextLine.startsWith('```')) break;
+        bodyRows.push(splitTableRow(nextLine));
+        i += 1;
+      }
+      const thead = `<thead><tr>${headers
+        .map((h, idx) => `<th style="text-align:${aligns[idx] || 'left'}">${inline(h)}</th>`)
+        .join('')}</tr></thead>`;
+      const tbody =
+        bodyRows.length > 0
+          ? `<tbody>${bodyRows
+              .map(
+                (row) =>
+                  `<tr>${headers
+                    .map((_, idx) => `<td style="text-align:${aligns[idx] || 'left'}">${inline(row[idx] ?? '')}</td>`)
+                    .join('')}</tr>`
+              )
+              .join('')}</tbody>`
+          : '';
+      out.push(`<div class="md-table-wrap"><table class="md-table">${thead}${tbody}</table></div>`);
+      continue;
+    }
     if (/^[-*•]\s+/.test(trimmed)) {
-      if (!inList) {
+      if (listType !== 'ul') {
+        closeList();
         out.push('<ul class="md-list">');
-        inList = true;
+        listType = 'ul';
       }
       out.push(`<li>${inline(trimmed.replace(/^[-*•]\s+/, ''))}</li>`);
       continue;
     }
+    if (/^\d+\.\s+/.test(trimmed)) {
+      if (listType !== 'ol') {
+        closeList();
+        out.push('<ol class="md-list">');
+        listType = 'ol';
+      }
+      out.push(`<li>${inline(trimmed.replace(/^\d+\.\s+/, ''))}</li>`);
+      continue;
+    }
     closeList();
-    if (trimmed.startsWith('### ')) {
+    if (/^[-*_]{3,}$/.test(trimmed)) {
+      out.push('<hr class="md-hr" />');
+    } else if (trimmed.startsWith('### ')) {
       out.push(`<h4 class="md-h">${inline(trimmed.slice(4))}</h4>`);
     } else if (trimmed.startsWith('## ')) {
       out.push(`<h3 class="md-h">${inline(trimmed.slice(3))}</h3>`);

@@ -878,6 +878,40 @@ a { color: var(--info); text-underline-offset: .16em; }
   color: var(--secondary);
 }
 .conversation-stream :where(img, video, svg, table) { max-inline-size: 100%; }
+.conversation-stream .md-hr { border: 0; border-block-start: 1px solid var(--edge-soft); margin-block: .6em; }
+.conversation-stream .md-table-wrap {
+  max-inline-size: 100%;
+  overflow-x: auto;
+  margin-block: .5em;
+  border: 1px solid var(--edge-soft);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.conversation-stream .md-table {
+  inline-size: 100%;
+  border-collapse: collapse;
+  font-size: .78rem;
+  line-height: 1.45;
+}
+.conversation-stream .md-table th,
+.conversation-stream .md-table td {
+  padding: 5px 8px;
+  border-block-end: 1px solid var(--edge-soft);
+  border-inline-end: 1px solid var(--edge-soft);
+  vertical-align: top;
+}
+.conversation-stream .md-table th:last-child,
+.conversation-stream .md-table td:last-child { border-inline-end: 0; }
+.conversation-stream .md-table tbody tr:last-child td { border-block-end: 0; }
+.conversation-stream .md-table th {
+  background: var(--inset);
+  color: var(--text);
+  font-weight: 680;
+  white-space: nowrap;
+}
+.conversation-stream .md-table tbody tr:nth-child(even) td {
+  background: color-mix(in srgb, var(--inset) 42%, transparent);
+}
 
 .composer-bar {
   flex: none;
