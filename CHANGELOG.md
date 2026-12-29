@@ -1,0 +1,39 @@
+# Changelog
+
+## Unreleased
+
+### Task ownership and recovery
+
+| Case | Previous behavior | Current behavior and regression |
+| --- | --- | --- |
+| F1 · API session | Concurrent workers loaded the same history. A late successful response could overwrite a newer one. | A session lock covers reading, requesting, and atomically replacing history. A conflicting turn is rejected before the POST. Retry after the current turn finishes. The mock verifies the rejected request never arrives and the next request sees the confirmed history. |
+| F2 · Review | A late stage review could complete a stage owned by a newer run and record its stale note. | Stage and task reviews compare the supplied execution ID under the mission lock. A stale review changes neither progress nor notes. |
+| F3 · Dispatch | A task ID shared by two stages could cause one dispatch to bind both. | The runner resolves exactly one task under the mission lock before creating a run or transcript entry. Specify `--phase` for a task ID reused in different stages. |
+| F4 · Legacy recovery | A stale top-level run could stay active indefinitely when modern worker files were present. | Recovery checks legacy runs without an authoritative worker record. A reconciled error blocks only the plan item that still owns its ID. |
+| F5 · Terminal history | A forcibly stopped runner could leave a prompt with no terminal transcript entry. | Reading mission state records an idempotent terminal error for recovered orphans. Repeated reads and restarts keep a single terminal entry. |
+| F8 · Plan edits | Replacing a stage title while a run was active could lose its execution link. | Replacing a plan preserves stage ownership for matching stage IDs. A subsequent error can still block the stage. |
+| F10 · Lock publication | A peer could observe an empty lock during publication and start the same worker twice. | A complete candidate is linked atomically to the lock path. Release compares the ownership token and stale-owner recovery is serialized. Mission locks keep live owners regardless of age. |
+
+Failure and cancellation keep the current run ID on the linked task. A superseded run cannot replace the new link or set its status. Graceful cancellation and timeout also attempt to stop the active child tree on Windows.
+
+### Engine responses
+
+- F9. Codex native events require a completed turn with nonempty final content. A progress item followed by EOF remains a failed run even when the process exits zero.
+- HTTP 200 JSON errors, filtered or failed terminal reasons, and responses without nonblank text fail at engine and CLI level. Successful text responses support `stop`, `end_turn`, and SSE `[DONE]` without a finish reason. An error preceding `[DONE]` remains an error.
+- `length` keeps the available text in the failed run's transcript and adds `partial: true` to CLI JSON. Review the partial text and continue explicitly or retry. Confirmed session history excludes the partial turn.
+
+### Dashboard
+
+- F6. Run cards and follow-ups require the selected mission to match the loaded mission. Drafts stay in memory by mission and a sent follow-up identifies the originating mission.
+- F7. Once the host connects, polling starts even when the first mission-list request fails. The list is retried automatically.
+- A confirmed missing mission clears its pin and pauses requests for that ID until another mission is selected. Transient errors retain the selection. The dashboard displays the missing mission reason and keeps available missions selectable.
+- Windows runner entry supports launching through a directory junction. Equivalent paths work on Node versions without `import.meta.main`. Module imports leave the CLI idle.
+- A client can send the server's optional `transcriptCursor` with `sinceLine` to detect an equal-length or longer rewrite. The server sends a reset only when needed. Clients that only send a line number keep their existing behavior.
+
+### Verification and upgrade notes
+
+From a clean test copy, run `npm ci --ignore-scripts`, `npm run build:ui`, then `npm test`. The tests create synthetic data and loopback responders. They cover cross-worker history conflicts, invalid or incomplete JSON and SSE, Codex without a terminal event, stale or ambiguous plan operations, orphan recovery and duplicate records, lock ownership, and transcript cursors.
+
+Windows development verification also used a headless browser with a fresh profile and a local simulated host loading the MCP HTML resource. It exercised rapid selection, stale card and draft protection, initial list recovery, deletion and re-selection, and log replacement. A separate mock delayed writing the private lock candidate and verified that only one competing dispatch became visible. Browser and lock fault-injection fixtures use synthetic inputs. Real providers, a real IDE host, and other operating systems remain outside this verification.
+
+Rebuild the UI and update the MCP server together to enable structured missing-mission handling. Keep the data directory on a local filesystem supporting hard links, such as NTFS. Stop old bridge processes before upgrading if multiple versions share the same data directory. Unrecognizable lock records and an interrupted reclamation guard fail closed. Investigate these files only after confirming their owning processes have exited.

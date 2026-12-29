@@ -5,26 +5,65 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
+import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 const execFileAsync = promisify(execFile);
 import {
   buildCodexSpawnSpec,
   formatCodexRuntimeDiagnostics,
+  runOpenAiApiEngine,
 } from '../src/engines.mjs';
 import { resolveDshRuntime } from '../src/runner.mjs';
 import {
+  appendTranscript,
   createDefaultState,
+  isPidAlive,
+  missionDir,
   readMissionState,
   readTranscriptIncremental,
   updateMissionState,
   updateWorkerState,
   writeMissionState,
+  withMissionLock,
+  missionStateLockPath,
+  tryAcquireProcessLock,
 } from '../src/store.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bridge-selftest-'));
+
+function testRunnerEntry() {
+  const src = path.join(rootDir, 'src');
+  const runner = path.join(src, 'runner.mjs');
+  const mock = path.join(tmpDir, 'entry-mock.mjs');
+  fs.writeFileSync(mock, "console.log(JSON.stringify({type:'final',text:'mock entry reply'}));");
+  const run = (entry, id) => {
+    const output = execFileSync(process.execPath, [
+      entry, '--data-dir', tmpDir, '--mission', id, '--mock-script', mock, '--prompt', 'synthetic entry test', '--json',
+    ], { encoding: 'utf8', timeout: 5000 });
+    assert.equal(JSON.parse(output).text, 'mock entry reply');
+  };
+  run(runner, 'entry-real');
+  if (process.platform === 'win32') {
+    const alias = path.join(tmpDir, 'src-junction');
+    fs.symlinkSync(src, alias, 'junction');
+    try {
+      run(path.join(alias, 'runner.mjs'), 'entry-junction');
+    } finally {
+      fs.unlinkSync(alias);
+    }
+  }
+  const importer = path.join(tmpDir, 'import-runner.mjs');
+  fs.writeFileSync(importer, [
+    `import { resolveDshRuntime } from ${JSON.stringify(pathToFileURL(runner).href)};`,
+    "console.log(typeof resolveDshRuntime);",
+  ].join('\n'));
+  assert.equal(execFileSync(process.execPath, [importer], { encoding: 'utf8', timeout: 5000 }).trim(), 'function');
+  console.log('[PASS] direct runner entry, Windows junction and safe module import');
+}
 
 async function testRunnerStreaming() {
   const mockPath = path.join(tmpDir, 'mock-dsh.mjs');
@@ -263,6 +302,21 @@ for (const e of events) console.log(JSON.stringify(e));
   assert.equal(codexSt.runs[0].toolCount, 1);
   assert.equal(codexSt.runs[0].usage.totalTokens, 590);
   console.log('[PASS] Codex CLI engine (--engine codex) JSONL event normalization');
+  const progressOnly = path.join(tmpDir, 'codex-progress.mjs');
+  fs.writeFileSync(progressOnly, [
+    "console.log(JSON.stringify({type:'thread.started',thread_id:'mock-progress'}));",
+    "console.log(JSON.stringify({type:'turn.started'}));",
+    "console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'synthetic progress'}}));",
+  ].join('\n'));
+  const incompleteArgs = [
+    path.join(rootDir, 'src', 'runner.mjs'), '--engine', 'codex', '--mock-script', progressOnly,
+    '--data-dir', tmpDir, '--mission', 'codex-progress', '--prompt', 'synthetic prompt', '--json',
+  ];
+  await assert.rejects(execFileAsync(process.execPath, incompleteArgs), (err) => {
+    const result = JSON.parse(err.stdout);
+    return err.code === 1 && !result.ok && /completed turn/.test(result.error);
+  });
+  assert.ok(readTranscriptIncremental(tmpDir, 'codex-progress').items.every((entry) => entry.kind !== 'reply'));
 
   // OpenAI-compatible API engine SSE streaming + secret redaction test
   const apiSrv = http.createServer((req, res) => {
@@ -320,6 +374,342 @@ for (const e of events) console.log(JSON.stringify(e));
   } finally {
     apiSrv.close();
   }
+}
+
+async function testLinkedRunRecovery() {
+  const runner = path.join(rootDir, 'src', 'runner.mjs');
+  const plan = (id) => writeMissionState(tmpDir, id, {
+    ...createDefaultState(id),
+    phases: [{ id: 'phase', status: 'pending', tasks: [{ id: 'task', status: 'pending' }] }],
+  });
+  const task = (id) => readMissionState(tmpDir, id).phases[0].tasks[0];
+  const waitFor = async (ready, description) => {
+    for (let attempt = 0; attempt < 150; attempt++) {
+      if (ready()) return;
+      await delay(20);
+    }
+    assert.fail(description);
+  };
+  const start = (id, worker, mock, { preload = [], extra = [] } = {}) => {
+    const child = spawn(process.execPath, [
+      ...preload, runner, '--mock-script', mock, '--data-dir', tmpDir,
+      '--mission', id, '--worker', worker, '--phase', 'phase', '--task', 'task',
+      '--prompt', 'synthetic recovery test', ...extra,
+    ], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+    return { child, exited: once(child, 'exit') };
+  };
+  const fakeWorker = (name) => {
+    const script = path.join(tmpDir, name + '.mjs');
+    const gate = path.join(tmpDir, name + '.exit');
+    fs.writeFileSync(script, [
+      "import fs from 'node:fs';",
+      "import { setTimeout as delay } from 'node:timers/promises';",
+      'const deadline = Date.now() + 15000;',
+      'while (Date.now() < deadline && !fs.existsSync(' + JSON.stringify(gate) + ')) await delay(20);',
+      'process.exitCode = 1;',
+    ].join('\n'));
+    return { script, release: () => fs.writeFileSync(gate, '') };
+  };
+  const old = fakeWorker('old-worker');
+  const newer = fakeWorker('new-worker');
+  let first, second;
+  try {
+    plan('retry-race');
+    first = start('retry-race', 'old', old.script);
+    await waitFor(() => task('retry-race').status === 'in_progress', 'old run did not start');
+    const oldId = task('retry-race').runId;
+    second = start('retry-race', 'new', newer.script);
+    await waitFor(() => task('retry-race').runId !== oldId, 'new run did not acquire task');
+    const newId = task('retry-race').runId;
+    old.release();
+    assert.equal((await first.exited)[0], 1);
+    assert.deepEqual([task('retry-race').runId, task('retry-race').status], [newId, 'in_progress']);
+    newer.release();
+    assert.equal((await second.exited)[0], 1);
+    assert.deepEqual([task('retry-race').runId, task('retry-race').status], [newId, 'blocked']);
+  } finally {
+    old.release();
+    newer.release();
+    await Promise.all([first?.exited, second?.exited]);
+  }
+
+  const orphan = fakeWorker('orphan-worker');
+  plan('orphan-run');
+  const force = start('orphan-run', 'orphan', orphan.script);
+  try {
+    await waitFor(() => task('orphan-run').status === 'in_progress', 'orphan run did not start');
+    const runId = task('orphan-run').runId;
+    force.child.kill('SIGKILL');
+    await force.exited;
+    const st = readMissionState(tmpDir, 'orphan-run');
+    assert.equal(st.runs.find((run) => run.runId === runId).status, 'error');
+    assert.deepEqual([task('orphan-run').runId, task('orphan-run').status], [runId, 'blocked']);
+    const persisted = JSON.parse(fs.readFileSync(path.join(missionDir(tmpDir, 'orphan-run'), 'state.json')));
+    assert.equal(persisted.phases[0].tasks[0].status, 'blocked');
+  } finally {
+    orphan.release();
+    await force.exited;
+  }
+
+  const signalPreload = path.join(tmpDir, 'mock-signal.mjs');
+  fs.writeFileSync(signalPreload, "process.on('message', () => process.emit('SIGTERM'));");
+  const checkStop = async (mode) => {
+    const id = 'stop-' + mode;
+    const script = path.join(tmpDir, id + '.mjs');
+    const marker = path.join(tmpDir, id + '.pid');
+    const release = path.join(tmpDir, id + '.release');
+    const leaf = path.join(tmpDir, id + '-leaf.mjs');
+    fs.writeFileSync(leaf, [
+      "import fs from 'node:fs';",
+      "import { setTimeout as delay } from 'node:timers/promises';",
+      'fs.writeFileSync(' + JSON.stringify(marker) + ', String(process.pid));',
+      'const deadline = Date.now() + 15000;',
+      'while (Date.now() < deadline && !fs.existsSync(' + JSON.stringify(release) + ')) await delay(20);',
+    ].join('\n'));
+    fs.writeFileSync(script, [
+      "import { spawn } from 'node:child_process';",
+      "console.log(JSON.stringify({ type: 'session', sessionId: 'mock-stop-session' }));",
+      'spawn(process.execPath, [' + JSON.stringify(leaf) + '], { stdio: "ignore", detached: process.platform === "win32", windowsHide: true });',
+      'setTimeout(() => {}, 15000);',
+    ].join('\n'));
+    plan(id);
+    const running = start(id, 'mock', script, {
+      preload: ['--import', pathToFileURL(signalPreload).href], extra: ['--timeout', '10'],
+    });
+    let leafPid;
+    try {
+      await waitFor(() => fs.existsSync(marker) && readMissionState(tmpDir, id).runs[0]?.sessionId, 'mock tree did not start');
+      leafPid = Number(fs.readFileSync(marker, 'utf8'));
+      assert.ok(isPidAlive(leafPid));
+      if (mode === 'cancel') running.child.send('stop');
+      const [code] = await running.exited;
+      const st = readMissionState(tmpDir, id);
+      assert.equal(st.runs[0].status, 'error');
+      assert.equal(st.runs[0].sessionId, 'mock-stop-session');
+      assert.deepEqual([task(id).runId, task(id).status], [st.runs[0].runId, 'blocked']);
+      if (mode === 'cancel') {
+        assert.equal(code, 130);
+        assert.ok(readTranscriptIncremental(tmpDir, id).items.some((entry) => entry.kind === 'error' && entry.runId === st.runs[0].runId));
+      } else {
+        assert.equal(code, 124);
+        assert.match(st.runs[0].error, /timed out/i);
+      }
+      if (process.platform === 'win32') {
+        await waitFor(() => !isPidAlive(leafPid), mode + ' left a mock descendant alive');
+      }
+    } finally {
+      fs.writeFileSync(release, '');
+      if (running.child.exitCode === null && running.child.signalCode === null) running.child.kill();
+      await running.exited;
+      if (leafPid && process.platform === 'win32') {
+        await waitFor(() => !isPidAlive(leafPid), 'mock descendant did not exit after fixture release');
+      }
+    }
+  };
+  await checkStop('cancel');
+  await checkStop('timeout');
+  console.log('[PASS] linked task ownership, orphan recovery, cancellation and timeout');
+}
+
+async function testApiStreamTermination() {
+  let chunks;
+  let jsonResponse;
+  let pending;
+  let entered;
+  const server = http.createServer((req, res) => {
+    req.resume();
+    if (pending) {
+      entered();
+      pending.then(() => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(jsonResponse));
+      });
+      return;
+    }
+    if (jsonResponse) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(jsonResponse));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(chunks.map((part) => 'data: ' + (typeof part === 'string' ? part : JSON.stringify(part)) + '\n\n').join(''));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const baseUrl = 'http://127.0.0.1:' + server.address().port;
+  const dataDir = path.join(tmpDir, 'sse-test');
+  const sessionId = 'mock-session';
+  const run = (onEvent) => runOpenAiApiEngine({ baseUrl, dataDir, sessionId, model: 'mock', prompt: 'mock', onEvent });
+  try {
+    const partial = { choices: [{ delta: { content: 'partial' } }] };
+    chunks = [partial];
+    const events = [];
+    assert.equal((await run((event) => events.push(event))).exitCode, 1);
+    const sessionFile = path.join(dataDir, 'api-sessions', sessionId + '.json');
+    assert.ok(!fs.existsSync(sessionFile));
+    assert.ok(events.some((event) => event.type === 'error' && /finish_reason/.test(event.message)));
+    assert.ok(events.every((event) => event.type !== 'final'));
+    chunks = [partial, { choices: [{ delta: {}, finish_reason: 'stop' }] }, { usage: { total_tokens: 11 } }];
+    assert.equal((await run(() => {})).exitCode, 0);
+    chunks = [partial, { choices: [{ delta: {}, finish_reason: '' }] }, '[DONE]'];
+    assert.equal((await run(() => {})).exitCode, 0);
+    const history = fs.readFileSync(sessionFile, 'utf8');
+    for (const finishReason of ['error', 'content_filter', 'length', 'tool_calls']) {
+      const failedEvents = [];
+      chunks = [partial, { choices: [{ delta: {}, finish_reason: finishReason }] }, '[DONE]'];
+      assert.equal((await run((event) => failedEvents.push(event))).exitCode, 1);
+      assert.ok(failedEvents.some((event) => event.type === 'error' && event.message.includes(finishReason)));
+      assert.ok(failedEvents.every((event) => event.type !== 'final'));
+      assert.equal(fs.readFileSync(sessionFile, 'utf8'), history);
+    }
+    chunks = [partial, { error: { message: 'Mock provider error' } }, '[DONE]'];
+    assert.equal((await run(() => {})).exitCode, 1);
+    assert.equal(fs.readFileSync(sessionFile, 'utf8'), history);
+    chunks = [partial];
+    assert.equal((await run(() => {})).exitCode, 1);
+    assert.equal(fs.readFileSync(sessionFile, 'utf8'), history);
+    for (const content of [null, '', '  ', undefined]) {
+      chunks = [{ choices: [{ delta: { content }, finish_reason: 'end_turn' }] }, '[DONE]'];
+      assert.equal((await run(() => {})).exitCode, 1);
+      jsonResponse = { choices: [{ message: { content }, finish_reason: 'stop' }] };
+      assert.equal((await run(() => {})).exitCode, 1);
+      jsonResponse = null;
+      assert.equal(fs.readFileSync(sessionFile, 'utf8'), history);
+    }
+    jsonResponse = { error: { message: 'fake HTTP 200 error' }, choices: [{ message: { content: 'decoy' } }] };
+    assert.equal((await run(() => {})).exitCode, 1);
+    for (const reason of ['error', 'content_filter', 'length']) {
+      jsonResponse = { choices: [{ message: { content: 'visible partial' }, finish_reason: reason }] };
+      const visible = [];
+      const failed = await run((event) => visible.push(event));
+      assert.equal(failed.exitCode, 1);
+      if (reason === 'length') {
+        assert.equal(failed.partial, true);
+        assert.ok(visible.some((event) => event.type === 'text' && event.text === 'visible partial'));
+      }
+      assert.equal(fs.readFileSync(sessionFile, 'utf8'), history);
+    }
+    let release;
+    pending = new Promise((resolve) => { release = resolve; });
+    const started = new Promise((resolve) => { entered = resolve; });
+    jsonResponse = { choices: [{ message: { content: 'confirmed' }, finish_reason: 'end_turn' }] };
+    const active = run(() => {});
+    await started;
+    try {
+      const conflict = [];
+      assert.equal((await run((event) => conflict.push(event))).exitCode, 1);
+      assert.ok(conflict.some((event) => /session is busy/.test(event.message || '')));
+      assert.equal(fs.readFileSync(sessionFile, 'utf8'), history);
+    } finally {
+      release();
+    }
+    assert.equal((await active).exitCode, 0);
+    assert.equal(JSON.parse(fs.readFileSync(sessionFile)).at(-1).content, 'confirmed');
+    pending = null;
+    jsonResponse = null;
+    chunks = [{ choices: [{ delta: { content: 'confirmed stream' }, finish_reason: 'end_turn' }] }];
+    assert.equal((await run(() => {})).exitCode, 0);
+    const confirmed = fs.readFileSync(sessionFile, 'utf8');
+    const renameSync = fs.renameSync;
+    try {
+      fs.renameSync = (from, to) => {
+        if (to === sessionFile) throw Object.assign(new Error('synthetic atomic replace failure'), { code: 'EPERM' });
+        return renameSync(from, to);
+      };
+      await assert.rejects(run(() => {}), /synthetic atomic replace failure/);
+    } finally {
+      fs.renameSync = renameSync;
+    }
+    assert.equal(fs.readFileSync(sessionFile, 'utf8'), confirmed);
+
+    for (const format of ['json', 'sse']) {
+      const mission = 'partial-' + format;
+      const partialText = 'synthetic text retained for retry';
+      jsonResponse = format === 'json'
+        ? { choices: [{ message: { content: partialText }, finish_reason: 'length' }] } : null;
+      chunks = [{ choices: [{ delta: { content: partialText }, finish_reason: 'length' }] }, '[DONE]'];
+      const cli = [
+        path.join(rootDir, 'src', 'runner.mjs'), '--engine', 'api', '--data-dir', tmpDir,
+        '--mission', mission, '--base-url', baseUrl, '--model', 'mock', '--session-id', mission,
+        '--prompt', 'synthetic prompt', '--json',
+      ];
+      await assert.rejects(execFileAsync(process.execPath, cli), (err) => {
+        const result = JSON.parse(err.stdout);
+        return err.code === 1 && !result.ok && result.exitCode === 1 &&
+          result.partial === true && result.text === partialText;
+      });
+      const items = readTranscriptIncremental(tmpDir, mission).items;
+      assert.ok(items.some((entry) => entry.kind === 'error' && entry.meta?.partial && entry.text.includes(partialText)));
+      assert.ok(items.every((entry) => entry.kind !== 'reply'));
+      assert.ok(!fs.existsSync(path.join(tmpDir, 'api-sessions', mission + '.json')));
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+  console.log('[PASS] SSE finish_reason compatibility and truncated-session handling');
+}
+
+function testLiveMissionLock() {
+  const lock = missionStateLockPath(tmpDir, 'aged-lock');
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  const held = JSON.stringify({ pid: process.pid, ts: Date.now() - 120_000, token: 'live-owner' });
+  fs.writeFileSync(lock, held);
+  const past = new Date(Date.now() - 120_000);
+  fs.utimesSync(lock, past, past);
+  assert.throws(() => withMissionLock(tmpDir, 'aged-lock', () => assert.fail('stole active lock'), { timeoutMs: 40 }), /Timed out/);
+  assert.equal(fs.readFileSync(lock, 'utf8'), held);
+  fs.unlinkSync(lock);
+  const release = tryAcquireProcessLock(lock);
+  assert.equal(JSON.parse(fs.readFileSync(lock)).pid, process.pid);
+  fs.unlinkSync(lock);
+  fs.writeFileSync(lock, held);
+  release();
+  assert.equal(fs.readFileSync(lock, 'utf8'), held);
+  fs.unlinkSync(lock);
+  console.log('[PASS] aged mission lock remains owned by its live holder');
+}
+
+async function testUiPollingErrors() {
+  const source = fs.readFileSync(path.join(rootDir, 'src', 'ui', 'app.js'), 'utf8');
+  const syncState = source.slice(source.indexOf('async function syncState('), source.indexOf('async function refreshQuota('));
+  const state = { missionId: 'mock', syncSeq: 0, transcriptTotal: 10, transcript: [{ text: 'old' }] };
+  const el = { liveBadge: { dataset: {} }, brandDot: { dataset: {} } };
+  let response = { isError: true, content: [{ type: 'text', text: 'Mock mission unavailable' }] };
+  let args;
+  const app = { callServerTool: async (request) => { args = request.arguments; return response; } };
+  const composer = source.slice(source.indexOf('function canOperateOnMission('), source.indexOf('async function handleSendFollowup('));
+  const context = { state, el, app, renderAll() {}, console };
+  const poll = vm.runInNewContext(syncState + composer + '\nsyncState', context);
+  await poll();
+  assert.equal(el.liveBadge.dataset.state, 'error');
+  assert.equal(el.liveBadge.textContent, 'Mock mission unavailable');
+  assert.equal(state.transcriptTotal, 10);
+  const transcriptDelta = [{ index: 0, text: 'new' }, { index: 1, text: 'also new' }];
+  response = { structuredContent: {
+    missionId: 'mock', state: {}, transcriptTotal: 2, transcriptDelta, transcriptCursor: 'shorter',
+  } };
+  await poll();
+  assert.equal(state.syncError, '');
+  assert.deepEqual(state.transcript, transcriptDelta);
+  assert.equal(state.transcriptTotal, 2);
+  const replacement = [{ index: 0, text: 'rewritten' }, { index: 1, text: 'replaced' }];
+  response = { structuredContent: {
+    missionId: 'mock', state: {}, transcriptTotal: 2, transcriptDelta: replacement,
+    transcriptCursor: 'rewritten', transcriptReset: true,
+  } };
+  await poll();
+  assert.equal(args.sinceLine, 2);
+  assert.equal(args.transcriptCursor, 'shorter');
+  assert.deepEqual(state.transcript, replacement);
+  assert.equal(state.transcriptCursor, 'rewritten');
+  response = { structuredContent: {
+    missionId: 'mock', state: {}, transcriptTotal: 3, transcriptDelta: [{ index: 2, text: 'append' }],
+    transcriptCursor: 'appended', transcriptReset: false,
+  } };
+  await poll();
+  assert.equal(args.transcriptCursor, 'rewritten');
+  assert.deepEqual(state.transcript.map((entry) => entry.text), ['rewritten', 'replaced', 'append']);
+  console.log('[PASS] UI business error, transcript replacement and incremental append');
 }
 
 async function testMcpServer() {
@@ -411,6 +801,114 @@ async function testMcpServer() {
     });
     assert.equal(stateRes.result.structuredContent.planStats.totalTasks, 2);
     assert.ok(stateRes.result.structuredContent.transcriptTotal >= 5);
+    const resetTranscript = await rpc('tools/call', {
+      name: 'bridge_get_state',
+      arguments: { missionId: 'test-mission', sinceLine: 10000 },
+    });
+    assert.deepEqual(
+      resetTranscript.result.structuredContent.transcriptDelta,
+      stateRes.result.structuredContent.transcriptDelta
+    );
+    const missingState = await rpc('tools/call', {
+      name: 'bridge_get_state',
+      arguments: { missionId: 'missing-mission' },
+    });
+    assert.equal(missingState.result.isError, true);
+    assert.equal(missingState.result.structuredContent.errorCode, 'MISSION_NOT_FOUND');
+
+    const phaseOwner = 'phase-owner';
+    const setPlan = (missionId, phases) => rpc('tools/call', {
+      name: 'bridge_set_plan', arguments: { missionId, phases },
+    });
+    const getState = async (missionId) => (await rpc('tools/call', {
+      name: 'bridge_get_state', arguments: { missionId, sinceLine: 0 },
+    })).result.structuredContent;
+    const phase = { id: 'standalone', title: 'Original', status: 'in_progress', tasks: [] };
+    await setPlan(phaseOwner, [phase]);
+    updateMissionState(tmpDir, phaseOwner, (st) => {
+      st.phases[0].runId = 'current-phase';
+      return st;
+    });
+    await setPlan(phaseOwner, [{ ...phase, title: 'Updated' }]);
+    const staleReview = await rpc('tools/call', {
+      name: 'bridge_update_status',
+      arguments: { missionId: phaseOwner, phaseId: phase.id, runId: 'old-phase', status: 'done', note: 'stale note' },
+    });
+    assert.equal(staleReview.result.isError, true);
+    const phaseView = await getState(phaseOwner);
+    assert.deepEqual([phaseView.state.phases[0].runId, phaseView.state.phases[0].status], ['current-phase', 'in_progress']);
+    assert.ok(phaseView.transcriptDelta.every((entry) => entry.text !== 'stale note'));
+
+    const legacy = 'mixed-legacy';
+    writeMissionState(tmpDir, legacy, {
+      ...createDefaultState(legacy),
+      phases: [{ id: 'phase', status: 'in_progress', tasks: [{ id: 'old', status: 'in_progress', runId: 'legacy-run' }] }],
+      runs: [{ runId: 'legacy-run', status: 'running', startedAt: new Date(Date.now() - 120_000).toISOString(), liveStreamText: 'stale' }],
+    });
+    updateWorkerState(tmpDir, legacy, 'modern', (worker) => ({
+      ...worker, status: 'done', runs: [{ runId: 'modern-run', status: 'done' }],
+    }));
+    for (let read = 0; read < 2; read++) {
+      const snapshot = await getState(legacy);
+      assert.equal(snapshot.state.runs.find((run) => run.runId === 'legacy-run').status, 'error');
+      assert.equal(snapshot.state.runs.find((run) => run.runId === 'modern-run').status, 'done');
+      assert.equal(snapshot.state.phases[0].tasks[0].status, 'blocked');
+      assert.equal(snapshot.transcriptDelta.filter((entry) => entry.runId === 'legacy-run' && entry.kind === 'error').length, 1);
+    }
+
+    const duplicate = 'duplicate-dispatch';
+    await setPlan(duplicate, ['one', 'two'].map((id) => ({
+      id, title: id, tasks: [{ id: 'same', title: 'Same ID', status: 'pending' }],
+    })));
+    const beforeDuplicate = await getState(duplicate);
+    const argv = [path.join(rootDir, 'src', 'runner.mjs'), '--data-dir', tmpDir, '--mission', duplicate,
+      '--task', 'same', '--mock-script', path.join(tmpDir, 'entry-mock.mjs'), '--prompt', 'synthetic dispatch'];
+    await assert.rejects(execFileAsync(process.execPath, argv), /exactly one phase/);
+    const afterDuplicate = await getState(duplicate);
+    assert.deepEqual(afterDuplicate.state.phases, beforeDuplicate.state.phases);
+    assert.deepEqual(afterDuplicate.transcriptDelta, beforeDuplicate.transcriptDelta);
+    assert.deepEqual(afterDuplicate.state.runs, []);
+
+    const logMission = 'transcript-rewrite';
+    writeMissionState(tmpDir, logMission, createDefaultState(logMission));
+    const logFile = path.join(missionDir(tmpDir, logMission), 'transcript.jsonl');
+    const tail = { id: 'shared-tail', text: 'shared tail', time: '2000-01-01T00:00:00.000Z' };
+    const rewrite = (id, extra = false) => {
+      fs.writeFileSync(logFile, '');
+      appendTranscript(tmpDir, logMission, { id, text: id });
+      appendTranscript(tmpDir, logMission, tail);
+      if (extra) appendTranscript(tmpDir, logMission, { id: 'extra', text: 'extra' });
+    };
+    const getLog = async (prev) => (await rpc('tools/call', {
+      name: 'bridge_get_state',
+      arguments: {
+        missionId: logMission,
+        sinceLine: prev?.transcriptTotal || 0,
+        transcriptCursor: prev?.transcriptCursor,
+      },
+    })).result.structuredContent;
+    rewrite('old-first');
+    const oldLog = await getLog();
+    assert.equal(oldLog.transcriptTotal, 2);
+    assert.ok(oldLog.transcriptCursor);
+    rewrite('equal-first');
+    const equalLog = await getLog(oldLog);
+    assert.equal(equalLog.transcriptReset, true);
+    assert.deepEqual(equalLog.transcriptDelta.map((line) => line.id), ['equal-first', 'shared-tail']);
+    rewrite('longer-first', true);
+    const longerLog = await getLog(equalLog);
+    assert.equal(longerLog.transcriptReset, true);
+    assert.deepEqual(longerLog.transcriptDelta.map((line) => line.id), ['longer-first', 'shared-tail', 'extra']);
+    const noChange = await getLog(longerLog);
+    assert.equal(noChange.transcriptReset, false);
+    assert.equal(noChange.transcriptCursor, longerLog.transcriptCursor);
+    assert.deepEqual(noChange.transcriptDelta, []);
+    appendTranscript(tmpDir, logMission, { id: 'appended', text: 'appended' });
+    const appended = await getLog(longerLog);
+    assert.equal(appended.transcriptReset, false);
+    assert.deepEqual(appended.transcriptDelta.map((line) => line.id), ['appended']);
+    const legacyLog = await getLog({ transcriptTotal: 3 });
+    assert.deepEqual(legacyLog.transcriptDelta, appended.transcriptDelta);
 
     // Explicit non-existent missionId must fail without touching test-mission
     const badUpdate = await rpc('tools/call', {
@@ -475,7 +973,7 @@ async function testMcpServer() {
     assert.equal(demoState.result.structuredContent.state.workers.length, 3);
     assert.ok(demoState.result.structuredContent.transcriptTotal >= 4);
 
-    console.log('[PASS] MCP server stdio handshake, ui:// resource, plan, strict missionId, note routing, Demo seed & reopen sync');
+    console.log('[PASS] MCP handshake, UI resource, plan, missionId, note routing, demo and transcript cursors');
   } finally {
     srv.kill();
   }
@@ -606,7 +1104,12 @@ async function testV111Fixes() {
 }
 
 try {
+  testLiveMissionLock();
+  testRunnerEntry();
   await testRunnerStreaming();
+  await testLinkedRunRecovery();
+  await testApiStreamTermination();
+  await testUiPollingErrors();
   await testMcpServer();
   await testV111Fixes();
   console.log('ALL SELFTESTS PASSED');

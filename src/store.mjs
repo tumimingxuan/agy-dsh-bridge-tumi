@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -92,19 +93,25 @@ export function missionDir(dataDir, missionId) {
   return dir;
 }
 
-export function atomicWriteJson(filePath, obj) {
+export function atomicWriteJson(filePath, obj, { allowInPlaceFallback = true } = {}) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const payload = JSON.stringify(obj, null, 2);
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
   fs.writeFileSync(tmpPath, payload, 'utf8');
+  let renameError;
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
       fs.renameSync(tmpPath, filePath);
       return;
-    } catch {
+    } catch (err) {
+      renameError = err;
       if (attempt < 3) sleepSyncMs(8 + attempt * 6);
     }
+  }
+  if (!allowInPlaceFallback) {
+    try { fs.unlinkSync(tmpPath); } catch {}
+    throw renameError;
   }
   // Fallback on Windows if reader briefly locks target file
   fs.writeFileSync(filePath, payload, 'utf8');
@@ -217,71 +224,65 @@ export function missionStateLockPath(dataDir, missionId) {
   return path.join(dataDir, 'locks', 'missions', `${missionId}.lock`);
 }
 
-export function withMissionLock(dataDir, missionId, fn, { timeoutMs = 10_000, staleMs = 15_000 } = {}) {
-  const lockPath = missionStateLockPath(dataDir, missionId);
+export function tryAcquireProcessLock(lockPath) {
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
-  const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
-  const deadline = Date.now() + timeoutMs;
-  let acquired = false;
-
-  while (!acquired) {
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const record = JSON.stringify({ pid: process.pid, token });
+  const temp = `${lockPath}.${token}.tmp`;
+  const release = () => {
     try {
-      fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, ts: Date.now(), token }), {
-        encoding: 'utf8',
-        flag: 'wx',
-      });
-      acquired = true;
-      break;
-    } catch (err) {
-      if (!err || err.code !== 'EEXIST') throw err;
-      // Check if existing lock is stale or belongs to a dead process
-      let shouldBreak = false;
-      try {
-        const raw = fs.readFileSync(lockPath, 'utf8').trim();
-        const stat = fs.statSync(lockPath);
-        const ageMs = Date.now() - stat.mtimeMs;
-        if (!raw) {
-          if (ageMs > 1500) shouldBreak = true;
-        } else {
-          const parsed = JSON.parse(raw);
-          const ownerPid = Number(parsed?.pid || 0);
-          const ownerTs = Number(parsed?.ts || stat.mtimeMs);
-          if ((ownerPid > 0 && !isPidAlive(ownerPid)) || Date.now() - ownerTs > staleMs) {
-            shouldBreak = true;
-          }
-        }
-      } catch {
-        try {
-          const stat = fs.statSync(lockPath);
-          if (Date.now() - stat.mtimeMs > 1500) shouldBreak = true;
-        } catch {
-          // Lock vanished concurrently; retry acquire immediately
-          continue;
-        }
-      }
-      if (shouldBreak) {
-        try {
-          fs.unlinkSync(lockPath);
-        } catch {}
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out waiting for mission state lock (${missionId})`);
-      }
-      sleepSyncMs(8 + Math.floor(Math.random() * 14));
-    }
-  }
-
-  try {
-    return fn();
-  } finally {
-    try {
-      const cur = readJsonSafe(lockPath, null);
-      if (!cur || cur.token === token) {
-        fs.unlinkSync(lockPath);
-      }
+      if (fs.readFileSync(lockPath, 'utf8') === record) fs.unlinkSync(lockPath);
     } catch {}
+  };
+  fs.writeFileSync(temp, record, { flag: 'wx' });
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        fs.linkSync(temp, lockPath);
+        return release;
+      } catch (err) {
+        if (err.code !== 'EEXIST') throw err;
+      }
+      let raw;
+      try {
+        raw = fs.readFileSync(lockPath, 'utf8');
+      } catch (err) {
+        if (err.code === 'ENOENT') continue;
+        throw err;
+      }
+      let pid;
+      try { const value = JSON.parse(raw); pid = Number(value?.pid || value); } catch {}
+      if (!Number.isInteger(pid) || pid <= 0 || isPidAlive(pid)) return null;
+      const guard = `${lockPath}.reap`;
+      let fd;
+      try { fd = fs.openSync(guard, 'wx'); } catch (err) {
+        if (err.code === 'EEXIST') return null;
+        throw err;
+      }
+      try {
+        if (fs.readFileSync(lockPath, 'utf8') === raw) fs.unlinkSync(lockPath);
+      } catch (err) {
+        if (err.code !== 'ENOENT') throw err;
+      } finally {
+        fs.closeSync(fd);
+        fs.unlinkSync(guard);
+      }
+    }
+    return null;
+  } finally {
+    fs.unlinkSync(temp);
   }
+}
+
+export function withMissionLock(dataDir, missionId, fn, { timeoutMs = 10_000 } = {}) {
+  const lockPath = missionStateLockPath(dataDir, missionId);
+  const deadline = Date.now() + timeoutMs;
+  let release;
+  while (!(release = tryAcquireProcessLock(lockPath))) {
+    if (Date.now() >= deadline) throw new Error(`Timed out waiting for mission state lock (${missionId})`);
+    sleepSyncMs(8 + Math.floor(Math.random() * 14));
+  }
+  try { return fn(); } finally { release(); }
 }
 
 export function isPidAlive(pid) {
@@ -300,10 +301,9 @@ function readLiveLockPid(dataDir, missionId, workerId) {
   const lockPath = workerLockFilePath(dataDir, missionId, workerId);
   if (!fs.existsSync(lockPath)) return 0;
   try {
-    const pid = Number(fs.readFileSync(lockPath, 'utf8').trim());
+    const value = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    const pid = Number(value?.pid || value);
     if (isPidAlive(pid)) return pid;
-    // Clean up stale lock file
-    try { fs.unlinkSync(lockPath); } catch {}
     return 0;
   } catch {
     return 0;
@@ -311,6 +311,9 @@ function readLiveLockPid(dataDir, missionId, workerId) {
 }
 
 function reconcileWorkerFile(dataDir, missionId, w) {
+  const filePath = workerFilePath(dataDir, missionId, w.workerId);
+  const originalRuns = JSON.stringify(w.runs || []);
+  const originalUpdatedAt = w.updatedAt;
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const liveLockPid = readLiveLockPid(dataDir, missionId, w.workerId);
@@ -329,6 +332,7 @@ function reconcileWorkerFile(dataDir, missionId, w) {
     if ((hasRunPid && !runAlive) || (!hasRunPid && !workerPidAlive && staleWithoutPid) || (!runAlive && !ACTIVE_WORKER_STATUSES.has(w.status))) {
       const hasReply = Boolean(r.replyPreview && String(r.replyPreview).trim());
       r.status = hasReply ? 'done' : 'error';
+      r.orphaned = !hasReply;
       r.endedAt = r.endedAt || nowIso;
       if (!r.durationMs && r.startedAt) {
         const sMs = Date.parse(r.startedAt);
@@ -358,10 +362,19 @@ function reconcileWorkerFile(dataDir, missionId, w) {
   }
 
   if (dirty) {
+    let release;
     try {
-      atomicWriteJson(workerFilePath(dataDir, missionId, w.workerId), { ...w, runs });
+      release = tryAcquireProcessLock(workerLockFilePath(dataDir, missionId, w.workerId));
+      if (release) {
+        const current = readJsonSafe(filePath);
+        if (!current || (current.updatedAt && current.updatedAt !== originalUpdatedAt) ||
+            JSON.stringify(current.runs || []) !== originalRuns) return current || { ...w, runs };
+        atomicWriteJson(filePath, { ...w, runs });
+      }
     } catch {
       // ignore persistence failure on read path
+    } finally {
+      release?.();
     }
   }
   return { ...w, runs };
@@ -460,6 +473,27 @@ export function readMissionState(dataDir, missionId, { persistReconcile = true }
   // Merge per-worker isolated state files (zero write-contention under parallel DSH runs)
   const workerFiles = listWorkers(dataDir, missionId).map((w) => reconcileWorkerFile(dataDir, missionId, w));
   let stateDirty = false;
+  const workerRunIds = new Set(workerFiles.flatMap((worker) => (worker.runs || []).map((run) => run?.runId)));
+  // Recover legacy runs only when there is no authoritative worker record.
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  for (const r of merged.runs) {
+    if (r && r.status === 'running' && !workerRunIds.has(r.runId)) {
+      const runPid = Number(r.pid || 0);
+      const alive = runPid > 0 ? isPidAlive(runPid) : false;
+      const refTs = Date.parse(r.updatedAt || r.startedAt || merged.updatedAt || 0) || 0;
+      if (!alive && nowMs - refTs > ORPHAN_RUN_GRACE_MS) {
+        r.status = r.replyPreview ? 'done' : 'error';
+        r.orphaned = r.status === 'error';
+        r.liveStreamText = '';
+        r.error ||= r.orphaned ? '进程已退出，状态已自动收敛' : null;
+        r.endedAt = r.endedAt || nowIso;
+        r.currentAction = r.status === 'done' ? '✅ 已交付（自动收敛）' : '⚠️ 进程已退出（自动收敛）';
+        stateDirty = true;
+      }
+    }
+  }
+  let allRuns = merged.runs;
   if (workerFiles.length > 0) {
     const runMap = new Map();
     for (const r of merged.runs) {
@@ -476,7 +510,7 @@ export function readMissionState(dataDir, missionId, { persistReconcile = true }
         }
       }
     }
-    const allRuns = [...runMap.values()];
+    allRuns = [...runMap.values()];
     allRuns.sort((a, b) => {
       const aRun = a.status === 'running' ? 1 : 0;
       const bRun = b.status === 'running' ? 1 : 0;
@@ -589,22 +623,8 @@ export function readMissionState(dataDir, missionId, { persistReconcile = true }
     }
   } else {
     merged.workers = [];
-    // Also clean up any legacy top-level running runs when no worker files exist
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
-    for (const r of merged.runs) {
-      if (r && r.status === 'running') {
-        const runPid = Number(r.pid || 0);
-        const alive = runPid > 0 ? isPidAlive(runPid) : false;
-        const refTs = Date.parse(r.updatedAt || r.startedAt || merged.updatedAt || 0) || 0;
-        if (!alive && nowMs - refTs > ORPHAN_RUN_GRACE_MS) {
-          r.status = r.replyPreview ? 'done' : 'error';
-          r.endedAt = r.endedAt || nowIso;
-          r.currentAction = r.status === 'done' ? '✅ 已交付（自动收敛）' : '⚠️ 进程已退出（自动收敛）';
-          stateDirty = true;
-        }
-      }
-    }
     if (ACTIVE_WORKER_STATUSES.has(merged.agents.dsh.status)) {
       const refTs = Date.parse(merged.agents.dsh.updatedAt || merged.updatedAt || 0) || 0;
       const anyLiveRun = merged.runs.some((r) => r && r.status === 'running');
@@ -616,6 +636,26 @@ export function readMissionState(dataDir, missionId, { persistReconcile = true }
         stateDirty = true;
       }
     }
+  }
+
+  // Run IDs on the plan determine which execution can terminate each item.
+  const failedRuns = new Set(allRuns.filter((run) => run?.status === 'error').map((run) => run.runId).filter(Boolean));
+  for (const phase of merged.phases) {
+    const tasks = Array.isArray(phase.tasks) ? phase.tasks : [];
+    let taskChanged = false;
+    for (const task of tasks) {
+      if (task.status === 'in_progress' && failedRuns.has(task.runId)) {
+        task.status = 'blocked';
+        taskChanged = true;
+      }
+    }
+    if (phase.status === 'in_progress' && failedRuns.has(phase.runId)) {
+      phase.status = 'blocked';
+      stateDirty = true;
+    } else if (taskChanged) {
+      phase.status = computePhaseStatus(tasks, phase.status);
+    }
+    stateDirty ||= taskChanged;
   }
 
   // Reconcile mission-level Antigravity / link status so completed or stale rounds never stay stuck "running"
@@ -703,15 +743,40 @@ export function appendTranscript(dataDir, missionId, entry) {
   return record;
 }
 
-export function readTranscriptIncremental(dataDir, missionId, sinceLine = 0) {
+export function recordOrphanTerminations(dataDir, missionId, runs) {
+  const orphans = runs.filter((run) => run?.orphaned && run.status === 'error');
+  if (!orphans.length) return;
+  withMissionLock(dataDir, missionId, () => {
+    const logged = new Set(readTranscriptIncremental(dataDir, missionId).items
+      .filter((entry) => ['reply', 'error'].includes(entry.kind)).map((entry) => entry.runId));
+    for (const run of orphans) {
+      if (logged.has(run.runId)) continue;
+      appendTranscript(dataDir, missionId, {
+        id: `orphan-${run.runId}`, runId: run.runId, workerId: run.workerId,
+        role: 'system', kind: 'error', title: '运行异常终止',
+        text: run.error || '进程已退出，状态已自动收敛',
+      });
+      logged.add(run.runId);
+    }
+  });
+}
+
+export function readTranscriptIncremental(dataDir, missionId, sinceLine = 0, cursor = '') {
   const dir = missionDir(dataDir, missionId);
   const filePath = path.join(dir, 'transcript.jsonl');
-  if (!fs.existsSync(filePath)) {
-    return { total: 0, items: [] };
+  const requestedStart = Math.max(0, Number.isFinite(sinceLine) ? Math.floor(sinceLine) : 0);
+  let raw = '';
+  try {
+    raw = fs.readFileSync(filePath, 'utf8');
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
   }
-  const raw = fs.readFileSync(filePath, 'utf8');
   const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
-  const start = Math.max(0, Number.isFinite(sinceLine) ? Math.floor(sinceLine) : 0);
+  // Verify the prefix the client already holds, even when a rewrite regrows past its line count.
+  const prefix = createHash('sha256').update(lines.slice(0, requestedStart).join('\n'));
+  const reset = requestedStart > lines.length ||
+    Boolean(requestedStart && cursor && cursor !== prefix.copy().digest('hex'));
+  const start = reset ? 0 : requestedStart;
   const slice = lines.slice(start);
   const items = [];
   for (let i = 0; i < slice.length; i++) {
@@ -728,7 +793,11 @@ export function readTranscriptIncremental(dataDir, missionId, sinceLine = 0) {
       });
     }
   }
-  return { total: lines.length, items };
+  if (requestedStart < lines.length) {
+    if (requestedStart > 0) prefix.update('\n');
+    prefix.update(lines.slice(requestedStart).join('\n'));
+  }
+  return { total: lines.length, items, cursor: prefix.digest('hex'), reset };
 }
 
 export function computePlanStats(phases = []) {

@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
+import { atomicWriteJson, tryAcquireProcessLock } from './store.mjs';
 
 const REASONING_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 
@@ -295,6 +296,7 @@ export function normalizeCodexEvent(ev, tracker) {
   }
 
   if (ev.type === 'turn.started') {
+    tracker.lastAgentMessage = '';
     tracker.turn = (tracker.turn || 0) + 1;
     tracker.step = (tracker.step || 0) + 1;
     out.push({ type: 'status', phase: 'step_start', turn: tracker.turn, step: tracker.step });
@@ -452,11 +454,12 @@ function loadApiSessionMessages(dataDir, sessionId) {
   if (!sessionId || !/^[A-Za-z0-9._-]+$/.test(sessionId)) return [];
   const file = path.join(dataDir, 'api-sessions', `${sessionId}.json`);
   try {
-    if (!fs.existsSync(file)) return [];
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
+    if (!Array.isArray(parsed)) throw new Error('API session history is not an array.');
+    return parsed;
+  } catch (err) {
+    if (err.code === 'ENOENT') return [];
+    throw err;
   }
 }
 
@@ -464,14 +467,26 @@ function saveApiSessionMessages(dataDir, sessionId, messages) {
   if (!sessionId || !/^[A-Za-z0-9._-]+$/.test(sessionId)) return;
   const dir = path.join(dataDir, 'api-sessions');
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, `${sessionId}.json`), JSON.stringify(messages.slice(-40), null, 2), 'utf8');
+  atomicWriteJson(path.join(dir, `${sessionId}.json`), messages.slice(-40), { allowInPlaceFallback: false });
+}
+
+export async function runOpenAiApiEngine(options) {
+  const { dataDir, sessionId, onEvent } = options;
+  const lock = dataDir && sessionId && /^[A-Za-z0-9._-]+$/.test(sessionId)
+    ? path.join(dataDir, 'api-sessions', `${sessionId}.lock`) : '';
+  const release = lock ? tryAcquireProcessLock(lock) : null;
+  if (lock && !release) {
+    onEvent({ type: 'error', message: 'API session is busy. Retry after the current turn finishes.' });
+    return { exitCode: 1, sessionId };
+  }
+  try { return await runApiTurn(options); } finally { release?.(); }
 }
 
 /**
  * Call any OpenAI-compatible `/chat/completions` endpoint with SSE streaming
  * and emit normalized bridge events into `onEvent(evt)`.
  */
-export async function runOpenAiApiEngine({
+async function runApiTurn({
   baseUrl,
   apiKey = '',
   model,
@@ -545,16 +560,25 @@ export async function runOpenAiApiEngine({
   }
 
   let fullText = '';
+  let finishReason;
+  const fail = (message) => {
+    onEvent({ type: 'error', message: redactSecret(message, apiKey) });
+    return { exitCode: 1, sessionId: effSessionId };
+  };
+  const successfulEnd = (reason) => reason === 'stop' || reason === 'end_turn';
   let reasoningBuf = '';
   let usage = { inputTokens: 0, outputTokens: 0, reasoningTokens: 0, cacheReadTokens: 0, totalTokens: 0 };
 
   const ctype = String(res.headers.get('content-type') || '');
   if (!/text\/event-stream/i.test(ctype)) {
     const data = await res.json();
-    const msg = data?.choices?.[0]?.message || {};
+    if (data?.error) return fail(String(data.error.message || JSON.stringify(data.error)));
+    const choice = data?.choices?.[0];
+    finishReason = choice?.finish_reason;
+    const msg = choice?.message || {};
     const rText = String(msg.reasoning_content || '').trim();
     if (rText) onEvent({ type: 'thinking', text: rText });
-    fullText = String(msg.content || '');
+    fullText = typeof msg.content === 'string' ? msg.content : '';
     if (fullText) onEvent({ type: 'text', text: fullText });
     if (data?.usage) {
       const u = data.usage;
@@ -572,8 +596,12 @@ export async function runOpenAiApiEngine({
     }
   } else {
     let emittedThinking = false;
+    let streamEnded = false;
     for await (const rawData of iterSseFromBody(res.body, signal)) {
-      if (rawData === '[DONE]') break;
+      if (rawData.trim() === '[DONE]') {
+        streamEnded = true;
+        break;
+      }
       let obj;
       try {
         obj = JSON.parse(rawData);
@@ -585,7 +613,11 @@ export async function runOpenAiApiEngine({
         onEvent({ type: 'error', message: em });
         return { exitCode: 1, sessionId: effSessionId };
       }
-      const delta = obj.choices?.[0]?.delta;
+      const choice = obj.choices?.[0];
+      const rawFinishReason = choice?.finish_reason;
+      const reason = typeof rawFinishReason === 'string' ? rawFinishReason.trim() : rawFinishReason;
+      if (successfulEnd(reason)) streamEnded = true;
+      const delta = choice?.delta;
       if (delta) {
         if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
           reasoningBuf += delta.reasoning_content;
@@ -602,6 +634,10 @@ export async function runOpenAiApiEngine({
           fullText += delta.content;
           onEvent({ type: 'text', text: delta.content });
         }
+      }
+      if (reason != null && reason !== '' && !successfulEnd(reason)) {
+        finishReason = reason;
+        break;
       }
       if (obj.usage && typeof obj.usage === 'object') {
         const u = obj.usage;
@@ -621,8 +657,22 @@ export async function runOpenAiApiEngine({
     if (reasoningBuf.trim()) {
       onEvent({ type: 'thinking', text: reasoningBuf.trim() });
     }
+    signal?.throwIfAborted();
+    if (!streamEnded && finishReason == null) {
+      onEvent({ type: 'error', message: 'API SSE stream ended before [DONE] or finish_reason' });
+      return { exitCode: 1, sessionId: effSessionId };
+    }
   }
 
+  if (finishReason != null && finishReason !== '' && !successfulEnd(finishReason)) {
+    if (finishReason === 'length' && fullText.trim()) {
+      const result = fail('API response truncated (finish_reason: length). Partial text is available; retry or continue explicitly.');
+      return { ...result, partial: true };
+    }
+    return fail(`API response incomplete (finish_reason: ${String(finishReason)})`);
+  }
+  if (!fullText.trim()) return fail('API response contained no deliverable text.');
+  signal?.throwIfAborted();
   if (usage.totalTokens > 0) {
     onEvent({ type: 'status', phase: 'step_end', turn: 1, step: 1, usage });
   }

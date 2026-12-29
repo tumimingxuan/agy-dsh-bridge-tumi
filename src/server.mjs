@@ -20,6 +20,7 @@ import {
   missionExists,
   readMissionState,
   readTranscriptIncremental,
+  recordOrphanTerminations,
   resolveActiveMissionId,
   resolveDataDir,
   sanitizeMissionId,
@@ -212,7 +213,7 @@ function normalizePhases(phasesInput) {
   });
 }
 
-function buildStatePayload(missionId, sinceLine = 0) {
+function buildStatePayload(missionId, sinceLine = 0, transcriptCursor = '') {
   if (!missionId) {
     const empty = createDefaultState('empty', {
       title: 'DSH 桥接协同面板',
@@ -229,13 +230,16 @@ function buildStatePayload(missionId, sinceLine = 0) {
     };
   }
   const st = readMissionState(DATA_DIR, missionId);
-  const tr = readTranscriptIncremental(DATA_DIR, missionId, sinceLine);
+  recordOrphanTerminations(DATA_DIR, missionId, st.runs);
+  const tr = readTranscriptIncremental(DATA_DIR, missionId, sinceLine, transcriptCursor);
   return {
     missionId,
     state: st,
     planStats: computePlanStats(st.phases),
     transcriptTotal: tr.total,
     transcriptDelta: tr.items,
+    transcriptCursor: tr.cursor,
+    transcriptReset: tr.reset,
     quota: cachedQuota,
     serverTime: new Date().toISOString(),
   };
@@ -439,6 +443,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
           properties: {
             missionId: { type: 'string' },
             sinceLine: { type: 'integer', minimum: 0 },
+            transcriptCursor: { type: 'string', description: '上一次状态响应返回的日志游标，可选' },
             savePreference: { type: 'boolean' },
           },
         },
@@ -532,13 +537,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       if (typeof args.goal === 'string') st.goal = args.goal;
       // Preserve existing runId links on matching tasks if omitted
       const oldRunMap = new Map();
+      const oldPhaseRuns = new Map();
       for (const op of st.phases || []) {
+        if (op.runId) oldPhaseRuns.set(op.id, op.runId);
         for (const ot of op.tasks || []) {
           if (ot.runId) oldRunMap.set(`${op.id}:${ot.id}`, ot.runId);
         }
       }
       st.phases = phases.map((p) => ({
         ...p,
+        ...(oldPhaseRuns.has(p.id) ? { runId: oldPhaseRuns.get(p.id) } : {}),
         tasks: p.tasks.map((t) => ({
           ...t,
           runId: t.runId || oldRunMap.get(`${p.id}:${t.id}`) || null,
@@ -649,7 +657,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         }
       } else if (!args.taskId && matchedPhase && Array.isArray(matchedPhase.tasks)) {
         const withRun = [...matchedPhase.tasks].reverse().find((t) => t.runId);
-        if (withRun) resolvedTaskRunId = withRun.runId;
+        resolvedTaskRunId = matchedPhase.runId || withRun?.runId || '';
+        if (args.runId && resolvedTaskRunId && args.runId !== resolvedTaskRunId) {
+          validationError = `指定的 runId (${args.runId}) 已过期，阶段「${matchedPhase.id}」当前关联 ${resolvedTaskRunId}。`;
+          return st;
+        }
       }
 
       if (args.agyStatus) st.agents.antigravity.status = args.agyStatus;
@@ -820,13 +832,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       return {
         content: [{ type: 'text', text: `未找到指定任务「${requestedId}」。` }],
         isError: true,
+        structuredContent: { errorCode: 'MISSION_NOT_FOUND', missionId: requestedId },
       };
     }
     if (args.savePreference && activeId) {
       writePrefs(DATA_DIR, { activeMissionId: activeId });
     }
     const sinceLine = typeof args.sinceLine === 'number' ? args.sinceLine : 0;
-    const payload = buildStatePayload(activeId, sinceLine);
+    const transcriptCursor = typeof args.transcriptCursor === 'string' ? args.transcriptCursor : '';
+    const payload = buildStatePayload(activeId, sinceLine, transcriptCursor);
     return {
       content: [{ type: 'text', text: `已同步任务 ${activeId || 'none'}。` }],
       structuredContent: payload,

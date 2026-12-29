@@ -2,6 +2,10 @@
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
+See the [changelog and upgrade notes](./CHANGELOG.md) for task ownership, session recovery, and test instructions.
+
+When multiple workers use the same API session, wait for the current turn to finish before retrying a session-busy error. A truncated run preserves the received text in the error transcript. Retry or explicitly continue from that text. When task IDs are reused across stages, pass both `--phase` and `--task`.
+
 > **Make multi-agent delegation visible.** Most bridges between **Google Antigravity (AGY)** and external agents are invisible pipes. `agy-dsh-bridge-tumi` turns that handoff into a live **Swarm-style MCP App dashboard** supporting **⚡ DeepSeek Harness (DSH)**, **🧬 OpenAI Codex CLI**, and **🔌 OpenAI-compatible APIs** (DeepSeek, OpenRouter, SiliconFlow, Ollama, LM Studio, etc.) — complete with animated dual-state pixel avatars, 10+ model skins, phased plan progress bars, one-click Demo mode, and clickable split-pane chat & tool traces.
 
 ![DSH Bridge Live Dashboard Preview](./assets/preview.jpg)

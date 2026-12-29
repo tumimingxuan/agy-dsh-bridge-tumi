@@ -2,6 +2,10 @@
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
+任务归属、会话恢复、复测方法及升级注意事项见 [变更记录](./CHANGELOG.md)。
+
+多个 worker 共用 API 会话时，遇到会话占用提示，请等本轮结束后重试。长度截断时，可在失败记录中查看部分文本，再选择重试或显式发起续写。不同阶段复用了子任务 ID 时，请同时传入 `--phase` 和 `--task`。固定任务被移除时，在面板下拉框重新选择任务，原草稿仍归原任务。
+
 > **一句话看懂它是干啥用的**：别人家的桥接大多只是看不见的“消息管道”，而 `agy-dsh-bridge-tumi` 把 **Antigravity（主脑）** 和 **⚡ DeepSeek Harness (DSH)**、**🧬 官方 Codex CLI**、**🔌 任意 OpenAI 兼容 API**（DeepSeek / OpenRouter / 硅基流动 / 本地 Ollama / LM Studio）的多引擎协作做成了看得见的 Swarm 风格实时面板——双端动态像素头像、10 款模型皮肤（含龙娘无额度彩蛋）、分段计划进度条、一键零账号 Demo 演示，以及可点击展开的对话与工具轨迹分栏。
 
 ![DSH 协同面板预览](./assets/preview.jpg)

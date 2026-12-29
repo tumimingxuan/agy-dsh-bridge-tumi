@@ -80,6 +80,8 @@ const I18N = {
     liveDone: '协同已完成',
     liveDoneWithErrors: (n) => `已完成（含 ${n} 路异常）`,
     liveRetry: '同步重试中',
+    liveSyncError: '同步失败',
+    selectMission: '请选择任务',
     liveBootFailed: '初始化失败',
     agyStatus: {
       idle: '待命',
@@ -222,6 +224,8 @@ const I18N = {
     liveDone: 'Completed',
     liveDoneWithErrors: (n) => `Completed (${n} failed)`,
     liveRetry: 'Retrying sync…',
+    liveSyncError: 'Sync failed',
+    selectMission: 'Select a mission',
     liveBootFailed: 'Init failed',
     agyStatus: {
       idle: 'Idle',
@@ -349,6 +353,11 @@ const state = {
   planStats: { totalTasks: 0, doneTasks: 0, inProgressTasks: 0, blockedTasks: 0, percent: 0 },
   transcript: [],
   transcriptTotal: 0,
+  transcriptCursor: '',
+  renderedMissionId: '',
+  missingMissionId: '',
+  drafts: new Map(),
+  sending: false,
   quota: null,
   splitOpen: false,
   selectedWorkerId: null, // null => All workers
@@ -364,6 +373,7 @@ const state = {
   tickTimer: null,
   inFlight: false,
   syncSeq: 0,
+  syncError: '',
   pendingSyncOpts: null,
 };
 
@@ -821,7 +831,9 @@ function renderMissionSelect() {
       return `<option value="${esc(m.missionId)}"${selected}>${esc(activeDot + m.title + pct)}</option>`;
     })
     .join('');
-  el.missionSelect.innerHTML = html;
+  el.missionSelect.innerHTML = state.missingMissionId
+    ? `<option value="" selected disabled>${esc(L.selectMission)}</option>${html}`
+    : html;
 }
 
 function isQuotaDepleted() {
@@ -1251,9 +1263,10 @@ function renderHeaderAndAvatars() {
     liveState = 'done';
     liveText = L.liveDone;
   }
-  el.liveBadge.textContent = liveText;
-  el.liveBadge.dataset.state = liveState;
-  el.brandDot.dataset.state = liveState;
+  el.liveBadge.textContent = state.syncError || liveText;
+  el.liveBadge.title = state.syncError || '';
+  el.liveBadge.dataset.state = state.syncError ? 'error' : liveState;
+  el.brandDot.dataset.state = el.liveBadge.dataset.state;
 
   const peerName = inferAgentDisplayName(dsh.model, dsh.name, dsh.engine);
   const replacePeer = (text) => (peerName && peerName !== 'DSH' ? String(text || '').replace(/\bDSH\b/g, peerName) : String(text || ''));
@@ -1782,6 +1795,7 @@ function renderAll() {
 }
 
 function openSplitForRun(runId) {
+  if (!canOperateOnMission()) return;
   state.selectedRunId = runId || null;
   state.splitOpen = true;
   renderRuns();
@@ -1800,12 +1814,12 @@ async function refreshMissionList() {
     const runningMission = sc.missions.find((m) => m.activeRuns > 0);
     const latestId = runningMission?.missionId || sc.activeMissionId || sc.missions[0]?.missionId || '';
     const prevTop = state.lastAutoMissionId || '';
-    const pinnedExists =
-      state.pinnedMission &&
-      state.pinnedMissionId &&
-      sc.missions.some((m) => m.missionId === state.pinnedMissionId);
+    if (state.missingMissionId) {
+      renderMissionSelect();
+      return;
+    }
     if (!state.missionId) {
-      if (pinnedExists) {
+      if (state.pinnedMission && state.pinnedMissionId) {
         state.missionId = state.pinnedMissionId;
         if (latestId) state.lastAutoMissionId = latestId;
       } else if (latestId) {
@@ -1828,6 +1842,7 @@ async function refreshMissionList() {
 }
 
 async function syncState({ reset = false, savePreference = false, missionId } = {}) {
+  if (state.missingMissionId && !missionId && !state.missionId) return;
   const targetMissionId = missionId !== undefined ? missionId : (state.missionId || '');
   if (state.inFlight) {
     const isSwitch = targetMissionId !== (state.activeReqMissionId || '');
@@ -1839,10 +1854,12 @@ async function syncState({ reset = false, savePreference = false, missionId } = 
         reset: Boolean(reset || isSwitch || state.pendingSyncOpts?.reset),
         savePreference: Boolean(savePreference || state.pendingSyncOpts?.savePreference),
       };
+      updateComposerAvailability();
     }
     return;
   }
   state.inFlight = true;
+  updateComposerAvailability();
   const seq = ++state.syncSeq;
   state.activeReqMissionId = targetMissionId;
   try {
@@ -1852,20 +1869,52 @@ async function syncState({ reset = false, savePreference = false, missionId } = 
       arguments: {
         missionId: targetMissionId,
         sinceLine,
+        ...(sinceLine && state.transcriptCursor ? { transcriptCursor: state.transcriptCursor } : {}),
         savePreference,
       },
     });
     if (seq !== state.syncSeq) return;
+    if (res?.isError) {
+      const detail = res.content?.find((item) => item.type === 'text' && item.text)?.text;
+      state.syncError = detail || dict().liveSyncError;
+      el.liveBadge.textContent = state.syncError;
+      el.liveBadge.title = state.syncError;
+      el.liveBadge.dataset.state = 'error';
+      el.brandDot.dataset.state = 'error';
+      if (res.structuredContent?.errorCode === 'MISSION_NOT_FOUND' && targetMissionId) {
+        state.missingMissionId = targetMissionId;
+        state.missionId = '';
+        state.selectedRunId = null;
+        state.selectedWorkerId = null;
+        if (state.pinnedMissionId === targetMissionId) {
+          state.pinnedMission = false;
+          state.pinnedMissionId = '';
+          savePinnedPref(false);
+          renderPinButton();
+        }
+        state.missions = state.missions.filter((mission) => mission.missionId !== targetMissionId);
+        renderMissionSelect();
+        refreshMissionList().catch(() => {});
+      }
+      return;
+    }
     const sc = res?.structuredContent;
     if (!sc) return;
+    state.syncError = '';
 
     const switched = sc.missionId !== state.missionId;
+    if (sc.missionId !== state.renderedMissionId) {
+      state.selectedRunId = null;
+      state.selectedWorkerId = null;
+      if (el.composerInput) el.composerInput.value = state.drafts?.get(sc.missionId) || '';
+    }
+    state.renderedMissionId = sc.missionId;
     state.missionId = sc.missionId;
     state.missionState = sc.state;
     state.planStats = sc.planStats || state.planStats;
     if (sc.quota) state.quota = sc.quota;
 
-    if (reset || switched || sc.transcriptTotal < state.transcriptTotal) {
+    if (reset || switched || sc.transcriptReset || sc.transcriptTotal < state.transcriptTotal) {
       state.transcript = Array.isArray(sc.transcriptDelta) ? sc.transcriptDelta : [];
       state.transcriptTotal = sc.transcriptTotal || state.transcript.length;
       state.lastSplitStreamKey = '';
@@ -1873,16 +1922,21 @@ async function syncState({ reset = false, savePreference = false, missionId } = 
       state.transcript.push(...sc.transcriptDelta);
       state.transcriptTotal = sc.transcriptTotal || state.transcript.length;
     }
+    state.transcriptCursor = sc.transcriptCursor || '';
 
     renderAll();
   } catch (err) {
     if (seq === state.syncSeq && typeof el !== 'undefined' && el.liveBadge) {
-      el.liveBadge.textContent = dict().liveRetry;
+      state.syncError = dict().liveRetry;
+      el.liveBadge.textContent = state.syncError;
+      el.liveBadge.title = '';
       el.liveBadge.dataset.state = 'error';
+      el.brandDot.dataset.state = 'error';
     }
     console.error('syncState failed:', err);
   } finally {
     state.inFlight = false;
+    updateComposerAvailability();
     if (state.pendingSyncOpts) {
       const nextOpts = state.pendingSyncOpts;
       state.pendingSyncOpts = null;
@@ -1929,23 +1983,40 @@ function scheduleNextPoll() {
   }, delay);
 }
 
+function canOperateOnMission() {
+  return Boolean(state.missionId && state.renderedMissionId === state.missionId &&
+    !state.missingMissionId && !state.pendingSyncOpts);
+}
+
+function updateComposerAvailability() {
+  const available = canOperateOnMission();
+  if (el.composerSendBtn) el.composerSendBtn.disabled = !available || state.sending;
+  if (el.composerInput) el.composerInput.disabled = !available;
+  if (el.runsList) el.runsList.inert = !available;
+}
+
 async function handleSendFollowup() {
   const L = dict();
   const text = el.composerInput.value.trim();
-  if (!text || !state.canMessage) return;
-  el.composerSendBtn.disabled = true;
+  if (!text || !state.canMessage || !canOperateOnMission() || state.sending) return;
+  const missionId = state.renderedMissionId;
+  state.sending = true;
+  updateComposerAvailability();
   el.composerStatus.textContent = L.composerSending;
   try {
     const runs = state.missionState?.runs || [];
     const sel = state.selectedRunId ? runs.find((r) => r.runId === state.selectedRunId) : null;
     const prefix = sel
-      ? `[来自 DSH 协同面板 · 任务「${sel.title}」]\n`
-      : '[来自 DSH 协同面板]\n';
+      ? `[来自 DSH 协同面板 · ${missionId} · 任务「${sel.title}」]\n`
+      : `[来自 DSH 协同面板 · ${missionId}]\n`;
     await app.sendMessage({
       role: 'user',
       content: [{ type: 'text', text: prefix + text }],
     });
-    el.composerInput.value = '';
+    if (state.drafts.get(missionId)?.trim() === text) state.drafts.delete(missionId);
+    if (state.renderedMissionId === missionId && el.composerInput.value.trim() === text) {
+      el.composerInput.value = '';
+    }
     el.composerStatus.textContent = L.composerSent;
     setTimeout(() => {
       el.composerStatus.textContent = '';
@@ -1953,7 +2024,8 @@ async function handleSendFollowup() {
   } catch (err) {
     el.composerStatus.textContent = L.composerFailed(String(err));
   } finally {
-    el.composerSendBtn.disabled = false;
+    state.sending = false;
+    updateComposerAvailability();
   }
 }
 
@@ -2001,6 +2073,7 @@ function bindEvents() {
   el.missionSelect.addEventListener('change', async () => {
     const nextId = el.missionSelect.value;
     if (!nextId) return;
+    state.missingMissionId = '';
     state.missionId = nextId;
     state.pinnedMission = true;
     state.pinnedMissionId = nextId;
@@ -2034,6 +2107,7 @@ function bindEvents() {
         const res = await app.callServerTool({ name: 'bridge_seed_demo', arguments: {} });
         const demoId = res?.structuredContent?.missionId;
         if (demoId) {
+          state.missingMissionId = '';
           state.missionId = demoId;
           state.pinnedMission = true;
           state.pinnedMissionId = demoId;
@@ -2189,6 +2263,9 @@ function bindEvents() {
   });
 
   el.composerSendBtn.addEventListener('click', handleSendFollowup);
+  el.composerInput.addEventListener('input', () => {
+    if (canOperateOnMission()) state.drafts.set(state.renderedMissionId, el.composerInput.value);
+  });
   el.composerInput.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       e.preventDefault();
@@ -2226,12 +2303,15 @@ async function bootstrap() {
   state.canMessage = Boolean(caps.message);
   el.composerBar.classList.toggle('hidden', !state.canMessage);
 
-  await refreshMissionList();
+  scheduleNextPoll();
+  await refreshMissionList().catch((err) => console.error('Initial mission list failed:', err));
+  if (!state.missionId && state.pinnedMission && state.pinnedMissionId) {
+    state.missionId = state.pinnedMissionId;
+  }
   await syncState({ reset: true });
 
   // Live timer ticker for running DSH tasks
   state.tickTimer = setInterval(updateLiveTimersOnly, 1000);
-  scheduleNextPoll();
 }
 
 bootstrap().catch((err) => {

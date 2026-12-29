@@ -18,11 +18,11 @@ import {
   computePhaseStatus,
   formatToolAction,
   listWorkers,
-  readMissionState,
   resolveActiveMissionId,
   resolveDataDir,
   sanitizeMissionId,
   sanitizeWorkerId,
+  tryAcquireProcessLock,
   updateMissionState,
   updateWorkerState,
   workerLockFilePath,
@@ -215,10 +215,12 @@ function setTaskStatusInPhases(phases, phaseId, taskId, status, runId) {
       if (target) {
         target.status = status;
         if (runId) target.runId = runId;
+        delete phase.runId;
       }
       phase.status = computePhaseStatus(phase.tasks, phase.status);
     } else if (phaseId && phase.id === phaseId && status) {
       phase.status = status;
+      phase.runId = runId;
     }
   }
 }
@@ -276,38 +278,12 @@ async function main() {
 
   const workerId = sanitizeWorkerId(opts.worker || 'default');
   const workerLockPath = workerLockFilePath(dataDir, missionId, workerId);
-  fs.mkdirSync(path.dirname(workerLockPath), { recursive: true });
-  const acquireWorkerLock = () => {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        fs.writeFileSync(workerLockPath, String(process.pid), { encoding: 'utf8', flag: 'wx' });
-        return;
-      } catch (err) {
-        if (!err || err.code !== 'EEXIST') throw err;
-        let oldPid = 0;
-        try {
-          oldPid = Number(fs.readFileSync(workerLockPath, 'utf8').trim());
-        } catch {}
-        if (Number.isInteger(oldPid) && oldPid > 0) {
-          let alive = false;
-          try {
-            process.kill(oldPid, 0);
-            alive = true;
-          } catch (kErr) {
-            alive = Boolean(kErr && kErr.code === 'EPERM');
-          }
-          if (alive) {
-            console.error(`Error: Worker "${workerId}" is already running (PID ${oldPid}) in mission "${missionId}". Use a distinct --worker ID for concurrent runs.`);
-            process.exit(3);
-          }
-        }
-        try { fs.unlinkSync(workerLockPath); } catch {}
-      }
-    }
-    console.error(`Error: Worker "${workerId}" lock contention in mission "${missionId}". Use a distinct --worker ID for concurrent runs.`);
+  const releaseLock = tryAcquireProcessLock(workerLockPath);
+  if (!releaseLock) {
+    console.error(`Error: Worker "${workerId}" is already running or its lock is unavailable in mission "${missionId}".`);
     process.exit(3);
-  };
-  acquireWorkerLock();
+  }
+
   let overridePatchPath = '';
   const cleanupTempPatch = () => {
     if (overridePatchPath && fs.existsSync(overridePatchPath)) {
@@ -318,11 +294,7 @@ async function main() {
   };
   const releaseWorkerLock = () => {
     cleanupTempPatch();
-    try {
-      if (fs.existsSync(workerLockPath) && fs.readFileSync(workerLockPath, 'utf8').trim() === String(process.pid)) {
-        fs.unlinkSync(workerLockPath);
-      }
-    } catch {}
+    releaseLock();
   };
   process.on('exit', releaseWorkerLock);
   const defaultWorkerLabel =
@@ -333,8 +305,6 @@ async function main() {
       ? defaultWorkerLabel
       : `@${workerId}`;
 
-  // Ensure mission exists and remember as active mission
-  readMissionState(dataDir, missionId);
   const runId = `run-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const taskTitle = opts.title || truncateText(opts.prompt.replace(/\s+/g, ' '), 44);
   const startedAt = new Date().toISOString();
@@ -346,7 +316,7 @@ async function main() {
   const effReasoningEffort =
     opts.reasoningEffort || (effectiveEngine === 'dsh' ? 'high' : '');
 
-  writePrefs(dataDir, { activeMissionId: missionId });
+
 
   // Build optional override patch and unify effective profile/provider/model once
   const isCompositeModelKey = effectiveEngine === 'dsh' && modelDisplay.includes('::');
@@ -461,40 +431,48 @@ async function main() {
     error: null,
   };
 
-  updateWorkerState(dataDir, missionId, workerId, (w) => {
-    const now = new Date().toISOString();
-    w.label = workerLabel;
-    w.engine = effectiveEngine;
-    w.pid = process.pid;
-    w.profile = effectiveProfile;
-    w.provider = effectiveProvider;
-    w.model = modelDisplay;
-    w.reasoningEffort = effReasoningEffort;
-    w.sessionId = effectiveSessionId || w.sessionId || '';
-    w.status = 'booting';
-    w.activity = `正在启动 ${defaultWorkerLabel} 会话（${runRecord.permissionMode}）…`;
-    w.currentTool = '';
-    w.turn = 0;
-    w.step = 0;
-    w.updatedAt = now;
-    const prevRuns = (Array.isArray(w.runs) ? w.runs : []).map((r) => {
-      if (r && r.status === 'running') {
-        return {
-          ...r,
-          status: r.replyPreview ? 'done' : 'error',
-          endedAt: r.endedAt || now,
-          liveStreamText: '',
-          error: r.error || '前次运行未正常结束，已自动回收',
-          currentAction: r.replyPreview ? '✅ 已交付（自动回收）' : '⚠️ 前次运行中断（已回收）',
-        };
-      }
-      return r;
-    });
-    w.runs = [runRecord, ...prevRuns].slice(0, 25);
-    return w;
-  });
-
   updateMissionState(dataDir, missionId, (st) => {
+    if (opts.task) {
+      const matches = st.phases
+        .filter((phase) => !opts.phase || phase.id === opts.phase)
+        .flatMap((phase) => (phase.tasks || []).filter((task) => task.id === opts.task).map(() => phase.id));
+      if (matches.length !== 1) throw new Error('Task must match exactly one phase. Specify --phase with --task.');
+      runRecord.phaseId = matches[0];
+    }
+    updateWorkerState(dataDir, missionId, workerId, (w) => {
+      const now = new Date().toISOString();
+      w.label = workerLabel;
+      w.engine = effectiveEngine;
+      w.pid = process.pid;
+      w.profile = effectiveProfile;
+      w.provider = effectiveProvider;
+      w.model = modelDisplay;
+      w.reasoningEffort = effReasoningEffort;
+      w.sessionId = effectiveSessionId || w.sessionId || '';
+      w.status = 'booting';
+      w.activity = `正在启动 ${defaultWorkerLabel} 会话（${runRecord.permissionMode}）…`;
+      w.currentTool = '';
+      w.turn = 0;
+      w.step = 0;
+      w.updatedAt = now;
+      const prevRuns = (Array.isArray(w.runs) ? w.runs : []).map((r) => {
+        if (r && r.status === 'running') {
+          return {
+            ...r,
+            status: r.replyPreview ? 'done' : 'error',
+            orphaned: !r.replyPreview,
+            endedAt: r.endedAt || now,
+            liveStreamText: '',
+            error: r.error || '前次运行未正常结束，已自动回收',
+            currentAction: r.replyPreview ? '✅ 已交付（自动回收）' : '⚠️ 前次运行中断（已回收）',
+          };
+        }
+        return r;
+      });
+      w.runs = [runRecord, ...prevRuns].slice(0, 25);
+      return w;
+    });
+
     if (opts.missionTitle) st.title = opts.missionTitle;
     if (opts.missionGoal) st.goal = opts.missionGoal;
     const now = new Date().toISOString();
@@ -508,9 +486,11 @@ async function main() {
       direction: 'to_dsh',
       label: `派发任务给 ${workerLabel}`,
     };
-    setTaskStatusInPhases(st.phases, opts.phase, opts.task, 'in_progress', runId);
+    setTaskStatusInPhases(st.phases, runRecord.phaseId, opts.task, 'in_progress', runId);
     return st;
   });
+
+  writePrefs(dataDir, { activeMissionId: missionId });
 
   // Record Antigravity's outgoing delegation prompt immediately into transcript
   appendTranscript(dataDir, missionId, {
@@ -761,6 +741,20 @@ async function main() {
   let timedOut = false;
   let killFollowupTimer = null;
 
+  const stopChild = () => {
+    if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+    if (process.platform === 'win32') {
+      const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+      const result = spawnSync(taskkill, ['/PID', String(child.pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: 3000,
+      });
+      if (result.status === 0) return;
+    }
+    try { child.kill('SIGTERM'); } catch {}
+  };
+
   const timeoutTimer = setTimeout(() => {
     if (finalized) return;
     timedOut = true;
@@ -769,7 +763,7 @@ async function main() {
       try { apiAbortController.abort(); } catch {}
     }
     if (child) {
-      try { child.kill('SIGTERM'); } catch {}
+      stopChild();
       killFollowupTimer = setTimeout(() => {
         try { child.kill('SIGKILL'); } catch {}
       }, 3000);
@@ -784,7 +778,7 @@ async function main() {
     clearTimeout(timeoutTimer);
     if (killFollowupTimer) clearTimeout(killFollowupTimer);
     try { apiAbortController?.abort(); } catch {}
-    try { child?.kill('SIGTERM'); } catch {}
+    stopChild();
     const now = new Date().toISOString();
     try {
       updateWorkerState(dataDir, missionId, workerId, (w) => {
@@ -793,16 +787,27 @@ async function main() {
           run.status = 'error';
           run.endedAt = now;
           run.durationMs = Date.now() - startedMs;
+          run.exitCode = 130;
+          run.sessionId = parsedSessionId || run.sessionId;
           run.liveStreamText = '';
           run.error = `收到中断信号 ${sig}，已停止`;
           run.currentAction = `⏹️ 已中断 (${sig})`;
         }
         w.pid = null;
-        w.status = 'idle';
+        w.status = 'error';
         w.currentTool = '';
-        w.activity = `已中断 (${sig})，待命中`;
+        w.activity = `已中断 (${sig})，等待重试`;
         w.updatedAt = now;
         return w;
+      });
+    } catch {}
+    try {
+      updateMissionState(dataDir, missionId, (st) => st);
+    } catch {}
+    try {
+      appendTranscript(dataDir, missionId, {
+        runId, workerId, workerLabel, role: 'system', kind: 'error',
+        title: `${workerLabel} 执行已中断`, text: `收到中断信号 ${sig}，已停止`,
       });
     } catch {}
     releaseWorkerLock();
@@ -812,6 +817,10 @@ async function main() {
   process.once('SIGTERM', () => handleAbortSignal('SIGTERM'));
 
   let exitCode = 1;
+  let partial = false;
+  let nativeCodex = false;
+  let nativeCodexFinal = false;
+  let nativeCodexFailed = false;
   if (effectiveEngine === 'api' && !opts.mockCommand) {
     apiAbortController = new AbortController();
     try {
@@ -828,6 +837,7 @@ async function main() {
         onEvent: handleBridgeEvent,
       });
       exitCode = timedOut ? 124 : apiRes.exitCode;
+      partial = Boolean(apiRes.partial);
     } catch (err) {
       if (!timedOut) {
         hasUnrecoveredError = true;
@@ -974,7 +984,17 @@ async function main() {
         return;
       }
       if (effectiveEngine === 'codex' && typeof evt.type === 'string' && evt.type.includes('.')) {
+        nativeCodex = true;
+        if (evt.type === 'turn.started') {
+          nativeCodexFinal = false;
+          nativeCodexFailed = false;
+        } else if (evt.type === 'turn.failed') {
+          nativeCodexFailed = true;
+        }
         for (const normalized of normalizeCodexEvent(evt, codexTracker)) {
+          if (evt.type === 'turn.completed' && normalized.type === 'final' && normalized.text.trim()) {
+            nativeCodexFinal = true;
+          }
           handleBridgeEvent(normalized);
         }
       } else {
@@ -983,7 +1003,7 @@ async function main() {
     });
 
     exitCode = await new Promise((resolve) => {
-      child.on('close', (code) => resolve(code ?? (timedOut ? 124 : 1)));
+      child.on('close', (code) => resolve(timedOut ? 124 : (code ?? 1)));
       child.on('error', (err) => {
         stderrLines.push(String(err.message || err));
         resolve(1);
@@ -997,6 +1017,10 @@ async function main() {
   cleanupTempPatch();
 
   const replyText = finalText !== null ? finalText : textChunks.join('');
+  if (exitCode === 0 && nativeCodex && (!nativeCodexFinal || nativeCodexFailed)) {
+    exitCode = 1;
+    stderrLines.push('Codex ended without a completed turn containing a final reply.');
+  }
   const durationMs = Date.now() - startedMs;
   const ok = exitCode === 0 && !timedOut && !hasUnrecoveredError && Boolean(replyText && replyText.trim());
   const rawErrText = stderrLines.join('\n') || (timedOut ? `Execution timed out after ${opts.timeoutSec}s` : `${defaultWorkerLabel} 进程异常退出（exitCode=${exitCode}）`);
@@ -1037,7 +1061,8 @@ async function main() {
       role: 'system',
       kind: 'error',
       title: `${workerLabel} 执行失败 (${exitCode})`,
-      text: errDetail,
+      text: partial ? `${errDetail}\n\n${replyText}` : errDetail,
+      ...(partial ? { meta: { partial: true, sessionId: parsedSessionId } } : {}),
     });
   }
 
@@ -1097,12 +1122,9 @@ async function main() {
     } else {
       st.agents.antigravity = {
         ...st.agents.antigravity,
-        activity: `${workerLabel} 已交付，其余 ${remainingActive.length} 路仍在运行…`,
+        activity: `${workerLabel} ${ok ? '已交付' : '调用异常'}，其余 ${remainingActive.length} 路仍在运行…`,
         updatedAt: now,
       };
-    }
-    if (!ok) {
-      setTaskStatusInPhases(st.phases, opts.phase, opts.task, 'blocked', runId);
     }
     return st;
   });
@@ -1121,6 +1143,7 @@ async function main() {
         durationMs,
         events: eventCount,
         text: replyText,
+        ...(partial ? { partial: true } : {}),
         error: errDetail,
       }) + '\n'
     );
@@ -1135,11 +1158,18 @@ async function main() {
   process.exit(ok ? 0 : exitCode || 1);
 }
 
-const isDirectCliEntry =
-  Boolean(process.argv[1]) &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+function isDirectCliEntry(entryPath) {
+  if (!entryPath) return false;
+  const modulePath = fileURLToPath(import.meta.url);
+  if (path.resolve(entryPath) === modulePath) return true;
+  try {
+    return fs.realpathSync.native(entryPath) === fs.realpathSync.native(modulePath);
+  } catch {
+    return false;
+  }
+}
 
-if (isDirectCliEntry) {
+if (import.meta.main ?? isDirectCliEntry(process.argv[1])) {
   main().catch((err) => {
     console.error('DSH bridge runner fatal error:', err);
     process.exit(1);
