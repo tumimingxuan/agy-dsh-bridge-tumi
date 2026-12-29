@@ -554,6 +554,19 @@ async function testApiStreamTermination() {
     chunks = [partial, { choices: [{ delta: {}, finish_reason: '' }] }, '[DONE]'];
     assert.equal((await run(() => {})).exitCode, 0);
     const history = fs.readFileSync(sessionFile, 'utf8');
+    const invalidFrames = [null, false, 7, '"not a data object"', [], '{broken'];
+    for (const [tail, expected] of [
+      [['[DONE]'], /no deliverable text/],
+      [[partial], /ended before/],
+      [[{ error: { message: 'synthetic SSE refusal' } }, '[DONE]'], /synthetic SSE refusal/],
+    ]) {
+      chunks = [...invalidFrames, ...tail];
+      const seen = [];
+      assert.equal((await run((event) => seen.push(event))).exitCode, 1);
+      assert.ok(seen.some((event) => event.type === 'error' && expected.test(event.message)));
+      assert.ok(seen.every((event) => event.type !== 'final'));
+      assert.equal(fs.readFileSync(sessionFile, 'utf8'), history);
+    }
     for (const finishReason of ['error', 'content_filter', 'length', 'tool_calls']) {
       const failedEvents = [];
       chunks = [partial, { choices: [{ delta: {}, finish_reason: finishReason }] }, '[DONE]'];
@@ -607,9 +620,10 @@ async function testApiStreamTermination() {
     assert.equal(JSON.parse(fs.readFileSync(sessionFile)).at(-1).content, 'confirmed');
     pending = null;
     jsonResponse = null;
-    chunks = [{ choices: [{ delta: { content: 'confirmed stream' }, finish_reason: 'end_turn' }] }];
+    chunks = [...invalidFrames, { choices: [{ delta: { content: 'confirmed stream' }, finish_reason: 'end_turn' }] }];
     assert.equal((await run(() => {})).exitCode, 0);
     const confirmed = fs.readFileSync(sessionFile, 'utf8');
+    assert.equal(JSON.parse(confirmed).at(-1).content, 'confirmed stream');
     const renameSync = fs.renameSync;
     try {
       fs.renameSync = (from, to) => {

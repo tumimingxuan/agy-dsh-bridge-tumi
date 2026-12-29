@@ -608,6 +608,7 @@ async function runApiTurn({
       } catch {
         continue;
       }
+      if (obj === null || typeof obj !== 'object' || Array.isArray(obj)) continue;
       if (obj.error) {
         const em = redactSecret(obj.error.message || JSON.stringify(obj.error), apiKey);
         onEvent({ type: 'error', message: em });

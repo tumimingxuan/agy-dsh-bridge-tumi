@@ -18,6 +18,8 @@ Failure and cancellation keep the current run ID on the linked task. A supersede
 
 ### Engine responses
 
+- SSE frames whose payload is `null`, an array, a scalar, or malformed JSON are skipped. Previously a literal `null` aborted the turn before later valid frames could arrive. A stream with only skipped frames and `[DONE]` reports no deliverable text. A later valid `end_turn` with text still succeeds. Provider errors and incomplete streams still fail without updating confirmed history.
+
 - F9. Codex native events require a completed turn with nonempty final content. A progress item followed by EOF remains a failed run even when the process exits zero.
 - HTTP 200 JSON errors, filtered or failed terminal reasons, and responses without nonblank text fail at engine and CLI level. Successful text responses support `stop`, `end_turn`, and SSE `[DONE]` without a finish reason. An error preceding `[DONE]` remains an error.
 - `length` keeps the available text in the failed run's transcript and adds `partial: true` to CLI JSON. Review the partial text and continue explicitly or retry. Confirmed session history excludes the partial turn.
