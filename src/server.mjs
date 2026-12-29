@@ -12,10 +12,12 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import {
   appendTranscript,
+  computePhaseStatus,
   computePlanStats,
   createDefaultState,
   listMissions,
   listWorkers,
+  missionExists,
   readMissionState,
   readTranscriptIncremental,
   resolveActiveMissionId,
@@ -57,25 +59,87 @@ function parseQuotaOutput(rawStdout) {
     ok: false,
     profile: '',
     planType: '',
+    bucket: '',
     windows: [],
+    profiles: [],
     updatedAt: new Date().toISOString(),
     raw: '',
   };
-  const profileMatch = rawStdout.match(/=== Profile:\s*(\S+)/);
-  if (profileMatch) result.profile = profileMatch[1];
 
-  const planMatch = rawStdout.match(/Plan=(\S+)/);
-  if (planMatch) result.planType = planMatch[1];
+  // Support structured JSON output if script provides it
+  const trimmed = String(rawStdout || '').trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object') {
+        const profiles = Array.isArray(parsed.profiles) ? parsed.profiles : [];
+        const active = profiles.find((p) => Array.isArray(p.windows) && p.windows.length > 0) || null;
+        if (active) {
+          result.ok = true;
+          result.profile = active.profile || '';
+          result.planType = active.planType || '';
+          result.bucket = active.bucket || '';
+          result.windows = active.windows;
+          result.profiles = profiles;
+          if (active.updatedAt) result.updatedAt = active.updatedAt;
+          return result;
+        }
+      }
+    } catch {
+      // fall through to text parser
+    }
+  }
 
-  const winRegex = /\[([^\]]+)\]\s*已用\s*(\d+(?:\.\d+)?)%\s*\/\s*剩余\s*(\d+(?:\.\d+)?)%\s*\|\s*刷新时间:\s*([^\r\n]+)/g;
-  let m;
-  while ((m = winRegex.exec(rawStdout)) !== null) {
-    result.windows.push({
-      label: m[1].trim(),
-      usedPercent: Number(m[2]),
-      remainingPercent: Number(m[3]),
-      resetsAt: m[4].trim(),
-    });
+  const lines = String(rawStdout || '').split(/\r?\n/);
+  const sections = [];
+  let current = null;
+  const winLineRe = /\[([^\]]+)\]\s*已用\s*(\d+(?:\.\d+)?)%\s*\/\s*剩余\s*(\d+(?:\.\d+)?)%\s*\|\s*刷新时间:\s*(.+)$/;
+
+  for (const line of lines) {
+    const profileMatch = line.match(/===\s*Profile:\s*(\S+)/);
+    if (profileMatch) {
+      current = {
+        profile: profileMatch[1],
+        planType: '',
+        bucket: '',
+        windows: [],
+        updatedAt: '',
+      };
+      sections.push(current);
+      continue;
+    }
+    if (!current) {
+      current = { profile: '', planType: '', bucket: '', windows: [], updatedAt: '' };
+      sections.push(current);
+    }
+    const bucketMatch = line.match(/Bucket=(\S+)/);
+    if (bucketMatch && !current.bucket) current.bucket = bucketMatch[1];
+
+    const planMatch = line.match(/Plan=(\S+)/);
+    if (planMatch && !current.planType) current.planType = planMatch[1];
+
+    const updMatch = line.match(/UpdatedAt:\s*(.+)$/);
+    if (updMatch) current.updatedAt = updMatch[1].trim();
+
+    const m = line.match(winLineRe);
+    if (m) {
+      current.windows.push({
+        label: m[1].trim(),
+        usedPercent: Number(m[2]),
+        remainingPercent: Number(m[3]),
+        resetsAt: m[4].trim(),
+      });
+    }
+  }
+
+  result.profiles = sections;
+  const matched = sections.find((s) => s.windows.length > 0) || sections[0] || null;
+  if (matched) {
+    result.profile = matched.profile;
+    result.planType = matched.planType;
+    result.bucket = matched.bucket;
+    result.windows = matched.windows;
+    if (matched.updatedAt) result.updatedAt = matched.updatedAt;
   }
   result.ok = result.windows.length > 0;
   return result;
@@ -135,10 +199,7 @@ function normalizePhases(phasesInput) {
       : [];
     let phaseStatus = ['pending', 'in_progress', 'done', 'blocked'].includes(p.status) ? p.status : '';
     if (!phaseStatus) {
-      if (tasks.length > 0 && tasks.every((t) => t.status === 'done')) phaseStatus = 'done';
-      else if (tasks.some((t) => t.status === 'blocked')) phaseStatus = 'blocked';
-      else if (tasks.some((t) => t.status === 'in_progress')) phaseStatus = 'in_progress';
-      else phaseStatus = 'pending';
+      phaseStatus = computePhaseStatus(tasks, 'pending');
     }
     return {
       id: String(p.id || `p${idx + 1}`),
@@ -403,7 +464,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
   if (name === 'open_dsh_bridge') {
     const requestedId = typeof args.missionId === 'string' ? args.missionId.trim() : '';
-    const activeId = resolveActiveMissionId(DATA_DIR, requestedId);
+    if (requestedId && !missionExists(DATA_DIR, requestedId)) {
+      return {
+        content: [{ type: 'text', text: `未找到指定的协同任务「${requestedId}」。` }],
+        isError: true,
+      };
+    }
+    const activeId = resolveActiveMissionId(DATA_DIR, requestedId, { strict: Boolean(requestedId) });
     if (requestedId && activeId === requestedId) {
       writePrefs(DATA_DIR, { activeMissionId: activeId });
     }
@@ -430,16 +497,23 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const currentActiveId = resolveActiveMissionId(DATA_DIR, '');
       if (currentActiveId) {
         const curState = readMissionState(DATA_DIR, currentActiveId);
-        const curStats = computePlanStats(curState.phases);
-        const sameTitle = typeof args.title === 'string' && args.title.trim() && curState.title === args.title.trim();
-        const notFinished = curStats.totalTasks === 0 || curStats.doneTasks < curStats.totalTasks;
-        if (sameTitle || notFinished) {
+        const sameTitle =
+          typeof args.title === 'string' && args.title.trim() && curState.title === args.title.trim();
+        if (sameTitle) {
           missionId = currentActiveId;
         }
       }
     }
     if (!missionId) {
-      missionId = sanitizeMissionId(args.title || '');
+      const candidate = sanitizeMissionId(args.title || '');
+      if (missionExists(DATA_DIR, candidate)) {
+        const existingState = readMissionState(DATA_DIR, candidate);
+        const sameTitle =
+          typeof args.title === 'string' && args.title.trim() && existingState.title === args.title.trim();
+        missionId = sameTitle ? candidate : sanitizeMissionId(args.title || '', { unique: true });
+      } else {
+        missionId = candidate;
+      }
     }
     const phases = normalizePhases(args.phases);
     const now = new Date().toISOString();
@@ -500,16 +574,61 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
   if (name === 'bridge_update_status') {
     const requestedId = typeof args.missionId === 'string' ? args.missionId.trim() : '';
-    const missionId = resolveActiveMissionId(DATA_DIR, requestedId) || (requestedId ? sanitizeMissionId(requestedId) : null);
+    const missionId = requestedId
+      ? resolveActiveMissionId(DATA_DIR, requestedId, { strict: true })
+      : resolveActiveMissionId(DATA_DIR, '');
     if (!missionId) {
       return {
-        content: [{ type: 'text', text: '当前没有活跃任务，请先调用 bridge_set_plan 创建计划。' }],
+        content: [
+          {
+            type: 'text',
+            text: requestedId
+              ? `未找到指定任务「${requestedId}」，已拒绝修改其他任务。`
+              : '当前没有活跃任务，请先调用 bridge_set_plan 创建计划。',
+          },
+        ],
         isError: true,
       };
     }
 
     const now = new Date().toISOString();
+    let validationError = '';
     const updated = updateMissionState(DATA_DIR, missionId, (st) => {
+      // Validate phaseId / taskId before applying any mutation
+      let matchedTasks = [];
+      let matchedPhase = null;
+      if (args.phaseId || args.taskId) {
+        const phases = Array.isArray(st.phases) ? st.phases : [];
+        if (args.phaseId) {
+          matchedPhase = phases.find((p) => p.id === args.phaseId) || null;
+          if (!matchedPhase) {
+            validationError = `任务「${missionId}」中不存在阶段「${args.phaseId}」。`;
+            return st;
+          }
+          if (args.taskId) {
+            const t = (matchedPhase.tasks || []).find((item) => item.id === args.taskId);
+            if (!t) {
+              validationError = `阶段「${args.phaseId}」中不存在子任务「${args.taskId}」。`;
+              return st;
+            }
+            matchedTasks.push({ phase: matchedPhase, task: t });
+          }
+        } else if (args.taskId) {
+          for (const p of phases) {
+            const t = (p.tasks || []).find((item) => item.id === args.taskId);
+            if (t) matchedTasks.push({ phase: p, task: t });
+          }
+          if (matchedTasks.length === 0) {
+            validationError = `任务「${missionId}」中不存在子任务「${args.taskId}」。`;
+            return st;
+          }
+          if (matchedTasks.length > 1) {
+            validationError = `任务「${missionId}」中子任务「${args.taskId}」匹配多个阶段，请同时指定 phaseId。`;
+            return st;
+          }
+        }
+      }
+
       if (args.agyStatus) st.agents.antigravity.status = args.agyStatus;
       if (typeof args.agyActivity === 'string') st.agents.antigravity.activity = args.agyActivity;
       if (args.agyStatus || typeof args.agyActivity === 'string') {
@@ -525,24 +644,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       if (args.linkDirection) st.link.direction = args.linkDirection;
       if (typeof args.linkLabel === 'string') st.link.label = args.linkLabel;
 
-      if ((args.phaseId || args.taskId) && args.status) {
-        for (const phase of st.phases || []) {
-          if (args.phaseId && phase.id !== args.phaseId) continue;
-          if (args.taskId && Array.isArray(phase.tasks)) {
-            const target = phase.tasks.find((t) => t.id === args.taskId);
-            if (target) {
-              target.status = args.status;
-              if (args.runId) target.runId = args.runId;
-            }
-            const allDone = phase.tasks.length > 0 && phase.tasks.every((t) => t.status === 'done');
-            const anyBlocked = phase.tasks.some((t) => t.status === 'blocked');
-            const anyActive = phase.tasks.some((t) => t.status === 'in_progress');
-            if (allDone) phase.status = 'done';
-            else if (anyBlocked) phase.status = 'blocked';
-            else if (anyActive) phase.status = 'in_progress';
-          } else if (args.phaseId && phase.id === args.phaseId) {
-            phase.status = args.status;
+      if (args.status) {
+        if (matchedTasks.length > 0) {
+          for (const { phase, task } of matchedTasks) {
+            task.status = args.status;
+            if (args.runId) task.runId = args.runId;
+            phase.status = computePhaseStatus(phase.tasks, phase.status);
           }
+        } else if (matchedPhase) {
+          matchedPhase.status = args.status;
         }
       }
 
@@ -566,6 +676,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
       return st;
     });
+
+    if (validationError) {
+      return {
+        content: [{ type: 'text', text: validationError }],
+        isError: true,
+      };
+    }
 
     if (typeof args.note === 'string' && args.note.trim()) {
       appendTranscript(DATA_DIR, missionId, {
@@ -603,8 +720,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
   if (name === 'bridge_get_summary') {
     const requestedId = typeof args.missionId === 'string' ? args.missionId.trim() : '';
-    const missionId = resolveActiveMissionId(DATA_DIR, requestedId);
+    const missionId = requestedId
+      ? resolveActiveMissionId(DATA_DIR, requestedId, { strict: true })
+      : resolveActiveMissionId(DATA_DIR, '');
     if (!missionId) {
+      if (requestedId) {
+        return {
+          content: [{ type: 'text', text: `未找到指定任务「${requestedId}」。` }],
+          isError: true,
+        };
+      }
       return {
         content: [{ type: 'text', text: '暂无协同任务记录。' }],
         structuredContent: { missionId: null },
@@ -656,7 +781,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
   if (name === 'bridge_get_state') {
     const requestedId = typeof args.missionId === 'string' ? args.missionId.trim() : '';
-    const activeId = resolveActiveMissionId(DATA_DIR, requestedId);
+    const activeId = requestedId
+      ? resolveActiveMissionId(DATA_DIR, requestedId, { strict: true })
+      : resolveActiveMissionId(DATA_DIR, '');
+    if (requestedId && !activeId) {
+      return {
+        content: [{ type: 'text', text: `未找到指定任务「${requestedId}」。` }],
+        isError: true,
+      };
+    }
     if (args.savePreference && activeId) {
       writePrefs(DATA_DIR, { activeMissionId: activeId });
     }

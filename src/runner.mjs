@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   appendTranscript,
+  computePhaseStatus,
   formatToolAction,
   listWorkers,
   readMissionState,
@@ -156,12 +157,7 @@ function setTaskStatusInPhases(phases, phaseId, taskId, status, runId) {
         target.status = status;
         if (runId) target.runId = runId;
       }
-      const allDone = phase.tasks.length > 0 && phase.tasks.every((t) => t.status === 'done');
-      const anyActive = phase.tasks.some((t) => t.status === 'in_progress');
-      const anyBlocked = phase.tasks.some((t) => t.status === 'blocked');
-      if (allDone) phase.status = 'done';
-      else if (anyBlocked) phase.status = 'blocked';
-      else if (anyActive) phase.status = 'in_progress';
+      phase.status = computePhaseStatus(phase.tasks, phase.status);
     } else if (phaseId && phase.id === phaseId && status) {
       phase.status = status;
     }
@@ -260,11 +256,14 @@ async function main() {
 
   writePrefs(dataDir, { activeMissionId: missionId });
 
-  // Build optional override patch when provider/model/reasoningEffort differ from base
+  // Build optional override patch and unify effective profile/provider/model once
   const isCompositeModelKey = modelDisplay.includes('::');
   const [parsedProvider, parsedModel] = isCompositeModelKey
     ? [modelDisplay.slice(0, modelDisplay.indexOf('::')), modelDisplay.slice(modelDisplay.indexOf('::') + 2)]
     : [opts.provider || 'chatgpt-siwc', modelDisplay];
+  const useHeadlessOnly = isCompositeModelKey || parsedProvider.startsWith('@huai_xin/dsh-workbuddy/');
+  const effectiveProfile = useHeadlessOnly ? 'headless' : opts.profile;
+  const effectiveProvider = parsedProvider;
   const needOverride =
     isCompositeModelKey ||
     Boolean(opts.provider) ||
@@ -331,7 +330,8 @@ async function main() {
     phaseId: opts.phase || '',
     taskId: opts.task || '',
     status: 'running',
-    profile: opts.profile,
+    profile: effectiveProfile,
+    provider: effectiveProvider,
     model: modelDisplay,
     reasoningEffort: opts.reasoningEffort || 'high',
     permissionMode: opts.permissionMode,
@@ -358,8 +358,8 @@ async function main() {
     const now = new Date().toISOString();
     w.label = workerLabel;
     w.pid = process.pid;
-    w.profile = opts.profile;
-    w.provider = opts.provider || w.provider || 'chatgpt-siwc';
+    w.profile = effectiveProfile;
+    w.provider = effectiveProvider;
     w.model = modelDisplay;
     w.reasoningEffort = opts.reasoningEffort || 'high';
     w.sessionId = effectiveSessionId || w.sessionId || '';
@@ -416,7 +416,8 @@ async function main() {
     meta: {
       workerId,
       workerLabel,
-      profile: opts.profile,
+      profile: effectiveProfile,
+      provider: effectiveProvider,
       model: modelDisplay,
       reasoningEffort: opts.reasoningEffort,
       permissionMode: opts.permissionMode,
@@ -435,12 +436,11 @@ async function main() {
       windowsHide: true,
     });
   } else {
-    const useHeadlessOnly = isCompositeModelKey || parsedProvider.startsWith('@huai_xin/dsh-workbuddy/');
     const cliArgs = useHeadlessOnly
       ? ['--profile', 'headless']
       : [
           '--profile',
-          opts.profile,
+          effectiveProfile,
           '--patch',
           opts.patch,
         ];
@@ -538,6 +538,7 @@ async function main() {
 
   let parsedSessionId = effectiveSessionId;
   let finalText = null;
+  let hasUnrecoveredError = false;
   const textChunks = [];
   let eventCount = 0;
   const activeToolMap = new Map();
@@ -748,11 +749,15 @@ async function main() {
     if (evt.type === 'final') {
       if (typeof evt.text === 'string') {
         finalText = evt.text;
+        if (evt.text.trim()) {
+          hasUnrecoveredError = false;
+        }
       }
       return;
     }
 
     if (evt.type === 'error') {
+      hasUnrecoveredError = true;
       const errMsg = evt.message || evt.error || JSON.stringify(evt);
       stderrLines.push(String(errMsg));
     }
@@ -819,10 +824,10 @@ async function main() {
 
   const replyText = finalText !== null ? finalText : textChunks.join('');
   const durationMs = Date.now() - startedMs;
-  const ok = exitCode === 0 && Boolean(replyText && replyText.trim());
+  const ok = exitCode === 0 && !timedOut && !hasUnrecoveredError && Boolean(replyText && replyText.trim());
   const errDetail = ok
     ? null
-    : stderrLines.join('\n') || `DSH 进程异常退出（exitCode=${exitCode}）`;
+    : stderrLines.join('\n') || (timedOut ? `Execution timed out after ${opts.timeoutSec}s` : `DSH 进程异常退出（exitCode=${exitCode}）`);
 
   if (ok) {
     appendTranscript(dataDir, missionId, {

@@ -16,28 +16,29 @@ description: Open and drive the Swarm-style visual collaboration dashboard (MCP 
 
 When delegating work from **Antigravity** to local **DeepSeek Harness (DSH)** models, follow these three steps so the user can monitor every stage live:
 
-## 1. Initialize the Plan & Open the Dashboard (立项并开窗)
-- Call the plugin's MCP tool `bridge_set_plan` to record `missionId`, title, goal, and structured `phases` + `tasks`, setting Antigravity's avatar state to `planning` or `delegating`.
-- Call `open_dsh_bridge` to open or refresh the **DSH 协同面板** MCP App in the right sidebar.
+## 1. Confirm Model, Initialize Plan & Open Dashboard (确认模型、立项并开窗)
+- Confirm an explicitly configured DSH `PROVIDER` and `MODEL` (or composite `provider::model` key) before dispatching; `runner.mjs` requires explicit model selection to avoid accidentally falling back to unintended defaults.
+- Call the plugin's MCP tool `bridge_set_plan` to record the mission title, goal, and structured `phases` + `tasks`, setting Antigravity's avatar state to `planning` or `delegating`. Keep the returned `MISSION_ID` and pass it explicitly to subsequent runner and status calls.
+- Call `open_dsh_bridge` with `missionId: "$MISSION_ID"` to open or refresh the **DSH Bridge Monitor** MCP App in the right sidebar.
 
 ## 2. Delegate via the Streaming Runner (通过流式执行器派活)
-Run the bundled `src/runner.mjs` (located under `~/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs`, or `~/.gemini/config/plugins/dsh-bridge/src/runner.mjs` for legacy installs):
+Run the bundled `src/runner.mjs` (located under `~/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs`, or `~/.gemini/config/plugins/dsh-bridge/src/runner.mjs` for legacy installs). Default to `--permission-mode read-only` for review/analysis tasks, and pass `--permission-mode workspace-write` only when file edits are explicitly required:
 
 ```bash
 node "$HOME/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs" \
-  --mission '<missionId>' \
-  --title '<short-task-title>' \
-  --phase '<phaseId>' --task '<taskId>' \
-  --permission-mode workspace-write \
-  --prompt-file '<promptFile>' --json
+  --mission "$MISSION_ID" --title "$TASK_TITLE" \
+  --phase "$PHASE_ID" --task "$TASK_ID" \
+  --provider "$PROVIDER" --model "$MODEL" \
+  --permission-mode read-only \
+  --prompt-file "$PROMPT_FILE" --json
 ```
 
 `runner.mjs` automatically:
 - Records Antigravity's prompt and switches avatars to `waiting` ↔ `booting`;
-- Parses `dsh --json` stream events (`session`, `status`, `thinking`, `tool_call`, `tool_result`, `text`, `final`) line-by-line to update dual-state pixel animations, live task metrics, and split-pane transcripts;
-- Supports concurrent multi-worker swarms via `--worker <id>` and `--worker-label <name>` (automatically switching the dashboard into a multi-worker Swarm grid);
-- Supports `--profile`, `--provider`, `--model`, `--reasoning-effort`, `--session-id`, and `DSH_INSTALL_DIR` / `DSH_CMD`.
+- Parses `dsh --json` stream events (`session`, `status`, `thinking`, `tool_call`, `tool_result`, `text`, `final`, `error`) line-by-line to update dual-state pixel animations, live task metrics, and split-pane transcripts;
+- Supports concurrent multi-worker swarms via `--worker <id>` and `--worker-label <name>` (protected by cross-process mission state locks; automatically switches the dashboard into a multi-worker Swarm grid);
+- Supports `--profile`, `--provider`, `--model` (or `provider::model`), `--reasoning-effort`, `--session-id`, `--timeout`, and `DSH_INSTALL_DIR` / `DSH_CMD`.
 
 ## 3. Review & Update Status (验收并更新状态)
 - Independently verify file edits or run checks after DSH finishes;
-- Call `bridge_update_status` to mark the `taskId` as `done` (or `blocked`), update Antigravity's status (`working` / `done` / `idle`), and attach review notes via `note`.
+- Call `bridge_update_status` with the explicit `missionId`, `phaseId`, and `taskId` to mark the task as `done` (or `blocked` / `pending`), update Antigravity's status (`working` / `done` / `idle`), and attach review notes via `note`.

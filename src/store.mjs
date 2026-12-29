@@ -21,14 +21,15 @@ export function isSafeMissionId(id) {
   return /^[A-Za-z0-9._-]+$/.test(id);
 }
 
-export function sanitizeMissionId(raw) {
+export function sanitizeMissionId(raw, { unique = false } = {}) {
   const cleaned = String(raw || '')
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, 64);
-  if (cleaned) return cleaned;
+    .slice(0, unique ? 56 : 64);
+  const rand = () => Math.random().toString(36).slice(2, 6);
+  if (cleaned) return unique ? `${cleaned}-${rand()}` : cleaned;
   const now = new Date();
   const stamp = [
     now.getFullYear(),
@@ -37,8 +38,38 @@ export function sanitizeMissionId(raw) {
     '-',
     String(now.getHours()).padStart(2, '0'),
     String(now.getMinutes()).padStart(2, '0'),
+    String(now.getSeconds()).padStart(2, '0'),
   ].join('');
-  return `mission-${stamp}`;
+  return `mission-${stamp}-${rand()}`;
+}
+
+export function missionExists(dataDir, missionId) {
+  if (!isSafeMissionId(missionId)) return false;
+  try {
+    const dir = missionDir(dataDir, missionId);
+    return (
+      fs.existsSync(path.join(dir, 'state.json')) ||
+      fs.existsSync(path.join(dir, 'transcript.jsonl')) ||
+      fs.existsSync(path.join(dir, 'workers'))
+    );
+  } catch {
+    return false;
+  }
+}
+
+const SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4));
+function sleepSyncMs(ms) {
+  if (ms <= 0) return;
+  Atomics.wait(SLEEP_ARRAY, 0, 0, ms);
+}
+
+export function computePhaseStatus(tasks, fallbackStatus = 'pending') {
+  if (!Array.isArray(tasks) || tasks.length === 0) return fallbackStatus;
+  if (tasks.every((t) => t.status === 'done')) return 'done';
+  if (tasks.some((t) => t.status === 'blocked')) return 'blocked';
+  if (tasks.some((t) => t.status === 'in_progress')) return 'in_progress';
+  if (tasks.some((t) => t.status === 'done')) return 'in_progress';
+  return 'pending';
 }
 
 function missionsRoot(dataDir) {
@@ -64,18 +95,23 @@ export function missionDir(dataDir, missionId) {
 export function atomicWriteJson(filePath, obj) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(obj, null, 2), 'utf8');
-  try {
-    fs.renameSync(tmpPath, filePath);
-  } catch {
-    // Fallback on Windows if reader briefly locks target file
-    fs.writeFileSync(filePath, JSON.stringify(obj, null, 2), 'utf8');
+  const payload = JSON.stringify(obj, null, 2);
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+  fs.writeFileSync(tmpPath, payload, 'utf8');
+  for (let attempt = 0; attempt < 4; attempt++) {
     try {
-      fs.unlinkSync(tmpPath);
+      fs.renameSync(tmpPath, filePath);
+      return;
     } catch {
-      // ignore cleanup error
+      if (attempt < 3) sleepSyncMs(8 + attempt * 6);
     }
+  }
+  // Fallback on Windows if reader briefly locks target file
+  fs.writeFileSync(filePath, payload, 'utf8');
+  try {
+    fs.unlinkSync(tmpPath);
+  } catch {
+    // ignore cleanup error
   }
 }
 
@@ -169,6 +205,80 @@ const ORPHAN_RUN_GRACE_MS = 15 * 1000; // 15s grace for runs without recorded pi
 export function workerLockFilePath(dataDir, missionId, workerId) {
   const safeId = sanitizeWorkerId(workerId);
   return path.join(dataDir, 'locks', `${missionId}__${safeId}.lock`);
+}
+
+export function missionStateLockPath(dataDir, missionId) {
+  if (!isSafeMissionId(missionId)) {
+    throw new Error(`Invalid missionId: ${missionId}`);
+  }
+  return path.join(dataDir, 'locks', `${missionId}__state.lock`);
+}
+
+export function withMissionLock(dataDir, missionId, fn, { timeoutMs = 10_000, staleMs = 15_000 } = {}) {
+  const lockPath = missionStateLockPath(dataDir, missionId);
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+  const deadline = Date.now() + timeoutMs;
+  let acquired = false;
+
+  while (!acquired) {
+    try {
+      fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, ts: Date.now(), token }), {
+        encoding: 'utf8',
+        flag: 'wx',
+      });
+      acquired = true;
+      break;
+    } catch (err) {
+      if (!err || err.code !== 'EEXIST') throw err;
+      // Check if existing lock is stale or belongs to a dead process
+      let shouldBreak = false;
+      try {
+        const raw = fs.readFileSync(lockPath, 'utf8').trim();
+        const stat = fs.statSync(lockPath);
+        const ageMs = Date.now() - stat.mtimeMs;
+        if (!raw) {
+          if (ageMs > 1500) shouldBreak = true;
+        } else {
+          const parsed = JSON.parse(raw);
+          const ownerPid = Number(parsed?.pid || 0);
+          const ownerTs = Number(parsed?.ts || stat.mtimeMs);
+          if ((ownerPid > 0 && !isPidAlive(ownerPid)) || Date.now() - ownerTs > staleMs) {
+            shouldBreak = true;
+          }
+        }
+      } catch {
+        try {
+          const stat = fs.statSync(lockPath);
+          if (Date.now() - stat.mtimeMs > 1500) shouldBreak = true;
+        } catch {
+          // Lock vanished concurrently; retry acquire immediately
+          continue;
+        }
+      }
+      if (shouldBreak) {
+        try {
+          fs.unlinkSync(lockPath);
+        } catch {}
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for mission state lock (${missionId})`);
+      }
+      sleepSyncMs(8 + Math.floor(Math.random() * 14));
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    try {
+      const cur = readJsonSafe(lockPath, null);
+      if (!cur || cur.token === token) {
+        fs.unlinkSync(lockPath);
+      }
+    } catch {}
+  }
 }
 
 export function isPidAlive(pid) {
@@ -325,7 +435,7 @@ export function listWorkers(dataDir, missionId) {
   return workers;
 }
 
-export function readMissionState(dataDir, missionId) {
+export function readMissionState(dataDir, missionId, { persistReconcile = true } = {}) {
   const dir = missionDir(dataDir, missionId);
   const stateFile = path.join(dir, 'state.json');
   const existing = readJsonSafe(stateFile, null);
@@ -521,11 +631,19 @@ export function readMissionState(dataDir, missionId) {
     }
   }
 
-  if (stateDirty && existing) {
+  if (stateDirty && existing && persistReconcile) {
     try {
-      const toPersist = { ...merged };
-      delete toPersist.workers;
-      atomicWriteJson(stateFile, { ...toPersist, missionId, updatedAt: new Date().toISOString() });
+      withMissionLock(
+        dataDir,
+        missionId,
+        () => {
+          const fresh = readMissionState(dataDir, missionId, { persistReconcile: false });
+          const toPersist = { ...fresh };
+          delete toPersist.workers;
+          atomicWriteJson(stateFile, { ...toPersist, missionId, updatedAt: new Date().toISOString() });
+        },
+        { timeoutMs: 1500 }
+      );
     } catch {
       // ignore persistence failure on read path
     }
@@ -548,9 +666,11 @@ export function writeMissionState(dataDir, missionId, state) {
 }
 
 export function updateMissionState(dataDir, missionId, updater) {
-  const current = readMissionState(dataDir, missionId);
-  const updated = updater(current) || current;
-  return writeMissionState(dataDir, missionId, updated);
+  return withMissionLock(dataDir, missionId, () => {
+    const current = readMissionState(dataDir, missionId, { persistReconcile: false });
+    const updated = updater(current) || current;
+    return writeMissionState(dataDir, missionId, updated);
+  });
 }
 
 export function appendTranscript(dataDir, missionId, entry) {
@@ -669,17 +789,21 @@ export function listMissions(dataDir) {
   return list;
 }
 
-export function resolveActiveMissionId(dataDir, requestedId) {
-  const missions = listMissions(dataDir);
-  if (requestedId && isSafeMissionId(requestedId)) {
-    if (missions.some((m) => m.missionId === requestedId)) {
-      return requestedId;
+export function resolveActiveMissionId(dataDir, requestedId, { strict = false } = {}) {
+  const trimmed = typeof requestedId === 'string' ? requestedId.trim() : '';
+  if (trimmed) {
+    if (missionExists(dataDir, trimmed)) {
+      return trimmed;
+    }
+    if (strict) {
+      return null;
     }
   }
   const prefs = readPrefs(dataDir);
-  if (prefs.activeMissionId && missions.some((m) => m.missionId === prefs.activeMissionId)) {
+  if (prefs.activeMissionId && missionExists(dataDir, prefs.activeMissionId)) {
     return prefs.activeMissionId;
   }
+  const missions = listMissions(dataDir);
   return missions.length > 0 ? missions[0].missionId : null;
 }
 

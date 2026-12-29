@@ -33,6 +33,7 @@
 
 ### 2. 克隆到 Antigravity 插件目录
 
+**macOS / Linux：**
 ```bash
 git clone https://github.com/tumimingxuan/agy-dsh-bridge-tumi.git ~/.gemini/config/plugins/agy-dsh-bridge-tumi
 cd ~/.gemini/config/plugins/agy-dsh-bridge-tumi
@@ -40,7 +41,19 @@ npm install
 npm run build:ui
 ```
 
+**Windows (PowerShell)：**
+```powershell
+git clone https://github.com/tumimingxuan/agy-dsh-bridge-tumi.git "$HOME\.gemini\config\plugins\agy-dsh-bridge-tumi"
+Set-Location "$HOME\.gemini\config\plugins\agy-dsh-bridge-tumi"
+npm install
+npm run build:ui
+```
+
+> **旧版 `dsh-bridge` 目录迁移**：如果你之前安装在 `~/.gemini/config/plugins/dsh-bridge`，可把旧目录下的 `data/` 文件夹复制到新插件目录 `agy-dsh-bridge-tumi/data/` 再移除旧目录，历史任务记录不会丢失。
+
 安装完成后 Antigravity 会自动发现该插件（无需手改 `config.json`）。点击右侧边栏 `+` 菜单选择 **「DSH 协同面板」**，或在左侧导航栏打开即可使用。
+
+> **关于模型头像的说明**：内置的 10 款模型像素头像（含 MiniMax、混元、Claude、ChatGPT 等）仅用于本地 DSH 已配置模型的可视化展示，不包含任何第三方平台 API 密钥或托管计费服务。
 
 ### 3. 可选环境变量
 

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { readMissionState, readTranscriptIncremental } from '../src/store.mjs';
+import { createDefaultState, readMissionState, readTranscriptIncremental, writeMissionState } from '../src/store.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
@@ -70,8 +70,22 @@ for (const e of events) {
   assert.ok(tr.total >= 5, `expected >=5 transcript entries, got ${tr.total}`);
   console.log('[PASS] runner.mjs streaming + atomic state + transcript');
 
-  // Parallel multi-worker concurrency test (2 workers writing simultaneously)
-  const runWorker = (wid, label, model) =>
+  // Parallel multi-worker concurrency test (8 workers writing simultaneously to same mission phases)
+  const taskList = Array.from({ length: 8 }, (_, idx) => ({
+    id: `t${idx}`,
+    title: `并发子任务 ${idx}`,
+    status: 'pending',
+  }));
+  writeMissionState(
+    tmpDir,
+    'multi-mission',
+    createDefaultState('multi-mission', {
+      title: '8路并发测试',
+      phases: [{ id: 'p1', title: '并发阶段', tasks: taskList }],
+    })
+  );
+
+  const runWorker = (wid, label, model, taskId) =>
     new Promise((resolve, reject) => {
       const p = spawn(
         process.execPath,
@@ -81,6 +95,10 @@ for (const e of events) {
           tmpDir,
           '--mission',
           'multi-mission',
+          '--phase',
+          'p1',
+          '--task',
+          taskId,
           '--worker',
           wid,
           '--worker-label',
@@ -103,16 +121,59 @@ for (const e of events) {
       });
     });
 
-  const [w1, w2] = await Promise.all([
-    runWorker('frontend', '@frontend', 'gpt-6.2-sol'),
-    runWorker('reviewer', '@reviewer', 'DeepSeek V4.1 Flash'),
-  ]);
-  assert.equal(w1.workerId, 'frontend');
-  assert.equal(w2.workerId, 'reviewer');
+  const workerResults = await Promise.all(
+    taskList.map((t, idx) =>
+      runWorker(`w${idx}`, `@worker-${idx}`, idx % 2 === 0 ? 'gpt-6.2-sol' : 'DeepSeek V4.1 Flash', t.id)
+    )
+  );
+  assert.equal(workerResults.length, 8);
   const multiSt = readMissionState(tmpDir, 'multi-mission');
-  assert.equal(multiSt.workers.length, 2);
-  assert.equal(multiSt.runs.length, 2);
-  console.log('[PASS] parallel multi-worker zero-race concurrency');
+  assert.equal(multiSt.workers.length, 8);
+  assert.equal(multiSt.runs.length, 8);
+  for (const t of multiSt.phases[0].tasks) {
+    const matchedRun = multiSt.runs.find((r) => r.runId === t.runId && r.taskId === t.id);
+    assert.ok(matchedRun, `missing run link for task ${t.id}`);
+  }
+  console.log('[PASS] parallel 8-worker zero-race concurrency & task/run link preservation');
+
+  // Unrecovered error after partial text must fail
+  const errMockPath = path.join(tmpDir, 'mock-err-dsh.mjs');
+  fs.writeFileSync(
+    errMockPath,
+    `
+console.log(JSON.stringify({ type: 'text', text: 'partial output' }));
+console.log(JSON.stringify({ type: 'error', message: 'stream failed mid-way' }));
+`,
+    'utf8'
+  );
+  let errOut = '';
+  let errExit = 0;
+  try {
+    errOut = execFileSync(
+      process.execPath,
+      [
+        path.join(rootDir, 'src', 'runner.mjs'),
+        '--data-dir',
+        tmpDir,
+        '--mission',
+        'err-mission',
+        '--mock-script',
+        errMockPath,
+        '--json',
+        '--prompt',
+        '触发错误测试',
+      ],
+      { encoding: 'utf8' }
+    );
+  } catch (e) {
+    errExit = e.status || 1;
+    errOut = String(e.stdout || '');
+  }
+  assert.notEqual(errExit, 0);
+  const errParsed = JSON.parse(errOut.trim());
+  assert.equal(errParsed.ok, false);
+  assert.equal(readMissionState(tmpDir, 'err-mission').runs[0].status, 'error');
+  console.log('[PASS] unrecovered stream error after partial text fails cleanly');
 }
 
 async function testMcpServer() {
@@ -205,7 +266,31 @@ async function testMcpServer() {
     assert.equal(stateRes.result.structuredContent.planStats.totalTasks, 2);
     assert.ok(stateRes.result.structuredContent.transcriptTotal >= 5);
 
-    console.log('[PASS] MCP server stdio handshake, ui:// resource, plan & state tools');
+    // Explicit non-existent missionId must fail without touching test-mission
+    const badUpdate = await rpc('tools/call', {
+      name: 'bridge_update_status',
+      arguments: { missionId: 'non-existent-mission', taskId: 't1', status: 'pending', note: 'should fail' },
+    });
+    assert.equal(badUpdate.result?.isError, true);
+
+    // Reopening tasks from done -> pending must also revert phase status to pending
+    await rpc('tools/call', {
+      name: 'bridge_update_status',
+      arguments: { missionId: 'test-mission', phaseId: 'p1', taskId: 't2', status: 'done' },
+    });
+    for (const tid of ['t1', 't2']) {
+      await rpc('tools/call', {
+        name: 'bridge_update_status',
+        arguments: { missionId: 'test-mission', phaseId: 'p1', taskId: tid, status: 'pending' },
+      });
+    }
+    const reopened = await rpc('tools/call', {
+      name: 'bridge_get_state',
+      arguments: { missionId: 'test-mission', sinceLine: 0 },
+    });
+    assert.equal(reopened.result.structuredContent.state.phases[0].status, 'pending');
+
+    console.log('[PASS] MCP server stdio handshake, ui:// resource, plan, strict missionId & reopen sync');
   } finally {
     srv.kill();
   }

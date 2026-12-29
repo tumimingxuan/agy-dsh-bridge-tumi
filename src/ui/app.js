@@ -633,11 +633,11 @@ function renderMarkdown(md) {
     return cells;
   };
 
-  const isTableSep = (line) => {
+  const isTableSep = (line, expectedCols) => {
     const t = line.trim();
     if (!t.includes('|') || !t.includes('-')) return false;
     const cells = splitTableRow(t);
-    return cells.length >= 2 && cells.every((c) => /^:?-{3,}:?$/.test(c));
+    return cells.length >= 2 && cells.length === expectedCols && cells.every((c) => /^:?-{3,}:?$/.test(c));
   };
 
   const parseAlign = (cell) => {
@@ -668,35 +668,37 @@ function renderMarkdown(md) {
       closeList();
       continue;
     }
-    // GFM Table: header row + separator row + 0+ body rows
-    if (trimmed.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
-      closeList();
+    // GFM Table: header row + separator row (matching column count) + 0+ body rows
+    if (trimmed.includes('|') && i + 1 < lines.length) {
       const headers = splitTableRow(trimmed);
-      const aligns = splitTableRow(lines[i + 1]).map(parseAlign);
-      i += 1;
-      const bodyRows = [];
-      while (i + 1 < lines.length) {
-        const nextLine = lines[i + 1].trim();
-        if (!nextLine || !nextLine.includes('|') || nextLine.startsWith('```')) break;
-        bodyRows.push(splitTableRow(nextLine));
+      if (headers.length >= 2 && isTableSep(lines[i + 1], headers.length)) {
+        closeList();
+        const aligns = splitTableRow(lines[i + 1]).map(parseAlign);
         i += 1;
+        const bodyRows = [];
+        while (i + 1 < lines.length) {
+          const nextLine = lines[i + 1].trim();
+          if (!nextLine || !nextLine.includes('|') || nextLine.startsWith('```')) break;
+          bodyRows.push(splitTableRow(nextLine));
+          i += 1;
+        }
+        const thead = `<thead><tr>${headers
+          .map((h, idx) => `<th style="text-align:${aligns[idx] || 'left'}">${inline(h)}</th>`)
+          .join('')}</tr></thead>`;
+        const tbody =
+          bodyRows.length > 0
+            ? `<tbody>${bodyRows
+                .map(
+                  (row) =>
+                    `<tr>${headers
+                      .map((_, idx) => `<td style="text-align:${aligns[idx] || 'left'}">${inline(row[idx] ?? '')}</td>`)
+                      .join('')}</tr>`
+                )
+                .join('')}</tbody>`
+            : '';
+        out.push(`<div class="md-table-wrap"><table class="md-table">${thead}${tbody}</table></div>`);
+        continue;
       }
-      const thead = `<thead><tr>${headers
-        .map((h, idx) => `<th style="text-align:${aligns[idx] || 'left'}">${inline(h)}</th>`)
-        .join('')}</tr></thead>`;
-      const tbody =
-        bodyRows.length > 0
-          ? `<tbody>${bodyRows
-              .map(
-                (row) =>
-                  `<tr>${headers
-                    .map((_, idx) => `<td style="text-align:${aligns[idx] || 'left'}">${inline(row[idx] ?? '')}</td>`)
-                    .join('')}</tr>`
-              )
-              .join('')}</tbody>`
-          : '';
-      out.push(`<div class="md-table-wrap"><table class="md-table">${thead}${tbody}</table></div>`);
-      continue;
     }
     if (/^[-*•]\s+/.test(trimmed)) {
       if (listType !== 'ul') {
@@ -707,13 +709,15 @@ function renderMarkdown(md) {
       out.push(`<li>${inline(trimmed.replace(/^[-*•]\s+/, ''))}</li>`);
       continue;
     }
-    if (/^\d+\.\s+/.test(trimmed)) {
+    const olMatch = trimmed.match(/^(\d+)\.\s+(.*)$/);
+    if (olMatch) {
       if (listType !== 'ol') {
         closeList();
-        out.push('<ol class="md-list">');
+        const startNum = Number(olMatch[1]);
+        out.push(startNum !== 1 ? `<ol class="md-list" start="${startNum}">` : '<ol class="md-list">');
         listType = 'ol';
       }
-      out.push(`<li>${inline(trimmed.replace(/^\d+\.\s+/, ''))}</li>`);
+      out.push(`<li>${inline(olMatch[2])}</li>`);
       continue;
     }
     closeList();
@@ -1707,12 +1711,16 @@ async function refreshMissionList() {
   }
 }
 
-async function syncState({ reset = false, savePreference = false } = {}) {
+async function syncState({ reset = false, savePreference = false, missionId } = {}) {
+  const targetMissionId = missionId !== undefined ? missionId : (state.missionId || '');
   if (state.inFlight) {
-    // Queue user-initiated reset / mission switch so it is never silently dropped
-    if (reset || savePreference) {
+    const isSwitch = targetMissionId !== (state.activeReqMissionId || '');
+    // Queue user-initiated reset / mission switch & invalidate stale in-flight response
+    if (reset || savePreference || isSwitch) {
+      state.syncSeq = (state.syncSeq || 0) + 1;
       state.pendingSyncOpts = {
-        reset: Boolean(reset || state.pendingSyncOpts?.reset),
+        missionId: targetMissionId,
+        reset: Boolean(reset || isSwitch || state.pendingSyncOpts?.reset),
         savePreference: Boolean(savePreference || state.pendingSyncOpts?.savePreference),
       };
     }
@@ -1720,13 +1728,13 @@ async function syncState({ reset = false, savePreference = false } = {}) {
   }
   state.inFlight = true;
   const seq = ++state.syncSeq;
-  const requestedMissionId = state.missionId || '';
+  state.activeReqMissionId = targetMissionId;
   try {
     const sinceLine = reset ? 0 : state.transcriptTotal;
     const res = await app.callServerTool({
       name: 'bridge_get_state',
       arguments: {
-        missionId: requestedMissionId,
+        missionId: targetMissionId,
         sinceLine,
         savePreference,
       },
@@ -1752,15 +1760,20 @@ async function syncState({ reset = false, savePreference = false } = {}) {
 
     renderAll();
   } catch (err) {
-    el.liveBadge.textContent = dict().liveRetry;
-    el.liveBadge.dataset.state = 'error';
+    if (seq === state.syncSeq && typeof el !== 'undefined' && el.liveBadge) {
+      el.liveBadge.textContent = dict().liveRetry;
+      el.liveBadge.dataset.state = 'error';
+    }
     console.error('syncState failed:', err);
   } finally {
     state.inFlight = false;
     if (state.pendingSyncOpts) {
       const nextOpts = state.pendingSyncOpts;
       state.pendingSyncOpts = null;
-      syncState(nextOpts);
+      if (nextOpts.missionId !== undefined) {
+        state.missionId = nextOpts.missionId;
+      }
+      await syncState(nextOpts);
     }
   }
 }
@@ -1859,10 +1872,11 @@ function bindEvents() {
     const nextId = el.missionSelect.value;
     if (!nextId) return;
     state.missionId = nextId;
+    state.lastAutoMissionId = nextId;
     state.selectedRunId = null;
     state.selectedWorkerId = null;
     state.lastSplitStreamKey = '';
-    await syncState({ reset: true, savePreference: true });
+    await syncState({ reset: true, savePreference: true, missionId: nextId });
   });
 
   // Track manually toggled <details> accordions so polling preserves user's open/close choice

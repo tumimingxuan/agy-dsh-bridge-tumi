@@ -33,6 +33,7 @@
 
 ### 2. Install into Antigravity Plugins
 
+**macOS / Linux (Bash / Zsh):**
 ```bash
 git clone https://github.com/tumimingxuan/agy-dsh-bridge-tumi.git ~/.gemini/config/plugins/agy-dsh-bridge-tumi
 cd ~/.gemini/config/plugins/agy-dsh-bridge-tumi
@@ -40,7 +41,19 @@ npm install
 npm run build:ui
 ```
 
+**Windows (PowerShell):**
+```powershell
+git clone https://github.com/tumimingxuan/agy-dsh-bridge-tumi.git "$HOME\.gemini\config\plugins\agy-dsh-bridge-tumi"
+Set-Location "$HOME\.gemini\config\plugins\agy-dsh-bridge-tumi"
+npm install
+npm run build:ui
+```
+
+> **Migrating from legacy `dsh-bridge`:** If you previously installed under `~/.gemini/config/plugins/dsh-bridge`, copy your existing `data/` directory into `~/.gemini/config/plugins/agy-dsh-bridge-tumi/data/` before removing the old folder so mission history is preserved.
+
 Antigravity automatically discovers the plugin once installed. Open **DSH 协同面板** from the right sidebar `+` menu (or let the bundled skill `agy-dsh-bridge-tumi` open and drive it automatically whenever you delegate work to DSH).
+
+> **Note on Model Skins:** Built-in skins (including MiniMax, Hunyuan, Claude, ChatGPT, etc.) are visual avatars mapped to whatever models you already configured in your local DSH setup; this plugin does not include third-party API keys or hosted billing.
 
 ### 3. Optional Environment Variables
 
