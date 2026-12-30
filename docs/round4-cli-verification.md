@@ -1,5 +1,7 @@
 # 1.2.0 连接测通补验
 
+独立验收发现的草稿密钥与 NTFS 联接反例见[后续修复与复验](round4-draft-verification.md)。
+
 本轮从本地 main `333d1984c0672da0a5c3b33ab86bd823cc7687be` 继续。验收原文为本地 `origin/review/follow-up` 的 `8582d9c0456fbaddcdeaf58626f57289c4e465e2`。下表行号对应评审分支中的原始文件。上一轮 Windows 过程和基线证据保留在[第四轮复核](round4-verification.md)和[原 Windows 复核](windows-review.md)。
 
 ## 哪些条件开放成品的测通按钮
