@@ -70,7 +70,8 @@ export function apiFixture(name, secret = '') {
     stream(res, [name + ' synthetic output']);
   });
   return { server, calls, listen: () => listen(server),
-    redirectTo: (target) => { location = target; }, release: () => held?.() };
+    redirectTo: (target) => { location = target; }, release: () => held?.(),
+    setSecret: (value) => { secret = value; } };
 }
 
 function routed(dir, extra = {}) {
@@ -542,8 +543,22 @@ export async function testCliConnections(dir) {
     assertNoSecrets(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8'));
     const selectedPath = path.join(dir, 'Mock Codex install', 'codex.exe');
     fs.copyFileSync(process.execPath, selectedPath);
+    const physicalPath = fs.realpathSync(selectedPath);
+    assert.throws(() => store.setCodexPath('codex.exe'), { code: 'INVALID_CLI_PATH' });
+    assert.throws(() => store.setCodexPath('\\\\example.invalid\\share\\codex.exe'), { code: 'INVALID_CLI_PATH' });
+    assert.throws(() => store.setCodexPath(path.join(dir, 'missing', 'codex.exe')), { code: 'INVALID_CLI_PATH' });
     store.setCodexPath(selectedPath);
-    assert.equal(createConnectionStore(dir).codexPath(), selectedPath);
+    assert.equal(createConnectionStore(dir).codexPath(), physicalPath);
+    const junction = path.join(dir, 'Codex executable fixture junction');
+    fs.symlinkSync(path.dirname(physicalPath), junction, 'junction');
+    try {
+      const linkedPath = path.join(junction, 'codex.exe');
+      assert.notEqual(linkedPath, physicalPath);
+      assert.equal(fs.realpathSync(linkedPath), physicalPath);
+      store.setCodexPath(linkedPath);
+      assert.equal(createConnectionStore(dir).codexPath(), physicalPath);
+    } finally { fs.unlinkSync(junction); }
+    console.log('[PASS] physical and junction paths preserve the same canonical Codex executable');
     assert.equal((await inspectCli('codex', store, env)).source, 'custom');
     await post({ op: 'reset-codex-path' });
     assert.equal(store.codexPath(), '');

@@ -33,6 +33,7 @@ const labels = {
   resetOk: ['已恢复自动发现', 'Autodetection restored'], cliProbeHint: ['测试发送一次固定短提示，可能产生调用费用。', 'Testing sends one fixed short prompt and may incur charges.'],
   cliRoute: ['路由', 'Route'], plugin: ['插件', 'Plugin'], direct: ['直连', 'Direct'], copyId: ['AGY 派单参数', 'AGY dispatch arguments'],
   keySave: ['新密钥待提交', 'New key pending'], cleanup: ['清理', 'Cleanup'], cleanupWarn: ['清理未确认', 'Cleanup unconfirmed'],
+  keyExpired: ['草稿密钥已过期，请重新输入', 'Draft key expired. Enter it again'],
   localAborted: ['本机请求已中止', 'Local request aborted'],
 };
 
@@ -90,9 +91,14 @@ let dirty = false;
 let deleting = false;
 let epoch = 0;
 let pending;
+let saving = false;
 let last;
 let apiHealth;
 let forgetCredential = false;
+let stagedKey;
+let keyWasEdited = false;
+let keyTimer;
+const DRAFT_KEY_LIFETIME = 10 * 60 * 1000;
 let feedbackCode = '';
 const local = new Map();
 
@@ -116,13 +122,52 @@ function feedback(code) {
   $('feedback').textContent = code ? tr(code) : '';
 }
 
-function clearSecret() {
+function hideKeyInput() {
   $('secret').value = '';
   $('secretRow').hidden = true;
 }
 
+function clearDraftKey() {
+  clearTimeout(keyTimer);
+  stagedKey = undefined;
+  hideKeyInput();
+}
+
+function keyBinding() {
+  const item = current();
+  return JSON.stringify([engine, item?.id, item?.revision, $('provider').value.trim(),
+    engine === 'api' ? [$('baseUrl').value.trim(), $('loopback').checked, $('mode').value]
+      : [cliProbeAddress(), $('cliProbeRoute').checked]]);
+}
+
+function draftKey() {
+  if (stagedKey && (stagedKey.expires <= Date.now() || stagedKey.binding !== keyBinding())) clearDraftKey();
+  return stagedKey?.value || '';
+}
+
+function stageKey(value) {
+  keyWasEdited = true;
+  clearTimeout(keyTimer);
+  stagedKey = value ? { value, binding: keyBinding(), expires: Date.now() + DRAFT_KEY_LIFETIME } : undefined;
+  if (!stagedKey) return;
+  forgetCredential = false;
+  keyTimer = setTimeout(() => {
+    clearDraftKey();
+    invalidate();
+    feedback('keyExpired');
+    renderDraft();
+  }, DRAFT_KEY_LIFETIME);
+}
+
+function requiresKey() {
+  return engine === 'api' ? $('mode').value === 'vault' : Boolean(cliProbeAddress() && $('cliProbeRoute').checked);
+}
+
 function cancel() {
-  if (pending) rpc({ op: 'cancel', id: pending.id }).catch(() => {});
+  if (pending && !pending.cancelled) {
+    pending.cancelled = true;
+    rpc({ op: 'cancel', id: pending.id }).catch(() => {});
+  }
 }
 
 function invalidate({ models = true } = {}) {
@@ -138,12 +183,14 @@ function current() {
 }
 
 function startEdit(item) {
+  if (saving) return;
   invalidate();
   selected = item?.id;
   dirty = false;
   deleting = false;
   forgetCredential = false;
-  clearSecret();
+  keyWasEdited = false;
+  clearDraftKey();
   for (const key of ['name', 'provider', 'baseUrl', 'model', 'effort']) $(key).value = item?.[key] || '';
   $('mode').value = item?.mode || 'vault';
   $('cliProbeRoute').checked = item?.probeMode === 'provider-api';
@@ -169,7 +216,8 @@ function cliProbeAddress() {
 
 function credentialStatus() {
   if (engine === 'api' && $('mode').value === 'anonymous') return 'noCredential';
-  if ($('secret').value) return 'keySave';
+  if (draftKey()) return 'keySave';
+  if (keyWasEdited) return 'missing';
   const item = current();
   if (!item || item.credentialStatus !== 'configured' || forgetCredential) return 'missing';
   if (engine !== 'api') {
@@ -217,20 +265,23 @@ function renderDraft() {
   $('credentialState').hidden = !api && !hasProbeKeyMode;
   $('credentialControls').hidden = !hasProbeKeyMode && (!api || $('mode').value === 'anonymous');
   $('credentialStatus').textContent = tr(credentialStatus());
-  $('forgetSecret').hidden = item?.credentialStatus !== 'configured';
+  $('forgetSecret').hidden = !keyWasEdited && item?.credentialStatus !== 'configured';
   $('editSecret').hidden = !$('secretRow').hidden;
-  $('delete').disabled = !item || Boolean(pending);
-  $('use').disabled = !item || dirty || snapshot?.defaults[engine] === item.id || Boolean(pending);
-  $('discard').disabled = !dirty;
-  $('save').disabled = Boolean(pending);
-  $('saveUse').disabled = Boolean(pending);
+  $('edit').inert = saving;
+  $('delete').disabled = !item || Boolean(pending) || saving;
+  $('use').disabled = !item || dirty || snapshot?.defaults[engine] === item.id || Boolean(pending) || saving;
+  $('discard').disabled = !dirty || saving;
+  $('save').disabled = Boolean(pending) || saving;
+  $('saveUse').disabled = Boolean(pending) || saving;
+  $('restore').disabled = Boolean(pending) || saving;
+  $('inspect').disabled = saving;
   $('restore').hidden = engine !== 'codex' || !snapshot?.codexOverride;
   $('pathHint').hidden = engine !== 'codex';
   $('pathHint').textContent = tr('pathHint');
   $('command').textContent = item ? tr('copyId') + '  --engine ' + engine + ' --connection ' + item.id : '';
-  $('probe').disabled = Boolean(pending) || (!api && (!cliProbe || !hasProbeKeyMode || !model || credentialStatus() === 'missing'));
+  $('probe').disabled = saving || Boolean(pending) || (!api && (!cliProbe || !hasProbeKeyMode || !model || credentialStatus() === 'missing'));
   $('modelsBtn').hidden = !api;
-  $('modelsBtn').disabled = Boolean(pending);
+  $('modelsBtn').disabled = Boolean(pending) || saving;
   $('cancel').disabled = !pending;
   $('target').textContent = [api ? $('baseUrl').value : (hasProbeKeyMode ? route : provider || engine), model || tr('inherit'),
     ...(engine === 'dsh' && provider ? [tr('cliRoute') + ' ' + tr(provider.startsWith('@huai_xin/dsh-workbuddy/') ? 'plugin' : 'direct')] : [])]
@@ -290,10 +341,10 @@ function draft() {
   if (engine !== 'codex') data.provider = $('provider').value.trim();
   if (engine === 'api') Object.assign(data, {
     baseUrl: $('baseUrl').value.trim(), loopback: $('loopback').checked,
-    mode: $('mode').value, secret: $('secret').value,
+    mode: $('mode').value, secret: requiresKey() ? draftKey() : '',
   });
   else if (cliProbeAddress() && $('cliProbeRoute').checked) Object.assign(data, {
-    probeMode: 'provider-api', secret: $('secret').value,
+    probeMode: 'provider-api', secret: draftKey(),
   });
   return data;
 }
@@ -303,9 +354,12 @@ async function inspect() {
   if (tab === 'api') {
     const version = epoch;
     let result = 'localReady';
-    if (forgetCredential && !$('secret').value) result = 'CREDENTIAL_REQUIRED';
+    if (requiresKey() && (forgetCredential || keyWasEdited) && !draftKey()) result = 'CREDENTIAL_REQUIRED';
     else {
-      try { await rpc({ op: 'validate', draft: draft() }); }
+      const data = draft();
+      hideKeyInput();
+      renderDraft();
+      try { await rpc({ op: 'validate', draft: data }); }
       catch (error) { result = error.message; }
     }
     if (version === epoch) { apiHealth = result; renderHealth(); }
@@ -317,37 +371,46 @@ async function inspect() {
 }
 
 function switchTab(next) {
+  if (saving) return;
   engine = next;
   startEdit(snapshot.connections.find((item) => item.id === snapshot.defaults[engine]));
   if (engine !== 'api' && !local.has(engine)) void inspect();
 }
 
 function editChanged(event) {
-  invalidate({ models: !['name', 'model', 'effort'].includes(event?.target?.id) });
+  const field = event?.target?.id;
+  invalidate({ models: !['name', 'model', 'effort'].includes(field) });
   dirty = true;
   deleting = false;
-  if (['baseUrl', 'provider', 'loopback', 'mode', 'cliProbeRoute'].includes(event?.target?.id)) clearSecret();
+  if (field === 'secret') stageKey($('secret').value);
+  if (['baseUrl', 'provider', 'loopback', 'mode', 'cliProbeRoute'].includes(field)) clearDraftKey();
   if (engine === 'dsh' && !cliProbeAddress()) $('cliProbeRoute').checked = false;
   feedback('dirty');
-  if (event?.target?.id === 'provider' && engine === 'dsh') render();
+  if (field === 'provider' && engine === 'dsh') render();
   else renderDraft();
 }
 
 async function request(kind) {
-  if (pending || !$('edit').reportValidity()) return;
-  if (forgetCredential && $('mode').value === 'vault' && !$('secret').value) {
+  if (saving || pending || !$('edit').reportValidity()) return;
+  if (requiresKey() && (forgetCredential || keyWasEdited) && !draftKey()) {
     setResult({ code: 'CREDENTIAL_REQUIRED' });
     return;
   }
   const data = draft();
   const id = crypto.randomUUID();
   const version = epoch;
-  pending = { id };
-  clearSecret();
+  const operation = { id, cancelled: false };
+  pending = operation;
+  last = undefined;
+  hideKeyInput();
   renderDraft();
   try {
     const result = await rpc({ op: kind, draft: data, id });
     if (epoch !== version || result.id !== id || result.revision !== (data.revision || 0)) return;
+    if (operation.cancelled && result.code !== 'CANCELLED') {
+      last = cancelledWithoutEvidence();
+      return;
+    }
     if (result.models) {
       $('models').replaceChildren(...result.models.map((model) => {
         const option = document.createElement('option');
@@ -358,11 +421,15 @@ async function request(kind) {
     }
     last = result;
   } catch (error) {
-    if (epoch === version) last = { code: error.message };
+    if (epoch === version) last = operation.cancelled ? cancelledWithoutEvidence() : { code: error.message };
   } finally {
-    pending = undefined;
+    if (pending === operation) pending = undefined;
     renderDraft();
   }
+}
+
+function cancelledWithoutEvidence() {
+  return { code: 'CANCELLED', cleanup: { status: 'unknown' } };
 }
 
 function setResult(result) { last = result; renderDraft(); }
@@ -397,11 +464,19 @@ $('new').addEventListener('click', () => { startEdit(); $('name').focus(); });
 $('discard').addEventListener('click', () => { startEdit(current()); feedback('switchDiscarded'); });
 $('inspect').addEventListener('click', () => { local.delete(engine); renderHealth(); void inspect(); });
 $('restore').addEventListener('click', async () => {
-  try { snapshot = await rpc({ op: 'reset-codex-path' }); feedback('resetOk'); render(); await inspect(); }
-  catch (error) { feedback(error.message); }
+  if (pending || saving) return;
+  clearDraftKey();
+  invalidate();
+  await changeSaved('reset-codex-path', 'resetOk');
+  await inspect();
 });
 $('editSecret').addEventListener('click', () => { $('secretRow').hidden = false; renderDraft(); $('secret').focus(); });
-$('forgetSecret').addEventListener('click', () => { clearSecret(); forgetCredential = true; editChanged(); });
+$('forgetSecret').addEventListener('click', () => {
+  clearDraftKey();
+  keyWasEdited = false;
+  forgetCredential = true;
+  editChanged();
+});
 $('modelsBtn').addEventListener('click', () => { void request('models'); });
 $('probe').addEventListener('click', () => { void request('probe'); });
 $('cancel').addEventListener('click', cancel);
@@ -413,41 +488,66 @@ $('preset').addEventListener('change', () => {
   $('baseUrl').value = preset[2];
   $('loopback').checked = Boolean(preset[3]);
   $('mode').value = preset[3] ? 'anonymous' : 'vault';
-  clearSecret();
+  clearDraftKey();
   editChanged();
 });
 $('edit').addEventListener('submit', async (event) => {
   event.preventDefault();
+  if (saving || pending) return;
+  if (requiresKey() && keyWasEdited && !draftKey() && !forgetCredential) {
+    feedback('CREDENTIAL_REQUIRED');
+    return;
+  }
   const data = draft();
   const use = event.submitter?.id === 'saveUse';
   const forgotten = forgetCredential;
-  const version = epoch;
-  clearSecret();
+  const token = access;
+  saving = true;
+  invalidate();
+  hideKeyInput();
+  renderDraft();
   try {
-    const saved = await rpc({ op: 'save', draft: data, use, forgetCredential: forgotten });
-    snapshot = await rpc({ op: 'list' });
-    if (epoch === version) {
-      startEdit(snapshot.connections.find((item) => item.id === saved.id));
-      feedback(use ? 'selected' : 'savedOk');
-    } else render();
-  } catch (error) { if (epoch === version) feedback(error.message); }
+    const saved = await rpc({ op: 'save', draft: data, use, forgetCredential: forgotten }, token);
+    if (access !== token) return;
+    snapshot.connections = [...snapshot.connections.filter((item) => item.id !== saved.id), saved];
+    if (use) snapshot.defaults[saved.engine] = saved.id;
+    saving = false;
+    startEdit(saved);
+    feedback(use ? 'selected' : 'savedOk');
+  } catch (error) {
+    if (access === token) feedback(error.message);
+  } finally {
+    if (access === token) {
+      saving = false;
+      renderDraft();
+    }
+  }
 });
-$('use').addEventListener('click', async () => {
+async function changeSaved(op, message) {
+  if (saving || pending) return;
   const item = current();
+  const token = access;
+  saving = true;
+  renderDraft();
   try {
-    snapshot = await rpc({ op: 'use', id: item.id, revision: item.revision });
-    feedback('selected');
+    const updated = await rpc(op === 'reset-codex-path' ? { op } : { op, id: item.id, revision: item.revision }, token);
+    if (access !== token) return;
+    snapshot = updated;
+    saving = false;
+    if (op === 'delete') startEdit();
+    feedback(message);
     render();
-  } catch (error) { feedback(error.message); }
-});
+  } catch (error) {
+    if (access === token) feedback(error.message);
+  } finally {
+    if (access === token) { saving = false; renderDraft(); }
+  }
+}
+
+$('use').addEventListener('click', () => changeSaved('use', 'selected'));
 $('delete').addEventListener('click', async () => {
   if (!deleting) { deleting = true; feedback('promptDelete'); return; }
-  const item = current();
-  try {
-    snapshot = await rpc({ op: 'delete', id: item.id, revision: item.revision });
-    startEdit();
-    feedback('removed');
-  } catch (error) { feedback(error.message); }
+  await changeSaved('delete', 'removed');
 });
 window.addEventListener('pagehide', () => {
   if (pending) fetch('/settings', {
@@ -455,7 +555,18 @@ window.addEventListener('pagehide', () => {
     body: JSON.stringify({ op: 'cancel', id: pending.id }), keepalive: true,
   }).catch(() => {});
   access = '';
-  clearSecret();
+  epoch++;
+  pending = undefined;
+  saving = false;
+  clearDraftKey();
+});
+window.addEventListener('pageshow', (event) => {
+  if (!event.persisted) return;
+  snapshot = undefined;
+  local.clear();
+  startEdit();
+  $('settings').hidden = true;
+  $('unlock').hidden = false;
 });
 
 $('preset').add(new Option('', ''));

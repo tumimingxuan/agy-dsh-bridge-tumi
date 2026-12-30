@@ -92,13 +92,16 @@ export async function testConnectionBrowser(dir, options) {
     return 'skipped';
   }
   const secret = 'SYNTHETIC_BROWSER_ONLY_KEY_486';
+  const rotatedApiKey = 'SYNTHETIC_BROWSER_API_ROTATED_157';
   const mock = apiFixture('browser-fixture', process.platform === 'win32' ? secret : '');
   const origin = await mock.listen();
   const dirSettings = path.join(dir, 'settings fixture');
   const store = createConnectionStore(dirSettings);
   const cli = await makeCliFixtures(dir);
   const cliKeys = { dsh: 'SYNTHETIC_BROWSER_DSH_KEY', codex: 'SYNTHETIC_BROWSER_CODEX_KEY' };
+  const rotatedCliKeys = { dsh: 'SYNTHETIC_BROWSER_DSH_ROTATED', codex: 'SYNTHETIC_BROWSER_CODEX_ROTATED' };
   const cliModels = { dsh: 'deepseek-flash', codex: 'mock-codex' };
+  const rotatedCliModels = { dsh: 'deepseek-v4-pro', codex: 'mock-codex-next' };
   const checksFor = (currentStore) => createConnectionChecks({
     store: currentStore, env: cli.env, request: cli.request, expectedDshProfile: cli.expectedDshProfile,
   });
@@ -108,7 +111,19 @@ export async function testConnectionBrowser(dir, options) {
   try {
     browser = await startBrowser(binary, dir);
     const { page, evaluate } = browser;
-    const click = (id) => evaluate('document.getElementById(' + JSON.stringify(id) + ').click()');
+    const click = async (id) => {
+      const point = await evaluate(`(() => {
+        const button = document.getElementById(${JSON.stringify(id)});
+        if (!button || button.disabled || !button.getClientRects().length) return null;
+        button.scrollIntoView({ block: 'center' });
+        const rect = button.getBoundingClientRect();
+        return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+      })()`);
+      assert.ok(point, id + ' is not available');
+      for (const type of ['mousePressed', 'mouseReleased']) {
+        await page('Input.dispatchMouseEvent', { ...point, type, button: 'left', clickCount: 1 });
+      }
+    };
     const fill = (id, value) => evaluate(`(() => {
       const input = document.getElementById(${JSON.stringify(id)});
       input.value = ${JSON.stringify(value)};
@@ -116,6 +131,28 @@ export async function testConnectionBrowser(dir, options) {
     })()`);
     const text = (id) => evaluate('document.getElementById(' + JSON.stringify(id) + ')?.textContent || ""');
     const untilText = (id, contains) => waitFor(async () => (await text(id)).includes(contains), id + ' expected ' + contains);
+    const enterKey = async (key) => {
+      await click('editSecret');
+      await fill('secret', key);
+    };
+    const keyInputEmpty = () => evaluate('document.querySelector("#secret").value === ""');
+    const storedCliKey = (current, engine) => {
+      const item = current.list().connections.find((entry) => entry.engine === engine);
+      const { id, revision, name, model, provider, effort, probeMode } = item;
+      return current.resolveCliProbe({ id, revision, engine, name, model, provider, effort, probeMode }).apiKey;
+    };
+    const dispatchApi = (mission) => exec(process.execPath, [path.join(ROOT_DIR, 'src', 'runner.mjs'),
+      '--engine', 'api', '--connection', 'default', '--data-dir', path.join(dir, 'missions'),
+      '--mission', mission, '--prompt', 'Synthetic AGY dispatch', '--json'], {
+      env: { ...process.env, DSH_BRIDGE_CONNECTIONS_DIR: dirSettings, OPENAI_API_KEY: 'SYNTHETIC_GLOBAL_UNUSED' },
+      windowsHide: true, cwd: dir, timeout: 8000,
+    });
+    const assertCliCall = (engine, key, model) => {
+      const outgoing = cli.calls.at(-1);
+      assert.equal(outgoing.payload.model, model);
+      assert.ok((engine === 'dsh' ? outgoing.key : outgoing.bearer) ===
+        (engine === 'dsh' ? key : 'Bearer ' + key), 'CLI probe used the wrong draft key');
+    };
     const layout = (width, height) => page('Emulation.setDeviceMetricsOverride', {
       width, height, deviceScaleFactor: 1, mobile: width < 600, screenWidth: width, screenHeight: height,
     });
@@ -138,21 +175,44 @@ export async function testConnectionBrowser(dir, options) {
       const options = await evaluate('Array.from(document.querySelectorAll("#models option"), e => e.value)');
       assert.ok(options.includes(cliModels[engine]));
       await fill('model', cliModels[engine]);
+      const before = cli.calls.length;
       if (process.platform === 'win32') {
         await click('cliProbeRoute');
-        await click('editSecret');
-        await fill('secret', cliKeys[engine]);
-      }
-      const before = cli.calls.length;
-      await click('saveUse');
-      await untilText('feedback', 'Default connection updated');
-      assert.equal(cli.calls.length, before);
-      if (process.platform === 'win32') {
+        await enterKey(cliKeys[engine]);
         await click('probe');
         await untilText('result', 'Probe succeeded');
         assert.equal(cli.calls.length, before + 1);
-        assert.equal(engine === 'dsh' ? cli.calls.at(-1).key : cli.calls.at(-1).bearer,
-          engine === 'dsh' ? cliKeys[engine] : 'Bearer ' + cliKeys[engine]);
+        assertCliCall(engine, cliKeys[engine], cliModels[engine]);
+        assert.ok(await keyInputEmpty());
+        assert.ok(!store.list().connections.some((item) => item.engine === engine));
+        assert.equal(await text('credentialStatus'), 'New key pending');
+      }
+      await click('saveUse');
+      await untilText('feedback', 'Default connection updated');
+      assert.ok(await keyInputEmpty());
+      await untilText('result', 'Not tested');
+      if (process.platform === 'win32') {
+        assert.ok(storedCliKey(store, engine) === cliKeys[engine], 'new CLI key not saved');
+        // Change the route and return before saving. The key typed for the
+        // abandoned route cannot be retained or silently replaced with the old one.
+        await enterKey(rotatedCliKeys[engine]);
+        await click('cliProbeRoute');
+        await click('cliProbeRoute');
+        assert.ok(await keyInputEmpty());
+        assert.equal(await evaluate('document.querySelector("#probe").disabled'), true);
+        await click('save');
+        await untilText('feedback', 'Bind a key');
+        await click('discard');
+        await enterKey(rotatedCliKeys[engine]);
+        await fill('model', rotatedCliModels[engine]);
+        await click('probe');
+        await untilText('result', 'Probe succeeded');
+        assertCliCall(engine, rotatedCliKeys[engine], rotatedCliModels[engine]);
+        assert.ok(storedCliKey(store, engine) === cliKeys[engine], 'CLI replacement persisted before save');
+        await click('save');
+        await untilText('feedback', 'Connection saved');
+        assert.ok(storedCliKey(store, engine) === rotatedCliKeys[engine], 'CLI replacement not saved');
+        await untilText('result', 'Not tested');
       }
     }
     await click('apiTab');
@@ -161,31 +221,73 @@ export async function testConnectionBrowser(dir, options) {
     await fill('baseUrl', origin + '/v1/');
     await click('loopback');
     await fill('model', 'manual-model');
-    if (process.platform === 'win32') {
-      await click('editSecret');
-      await fill('secret', secret);
-    } else {
-      await fill('mode', 'anonymous');
-    }
+    if (process.platform === 'win32') await enterKey(secret);
+    else await fill('mode', 'anonymous');
+    await click('modelsBtn');
+    await untilText('result', 'Model list fetched');
+    assert.equal(store.list().defaults.api, undefined);
+    assert.ok(await keyInputEmpty());
+    assert.deepEqual(await evaluate('Array.from(document.querySelectorAll("#models option"), e => e.value)'), ['browser-fixture-model']);
+    await fill('model', 'browser-fixture-model');
+    await untilText('result', 'Not tested');
+    await click('probe');
+    await untilText('result', 'Probe succeeded');
+    assert.ok(!store.list().connections.some((item) => item.engine === 'api'));
     await click('saveUse');
     await untilText('feedback', 'Default connection updated');
     const saved = store.list().connections.find((item) => item.engine === 'api');
-    assert.equal(saved.model, 'manual-model');
-    assert.equal(mock.calls.length, 0);
-    assert.equal(await evaluate('document.querySelector("#secret").value'), '');
+    assert.equal(saved.model, 'browser-fixture-model');
+    assert.ok(await keyInputEmpty());
+    await untilText('result', 'Not tested');
     assert.equal(await evaluate('localStorage.length + sessionStorage.length'), 0);
 
-    await fill('model', 'abandoned-model');
-    await click('discard');
-    assert.equal(await evaluate('document.querySelector("#model").value'), 'manual-model');
-    await click('modelsBtn');
-    await untilText('result', 'Model list fetched');
-    assert.deepEqual(await evaluate('Array.from(document.querySelectorAll("#models option"), e => e.value)'), ['browser-fixture-model']);
-    await fill('model', 'browser-fixture-model');
-    await click('saveUse');
-    await untilText('feedback', 'Default connection updated');
-    await click('probe');
-    await untilText('result', 'Probe succeeded');
+    if (process.platform === 'win32') {
+      const originalTask = await dispatchApi('browser-original-api');
+      assert.equal(JSON.parse(originalTask.stdout).text, 'browser-fixture synthetic output');
+      assert.equal(mock.calls.at(-1).payload.model, 'browser-fixture-model');
+      assert.ok(mock.calls.at(-1).auth === 'Bearer ' + secret, 'original formal API task used a different key');
+      // A failed probe also leaves the draft intact for retry. Neither the
+      // first failure nor the success may publish the new key before saving.
+      await enterKey(rotatedApiKey);
+      await click('probe');
+      await untilText('result', 'Authentication failed');
+      assert.ok(await keyInputEmpty());
+      assert.equal(await text('credentialStatus'), 'New key pending');
+      mock.setSecret(rotatedApiKey);
+      await click('probe');
+      await untilText('result', 'Probe succeeded');
+      assert.ok(mock.calls.at(-1).auth === 'Bearer ' + rotatedApiKey);
+      assert.ok(store.resolve('api', 'default').apiKey === secret, 'API replacement persisted before save');
+      await click('save');
+      await untilText('feedback', 'Connection saved');
+      assert.ok(store.resolve('api', 'default').apiKey === rotatedApiKey, 'API replacement not saved');
+      await untilText('result', 'Not tested');
+      // Clearing an edited key through mode retargeting or expiry cannot
+      // silently fall back to the persisted key. Discard is explicit.
+      await enterKey(secret);
+      await fill('mode', 'anonymous');
+      await fill('mode', 'vault');
+      await click('save');
+      await untilText('feedback', 'Bind a key');
+      await click('discard');
+      await enterKey(secret);
+      await evaluate('globalThis.fixtureOriginalNow = Date.now; Date.now = () => fixtureOriginalNow() + 11*60*1000');
+      try {
+        await click('save');
+        await untilText('feedback', 'Bind a key');
+        assert.ok(await keyInputEmpty());
+      } finally { await evaluate('Date.now = fixtureOriginalNow; delete globalThis.fixtureOriginalNow'); }
+      await click('discard');
+      await enterKey(secret);
+      await click('forgetSecret');
+      const beforeForgotten = mock.calls.length;
+      await click('probe');
+      await untilText('result', 'Bind a key');
+      assert.equal(mock.calls.length, beforeForgotten);
+      assert.ok(await keyInputEmpty());
+      await click('discard');
+      assert.ok(store.resolve('api', 'default').apiKey === rotatedApiKey);
+    }
 
     // Change the provider, address and model while the old endpoint is
     // pending, then release its late response after cancellation.
@@ -195,22 +297,29 @@ export async function testConnectionBrowser(dir, options) {
     await fill('baseUrl', origin + '/hold/v1');
     await click('loopback');
     await fill('model', 'fixture-before');
-    if (process.platform === 'win32') {
-      await click('editSecret');
-      await fill('secret', secret);
-    } else await fill('mode', 'anonymous');
-    await click('save');
-    await untilText('feedback', 'Connection saved');
+    if (process.platform === 'win32') await enterKey(secret);
+    else await fill('mode', 'anonymous');
+    const beforeCancel = mock.calls.length;
+    await click('probe');
+    await waitFor(() => mock.calls.length === beforeCancel + 1, 'draft probe did not connect');
+    await click('cancel');
+    mock.release();
+    await untilText('result', 'Cancelled');
+    assert.ok(await keyInputEmpty());
+    if (process.platform === 'win32') assert.equal(await text('credentialStatus'), 'New key pending');
+
     const beforeLate = mock.calls.length;
     await click('probe');
-    await waitFor(() => mock.calls.length === beforeLate + 1, 'old API draft did not connect');
+    await waitFor(() => mock.calls.length === beforeLate + 1, 'draft did not retry after cancellation');
+    if (process.platform === 'win32') assert.ok(mock.calls.at(-1).auth === 'Bearer ' + secret);
     await fill('provider', 'fictional-after');
     await fill('baseUrl', origin + '/anonymous/v1');
     await fill('model', 'fixture-after');
     mock.release();
     await untilText('result', 'Not tested');
     assert.ok((await text('target')).includes('fixture-after'));
-    await click('discard');
+    assert.ok(await keyInputEmpty());
+    assert.ok(!store.list().connections.some((item) => item.name === 'Fictional pending API'));
     await evaluate('Array.from(document.querySelectorAll("#list button")).find(e => e.textContent.startsWith("Fictional API")).click()');
     await click('probe');
     await untilText('result', 'Probe succeeded');
@@ -238,11 +347,24 @@ export async function testConnectionBrowser(dir, options) {
       for (const key of Object.values(cliKeys)) assert.ok(!(await evaluate('document.documentElement.innerHTML')).includes(key));
       if (shotDir) {
         fs.mkdirSync(shotDir, { recursive: true });
+        await evaluate('window.scrollTo(0, 0)');
         const { data } = await page('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
         fs.writeFileSync(path.join(shotDir, name), Buffer.from(data, 'base64'));
       }
     }
 
+    if (process.platform === 'win32') {
+      await click('apiTab');
+      await enterKey(secret);
+      const history = await page('Page.getNavigationHistory');
+      const entryId = history.entries[history.currentIndex].id;
+      await page('Page.navigate', { url: 'about:blank' });
+      await waitFor(() => evaluate('location.href === "about:blank"'), 'settings page did not close');
+      await page('Page.navigateToHistoryEntry', { entryId });
+      await waitFor(() => evaluate('document.querySelector("#settings")?.hidden && !document.querySelector("#unlock").hidden'),
+        'return to settings restored an unlocked page');
+      assert.ok(await keyInputEmpty());
+    }
     await closeServer(service.server);
     const restarted = createConnectionStore(dirSettings);
     service = await startSettings({ port: 0, store: restarted, checks: checksFor(restarted) });
@@ -250,32 +372,41 @@ export async function testConnectionBrowser(dir, options) {
     assert.equal(await evaluate('document.querySelector("#model").value'), 'browser-fixture-model');
     assert.equal(await evaluate('document.querySelector("#secret").value'), '');
     assert.equal((await settingsClient(service)({ op: 'list' })).body.defaults.api, saved.id);
-    const { stdout, stderr } = await exec(process.execPath, [path.join(ROOT_DIR, 'src', 'runner.mjs'),
-      '--engine', 'api', '--connection', 'default', '--data-dir', path.join(dir, 'missions'),
-      '--mission', 'browser-saved-fixture', '--prompt', 'Synthetic AGY dispatch', '--json'], {
-      env: { ...process.env, DSH_BRIDGE_CONNECTIONS_DIR: dirSettings, OPENAI_API_KEY: 'SYNTHETIC_GLOBAL_UNUSED' },
-      windowsHide: true, cwd: dir, timeout: 8000,
-    });
+    const { stdout, stderr } = await dispatchApi('browser-saved-fixture');
     assert.equal(JSON.parse(stdout).text, 'browser-fixture synthetic output');
     assert.equal(mock.calls.at(-1).payload.model, 'browser-fixture-model');
-    assert.equal(mock.calls.at(-1).auth, process.platform === 'win32' ? 'Bearer ' + secret : undefined);
-    assert.ok(!(stdout + stderr).includes(secret));
+    assert.equal(mock.calls.at(-1).auth, process.platform === 'win32' ? 'Bearer ' + rotatedApiKey : undefined);
+    assert.ok(![secret,rotatedApiKey].some((key) => (stdout + stderr).includes(key)));
     if (process.platform === 'win32') {
       for (const engine of ['dsh', 'codex']) {
         await click(engine + 'Tab');
-        assert.equal(await evaluate('document.querySelector("#model").value'), cliModels[engine]);
-        assert.equal(await evaluate('document.querySelector("#secret").value'), '');
+        assert.equal(await evaluate('document.querySelector("#model").value'), rotatedCliModels[engine]);
+        assert.ok(await keyInputEmpty());
+        assert.ok(storedCliKey(restarted, engine) === rotatedCliKeys[engine]);
+        assert.equal(restarted.resolve(engine, 'default').apiKey, undefined);
+        await waitFor(() => evaluate('!document.querySelector("#probe").disabled'), 'saved CLI probe unavailable');
+        await click('probe');
+        await untilText('result', 'Probe succeeded');
+        assertCliCall(engine, rotatedCliKeys[engine], rotatedCliModels[engine]);
         const { stdout: formalOutput } = await exec(process.execPath, [path.join(ROOT_DIR, 'src', 'runner.mjs'),
           '--engine', engine, '--connection', 'default', '--data-dir', path.join(dir, 'missions'),
           '--mission', 'browser-' + engine, '--prompt', 'Synthetic AGY dispatch', '--json'],
         { env: { ...cli.env, DSH_BRIDGE_CONNECTIONS_DIR: dirSettings }, windowsHide: true, cwd: dir, timeout: 8000 });
         assert.match(JSON.parse(formalOutput).text, /Synthetic (DSH|Codex) task/);
         const launch = JSON.parse(fs.readFileSync(cli.target, 'utf8'));
-        assert.ok(engine === 'dsh' ? launch.patch.includes('model: "' + cliModels[engine] + '"') :
-          launch.args.includes(cliModels[engine]));
+        assert.ok(engine === 'dsh' ? launch.patch.includes('model: "' + rotatedCliModels[engine] + '"') :
+          launch.args.includes(rotatedCliModels[engine]));
+        const output = formalOutput + JSON.stringify(launch);
+        assert.ok(![cliKeys[engine],rotatedCliKeys[engine],secret,rotatedApiKey].some((key) => output.includes(key)));
       }
     }
-    console.log('[PASS] Chromium completed DSH/Codex/API tabs, UI save, abandon, model selection, probe, restart and AGY runner');
+    const rawSettings = fs.readFileSync(path.join(dirSettings, 'settings.json'), 'utf8');
+    for (const key of [secret, rotatedApiKey, ...Object.values(cliKeys), ...Object.values(rotatedCliKeys)]) {
+      assert.ok(!rawSettings.includes(key), 'plaintext fixture key persisted');
+      assert.ok(!(await evaluate('document.documentElement.innerHTML')).includes(key), 'fixture key echoed by settings page');
+    }
+    assert.equal(await evaluate('localStorage.length + sessionStorage.length'), 0);
+    console.log('[PASS] browser API/DSH/Codex draft probe and models before save, rotation, cancel/retarget/expiry, restart and formal tasks');
   } finally {
     await Promise.all([browser?.close(), closeServer(service.server), closeServer(mock.server), closeServer(cli.server)]);
   }

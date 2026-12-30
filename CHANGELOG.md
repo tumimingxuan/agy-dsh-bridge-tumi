@@ -2,6 +2,11 @@
 
 ## 1.2.0
 
+### Draft credentials and Windows test paths
+
+- Probe and model discovery now preserve the pending key for the same draft until save, expiry or deliberate clearing. Failed and cancelled requests leave the draft available to retry. Saving a replacement uses the key that was tested, and late responses cannot mark a different draft as tested.
+- The Codex executable test now checks canonical paths and verifies a disposable NTFS junction against its physical target. The selector keeps its existing path restrictions. See the [draft credential and junction verification](./docs/round4-draft-verification.md).
+
 ### Connections
 
 - Added a bilingual Connections drawer and a protected loopback settings window. The window separates DSH, Codex CLI and API. Add, edit, select and remove saved connections without changing task or permission state.
