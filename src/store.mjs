@@ -93,12 +93,12 @@ export function missionDir(dataDir, missionId) {
   return dir;
 }
 
-export function atomicWriteJson(filePath, obj, { allowInPlaceFallback = true } = {}) {
+export function atomicWriteJson(filePath, obj, { allowInPlaceFallback = true, mode } = {}) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const payload = JSON.stringify(obj, null, 2);
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
-  fs.writeFileSync(tmpPath, payload, 'utf8');
+  fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode });
   let renameError;
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
@@ -248,6 +248,9 @@ export function tryAcquireProcessLock(lockPath) {
         raw = fs.readFileSync(lockPath, 'utf8');
       } catch (err) {
         if (err.code === 'ENOENT') continue;
+        // On Windows, a lock that existed at link() can be delete-pending at
+        // open(). Treat this as contention and leave ownership untouched.
+        if (process.platform === 'win32' && err.code === 'EPERM') return null;
         throw err;
       }
       let pid;
@@ -262,6 +265,7 @@ export function tryAcquireProcessLock(lockPath) {
       try {
         if (fs.readFileSync(lockPath, 'utf8') === raw) fs.unlinkSync(lockPath);
       } catch (err) {
+        if (process.platform === 'win32' && err.code === 'EPERM') return null;
         if (err.code !== 'ENOENT') throw err;
       } finally {
         fs.closeSync(fd);

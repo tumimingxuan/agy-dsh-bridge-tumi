@@ -1,3 +1,4 @@
+import { ConnectionError, createConnectionStore, resolveLegacyApi } from './connections.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,10 +7,10 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   buildCodexSpawnSpec,
+  cliEnvironment,
   detectCodexCli,
   formatCodexRuntimeDiagnostics,
   normalizeCodexEvent,
-  normalizeOpenAiBaseUrl,
   redactSecret,
   runOpenAiApiEngine,
 } from './engines.mjs';
@@ -34,16 +35,16 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
 const DEFAULT_BASE_PATCH = path.join(ROOT_DIR, 'resources', 'web-as-headless-gpt62.patch.yml');
 
-function findNpmDshBinScript(startDir) {
+export function findNpmDshBinScript(startDir, env = process.env) {
   const candidates = [];
   if (startDir) {
     candidates.push(path.join(startDir, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'));
   }
-  if (process.env.APPDATA) {
-    candidates.push(path.join(process.env.APPDATA, 'npm', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'));
+  if (env.APPDATA) {
+    candidates.push(path.join(env.APPDATA, 'npm', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'));
   }
-  if (process.env.NVM_SYMLINK) {
-    candidates.push(path.join(process.env.NVM_SYMLINK, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'));
+  if (env.NVM_SYMLINK) {
+    candidates.push(path.join(env.NVM_SYMLINK, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'));
   }
   return candidates.find((p) => fs.existsSync(p)) || '';
 }
@@ -109,7 +110,7 @@ export function resolveDshRuntime({ env = process.env, extraInstallDirs = [] } =
     const cmd = path.join(dir, 'resources', 'runtime', 'cli', 'bin', 'dsh.cmd');
     if (fs.existsSync(cmd)) return { mode: 'cmd', cmd };
   }
-  const npmBinJs = findNpmDshBinScript('');
+  const npmBinJs = findNpmDshBinScript('', env);
   if (npmBinJs) {
     return { mode: 'node-script', script: npmBinJs };
   }
@@ -140,10 +141,8 @@ function parseArgs(argv) {
     prompt: '',
     promptFile: '',
     systemPrompt: '',
-    codexCmd: '',
+    connection: '',
     baseUrl: '',
-    apiKey: '',
-    apiKeyEnv: '',
     timeoutSec: 300,
     jsonOut: false,
     mockCommand: '',
@@ -175,10 +174,11 @@ function parseArgs(argv) {
     else if (arg === '--prompt') opts.prompt = next();
     else if (arg === '--prompt-file') opts.promptFile = next();
     else if (arg === '--system') opts.systemPrompt = next();
-    else if (arg === '--codex-cmd') opts.codexCmd = next();
+    else if (arg === '--connection') opts.connection = next();
+    else if (arg === '--codex-cmd') { next(); opts.legacyCliPath = true; }
     else if (arg === '--base-url') opts.baseUrl = next();
-    else if (arg === '--api-key') opts.apiKey = next();
-    else if (arg === '--api-key-env') opts.apiKeyEnv = next();
+    else if (arg === '--api-key') { next(); opts.apiKey = true; }
+    else if (arg === '--api-key-env') { next(); opts.apiKeyEnv = true; }
     else if (arg === '--timeout') opts.timeoutSec = Math.max(10, Number(next()) || 300);
     else if (arg === '--json') opts.jsonOut = true;
     else if (arg === '--mock-script') opts.mockCommand = next();
@@ -246,25 +246,35 @@ async function main() {
     process.exit(2);
   }
 
-  const resolvedBaseUrl = normalizeOpenAiBaseUrl(
-    opts.baseUrl || process.env.DSH_API_BASE_URL || process.env.OPENAI_BASE_URL || ''
-  );
-  const resolvedApiKey =
-    opts.apiKey ||
-    (opts.apiKeyEnv ? process.env[opts.apiKeyEnv] || '' : '') ||
-    process.env.DSH_API_KEY ||
-    process.env.OPENAI_API_KEY ||
-    '';
-
+  let selection;
+  let codexPath = '';
+  try {
+    if (opts.legacyCliPath) throw new ConnectionError('CLI_PATH_REQUIRES_LOCAL_SETTINGS');
+    if (opts.apiKey || opts.apiKeyEnv) throw new ConnectionError('MIGRATE_CREDENTIAL');
+    const settings = createConnectionStore();
+    if (opts.connection) {
+      if (!opts.engine || opts.baseUrl || (effectiveEngine === 'api' && opts.provider)) {
+        throw new ConnectionError('CONFLICTING_CONNECTION_OPTIONS');
+      }
+      selection = settings.resolve(effectiveEngine, opts.connection, { model: opts.model, effort: opts.reasoningEffort });
+      opts.provider ||= selection.provider;
+      opts.model = selection.model;
+      opts.reasoningEffort = selection.effort;
+    } else if (effectiveEngine === 'api' && !opts.mockCommand) {
+      selection = resolveLegacyApi(opts);
+    }
+    if (effectiveEngine === 'codex' && !opts.mockCommand) codexPath = settings.codexPath();
+  } catch (error) {
+    console.error(error instanceof ConnectionError ? error.code : 'CONFIG_UNREADABLE');
+    process.exit(2);
+  }
+  const resolvedApiKey = selection?.apiKey || '';
+  const sessionScope = effectiveEngine === 'api' && selection
+    ? [selection.id, selection.revision, selection.baseUrl, selection.model] : '';
   const hasComposite = Boolean(opts.model && opts.model.includes('::'));
   if (effectiveEngine === 'dsh') {
     if (!opts.mockCommand && (!opts.model || (!opts.provider && !hasComposite))) {
       console.error('Error: Must explicitly specify --provider and --model (or --model "provider::model") to avoid falling back to paid/login defaults.');
-      process.exit(2);
-    }
-  } else if (effectiveEngine === 'api') {
-    if (!opts.mockCommand && (!resolvedBaseUrl || !opts.model)) {
-      console.error('Error: API engine requires --base-url (or DSH_API_BASE_URL / OPENAI_BASE_URL) and --model.');
       process.exit(2);
     }
   }
@@ -377,8 +387,8 @@ async function main() {
           '      disabled: false',
           '- id: agent-default-model',
           '  config:',
-          `    provider: "${parsedProvider}"`,
-          `    model: "${parsedModel}"`,
+          `    provider: ${JSON.stringify(parsedProvider)}`,
+          `    model: ${JSON.stringify(parsedModel)}`,
           '',
         ].join('\n');
       }
@@ -388,9 +398,9 @@ async function main() {
         '- id: agent-default-model',
         '  name: "@deepseek-ai/dsh-agent-default-model"',
         '  config:',
-        `    provider: "${parsedProvider}"`,
-        `    model: "${parsedModel}"`,
-        `    reasoningEffort: "${effReasoningEffort || 'high'}"`,
+        `    provider: ${JSON.stringify(parsedProvider)}`,
+        `    model: ${JSON.stringify(parsedModel)}`,
+        `    reasoningEffort: ${JSON.stringify(effReasoningEffort || 'high')}`,
         '',
       ].join('\n');
     }
@@ -762,13 +772,15 @@ async function main() {
       apiAbortController = new AbortController();
       try {
         const apiRes = await runOpenAiApiEngine({
-          baseUrl: resolvedBaseUrl,
+          baseUrl: selection.baseUrl,
           apiKey: resolvedApiKey,
           model: opts.model,
           prompt: opts.prompt,
           systemPrompt: opts.systemPrompt,
           reasoningEffort: effReasoningEffort,
           sessionId: effectiveSessionId,
+          sessionScope,
+          secure: true,
           dataDir,
           signal: apiAbortController.signal,
           onEvent: handleBridgeEvent,
@@ -785,17 +797,14 @@ async function main() {
     if (opts.mockCommand) {
       child = spawn(process.execPath, [path.resolve(opts.mockCommand)], {
         cwd: opts.cwd,
+        env: cliEnvironment(effectiveEngine),
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       });
     } else if (effectiveEngine === 'codex') {
-      const codexEnv = {};
-      for (const [k, v] of Object.entries(process.env)) {
-        if (v === undefined) continue;
-        if (/^(GITHUB_TOKEN|GH_TOKEN|ANTHROPIC_API_KEY|GEMINI_API_KEY)$/i.test(k)) continue;
-        codexEnv[k] = v;
-      }
-      const detected = detectCodexCli({ customPath: opts.codexCmd, env: codexEnv });
+      const codexEnv = cliEnvironment('codex');
+      const detected = detectCodexCli({ customPath: codexPath });
+      if (codexPath && detected.source !== 'custom') throw new ConnectionError('CLI_PATH_UNAVAILABLE');
       const spec = buildCodexSpawnSpec({
         detected,
         permissionMode: opts.permissionMode,
@@ -837,13 +846,7 @@ async function main() {
       cliArgs.push(opts.prompt);
 
       const runtime = resolveDshRuntime();
-      const safeEnv = { ELECTRON_RUN_AS_NODE: '1' };
-      for (const [k, v] of Object.entries(process.env)) {
-        if (v === undefined) continue;
-        if (/^(GITHUB_TOKEN|GH_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|GEMINI_API_KEY)$/i.test(k)) continue;
-        if (!/^DSH_/i.test(k) && /(TOKEN|SECRET|PASSWORD|PRIVATE_KEY)$/i.test(k)) continue;
-        safeEnv[k] = v;
-      }
+      const safeEnv = { ...cliEnvironment('dsh'), ELECTRON_RUN_AS_NODE: '1' };
       if (runtime.mode === 'electron-node') {
         child = spawn(runtime.exe, ['--expose-internals', runtime.cliJs, ...cliArgs], {
           cwd: opts.cwd,
@@ -948,7 +951,11 @@ async function main() {
   };
 
   // A descendant can hold the child's stdio open. Stopping the run must not wait for 'close'.
-  const engineFinished = executeEngine();
+  const engineFinished = executeEngine().catch((error) => {
+    hasUnrecoveredError = true;
+    stderrLines.push(error instanceof ConnectionError ? error.code : 'ENGINE_START_FAILED');
+    return 1;
+  });
   let exitCode = await Promise.race([engineFinished, stopRequested]);
   finalized = true;
   clearTimeout(timeoutTimer);

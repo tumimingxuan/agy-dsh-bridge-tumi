@@ -64,8 +64,7 @@ node "$HOME/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs" \
 # 3) 通用 OpenAI 兼容 API 引擎（DeepSeek / OpenRouter / Ollama / LM Studio）
 node "$HOME/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs" \
   --engine api --mission "$MISSION_ID" --worker writer \
-  --base-url "https://api.deepseek.com/v1" --api-key-env DEEPSEEK_API_KEY \
-  --model deepseek-chat --prompt "总结本次发布变更" --json
+  --connection default --prompt "总结本次发布变更" --json
 ```
 
 ### 2. 克隆到 Antigravity 插件目录
@@ -74,7 +73,7 @@ node "$HOME/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs" \
 ```bash
 git clone https://github.com/tumimingxuan/agy-dsh-bridge-tumi.git ~/.gemini/config/plugins/agy-dsh-bridge-tumi
 cd ~/.gemini/config/plugins/agy-dsh-bridge-tumi
-npm install
+npm ci
 npm run build:ui
 ```
 
@@ -82,7 +81,7 @@ npm run build:ui
 ```powershell
 git clone https://github.com/tumimingxuan/agy-dsh-bridge-tumi.git "$HOME\.gemini\config\plugins\agy-dsh-bridge-tumi"
 Set-Location "$HOME\.gemini\config\plugins\agy-dsh-bridge-tumi"
-npm install
+npm ci
 npm run build:ui
 ```
 
@@ -91,6 +90,26 @@ npm run build:ui
 安装完成后 Antigravity 会自动发现该插件（无需手改 `config.json`）。点击右侧边栏 `+` 菜单选择 **「DSH 协同面板」**，或在左侧导航栏打开即可使用。
 
 > **关于模型头像的说明**：内置的 10 款模型像素头像（含 MiniMax、混元、Claude、ChatGPT 等）仅用于本地 DSH 已配置模型的可视化展示，不包含任何第三方平台 API 密钥或托管计费服务。
+
+### 连接设置
+
+1. 安装并构建后，在插件目录的交互式终端运行 `npm run connections`。设置期间保持终端打开。
+2. 在看板顶栏打开 **连接设置**，选择页签并点击 **打开本机设置**。宿主限制链接时，可在本机浏览器打开 `http://127.0.0.1:47841/` 并输入终端显示的会话码。关闭看板抽屉会回到原任务及对话。设置结束后在终端按 **Ctrl+C**。
+3. DSH 使用明确的服务商与模型 ID，插件路由填 DSH 实际配置的服务商 ID。Codex 可跟随自身模型配置，或设置模型和推理强度。用 **重新检测** 查询安装和版本。本机扫描不会检查已保存认证信息，Codex 页会将登录状态显示为未知。可在交互式终端运行 `npm run connections -- --select-codex` 选择可信的本机二进制文件。Codex 页可恢复自动发现。
+4. API 页可选预设或自填服务商和地址，点击 **拉取模型列表** 或手填模型。**仅保存** 更新连接，**保存并选用** 或 **设为默认** 更新对应引擎的默认项。AGY 每次派单显式传入连接 ID 或 `--connection default`，删除默认连接后默认项置空。
+5. **测试当前配置** 只向页面显示的目标主动发送一次固定短提示，可能产生费用。请求有约 20 秒时限、输出上限，可取消，且与任务、额度统计和历史隔离。取消确认的是本机请求中止，服务商可能已接收或计费。安装检查和拉取列表只验证各自步骤。CLI 测通需勾选 **使用单独绑定的官方 API 密钥测通**，明确选择模型，并在本机安全窗保存本连接的专用密钥。DSH `0.4.0-rc.2` 支持已复核的 `deepseek-official` headless 组合与 `deepseek-flash`、`deepseek-v4-pro`。Codex CLI `0.180.0` 可选择内置目录中的模型，经 OpenAI Responses 测通。实际点击前会显示目标和费用提示。遇到版本未复核、DSH 配置组合不同或插件路由、Codex 托管策略或策略未知、本机账号登录等情形，页面保留本地检查并说明原因。更换受支持的安装后可重新检测。
+
+CLI 使用私有临时工作区和用户目录。单次本机桥从固定短提示和模型 ID 构造供应商请求，只接受短纯文本回复。子进程只收到一次性的本机票据，后端才把独立绑定的专用密钥发送给官方地址。服务商回复与 CLI 完成事件同时满足才显示成功。该结果对应专用直连路径。ChatGPT、Desktop 和插件登录仍各自管理，AGY 正式派单继续使用现有 CLI 授权和权限策略。
+
+认证 API 密钥只在受保护的本机窗口录入。Windows 当前用户 DPAPI 加密保存，按连接 ID、服务商和规范化地址绑定。配置目录为 Windows 的 `%LOCALAPPDATA%/agy-dsh-bridge/connections`，其他系统为 `$XDG_CONFIG_HOME` 或 `~/.config` 下的同名目录。会话码保留在终端和页面内存，保存后页面只显示密钥是否已配置。DPAPI 不可用时认证保存会报错，本机匿名模式仍可用。迁移到其他系统用户或机器时可能需要重新录入密钥。
+
+改服务商或地址须重新绑定。远端仅用 HTTPS，HTTP 须明确选择回环地址。地址禁止嵌入凭据、查询参数或片段。服务端跳转会被拒绝，匿名回环不附授权头。设置通道校验 Host、浏览器 Origin 和本机终端发放的会话码，常规 MCP 工具没有配置写入和探测能力。请妥善保管设置终端和会话码。
+
+草稿的新密钥只在受保护的本机设置页内存中保留，最长十分钟。可以先测通或拉取列表，再选模型并点 **仅保存** 或 **保存并选用**。测通、取消或请求失败后，同一绑定可继续使用草稿密钥，输入框不会回显。切换连接或绑定、放弃、忘记、保存成功或离开页面都会清除草稿密钥。已编辑的密钥被清除后，可重新录入，或明确放弃修改以恢复已保存的密钥。参见[草稿凭据复验记录](./docs/round4-draft-verification.md)。
+
+**从 1.1.x 迁移 API 派单。** 在本机设置窗新建 API 连接并重新录入密钥，然后让 AGY 使用 `--engine api --connection <id>` 或 `--engine api --connection default`。旧版 `--api-key`、`--api-key-env` 和隐式地址、密钥环境变量已停用。匿名回环仍可显式使用 `--base-url` 和 `--model`。新 API 历史按连接版本、地址和模型隔离，旧任务记录仍可查看。旧的 CLI 条目继续可用于派单，如需测通则独立启用专用直连。原 `--codex-cmd` 由交互式本机路径选择替代。DSH 和 Codex 既有的显式模型参数及默认只读权限仍可用。
+
+复跑命令、截图和未测边界见[第四轮复核记录](./docs/round4-cli-verification.md)。
 
 ### 3. 可选环境变量
 

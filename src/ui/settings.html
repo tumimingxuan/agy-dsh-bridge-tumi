@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>连接设置 · DSH Bridge</title>
+  <link rel="stylesheet" href="/settings.css">
+  <script type="module" src="/settings.js"></script>
+</head>
+<body>
+  <main class="console">
+    <header class="heading">
+      <div><p class="brand">DSH Bridge</p><h1 data-text="title">连接设置</h1></div>
+      <button id="language" type="button">EN</button>
+    </header>
+    <section id="unlock" class="card">
+      <form id="unlockForm">
+        <label><span data-text="access">本机设置会话码</span>
+          <input id="access" name="session-code" type="password" autocomplete="off" required>
+        </label>
+        <p class="hint" data-text="accessHint"></p>
+        <button class="primary" data-text="unlock" type="submit">解锁</button>
+      </form>
+      <p id="unlockStatus" role="status"></p>
+    </section>
+    <section id="settings" hidden>
+      <nav id="tabs" role="tablist" aria-label="Connections">
+        <button id="dshTab" type="button" role="tab" aria-controls="editor" data-tab="dsh">DSH</button>
+        <button id="codexTab" type="button" role="tab" aria-controls="editor" data-tab="codex">Codex CLI</button>
+        <button id="apiTab" type="button" role="tab" aria-controls="editor" data-tab="api">API</button>
+      </nav>
+      <div id="editor" role="tabpanel" tabindex="0">
+        <section class="card health">
+          <div><h2 data-text="check"></h2><p id="healthText"></p><p id="pathHint" class="hint" hidden></p></div>
+          <div class="actions">
+            <button id="inspect" type="button" data-text="rescan"></button>
+            <button id="restore" type="button" data-text="restore" hidden></button>
+          </div>
+        </section>
+        <div class="workspace">
+          <aside class="card list">
+            <h2 data-text="saved"></h2>
+            <div id="list" class="saved"></div>
+            <button id="new" type="button" data-text="new"></button>
+          </aside>
+          <section class="card draft">
+            <form id="edit" autocomplete="off">
+              <h2 id="editHeading"></h2>
+              <div class="fields">
+                <label><span data-text="name"></span><input id="name" maxlength="80" required></label>
+                <label id="providerRow"><span data-text="provider"></span>
+                  <input id="provider" maxlength="160" list="providers">
+                  <datalist id="providers"></datalist>
+                </label>
+                <div id="apiFields" class="fields wide">
+                  <label><span data-text="presets"></span><select id="preset"></select></label>
+                  <label><span data-text="protocol"></span><input value="Chat Completions" readonly></label>
+                  <label class="wide"><span data-text="address"></span><input id="baseUrl" maxlength="400" inputmode="url"></label>
+                  <label class="check wide"><input id="loopback" type="checkbox"><span data-text="loopback"></span></label>
+                  <label><span data-text="credential"></span><select id="mode">
+                    <option value="vault" data-text="vault"></option><option value="anonymous" data-text="anonymous"></option>
+                  </select></label>
+                </div>
+                <label id="cliProbeRouteRow" class="check wide" hidden>
+                  <input id="cliProbeRoute" type="checkbox"><span data-text="cliProbeRoute"></span>
+                </label>
+                <p id="cliProbeAddress" class="hint wide" hidden></p>
+                <div class="wide" id="credentialState"><span data-text="credentialStatus"></span><p id="credentialStatus" class="value"></p></div>
+                <div class="wide" id="credentialControls">
+                  <button type="button" id="editSecret" data-text="editSecret"></button>
+                  <button type="button" id="forgetSecret" data-text="forgetSecret" hidden></button>
+                  <label id="secretRow" hidden><span>API Key</span>
+                    <input id="secret" name="bridge-api-secret" type="password" autocomplete="new-password" maxlength="2048" spellcheck="false">
+                  </label>
+                </div>
+                <label><span data-text="model"></span><input id="model" list="models" maxlength="160"><datalist id="models"></datalist></label>
+                <label><span data-text="effort"></span><select id="effort">
+                  <option value="" data-text="inherit"></option><option>none</option><option>minimal</option>
+                  <option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option>
+                </select></label>
+              </div>
+              <p id="command" class="hint"></p>
+              <div class="actions">
+                <button id="save" type="submit" class="primary" data-text="save"></button>
+                <button id="saveUse" type="submit" data-text="saveUse"></button>
+                <button id="use" type="button" data-text="makeDefault"></button>
+                <button id="discard" type="button" data-text="discard"></button>
+                <button id="delete" type="button" class="danger" data-text="remove"></button>
+              </div>
+            </form>
+            <p id="feedback" role="status"></p>
+          </section>
+        </div>
+        <section class="card probe">
+          <h2 data-text="test"></h2>
+          <p id="target" class="value"></p>
+          <p id="probeHint" class="hint"></p>
+          <div class="actions">
+            <button id="modelsBtn" type="button" data-text="models"></button>
+            <button id="probe" type="button" data-text="probe"></button>
+            <button id="cancel" type="button" data-text="cancel" disabled></button>
+          </div>
+          <p id="result" role="status"></p>
+        </section>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

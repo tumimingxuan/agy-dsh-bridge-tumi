@@ -1,6 +1,21 @@
 # Changelog
 
-## Unreleased
+## 1.2.0
+
+### Draft credentials and Windows test paths
+
+- Probe and model discovery now preserve the pending key for the same draft until save, expiry or deliberate clearing. Failed and cancelled requests leave the draft available to retry. Saving a replacement uses the key that was tested, and late responses cannot mark a different draft as tested.
+- The Codex executable test now checks canonical paths and verifies a disposable NTFS junction against its physical target. The selector keeps its existing path restrictions. See the [draft credential and junction verification](./docs/round4-draft-verification.md).
+
+### Connections
+
+- Added a bilingual Connections drawer and a protected loopback settings window. The window separates DSH, Codex CLI and API. Add, edit, select and remove saved connections without changing task or permission state.
+- DSH and Codex local scans report installation and version where available. Codex supports a trusted interactive path selector and autodetection reset. Reviewed direct routes have a separate one-click CLI probe. DSH `0.4.0-rc.2` uses the reviewed headless bundle and the direct DeepSeek Messages API. Codex CLI `0.180.0` uses an ephemeral scratch session and the OpenAI Responses API. The local relay blocks tool instructions and history from the external probe and accepts one request. Ordinary CLI account sign-ins, DSH plugin routes, and unverified installations keep local checks.
+- The CLI settings show model choices from the DSH direct catalog and the locally bundled Codex catalog. Dedicated probe credentials are bound separately from API and task credentials.
+- API settings support presets, a manual model ID, on-demand model listing, one-shot API probes and explicit selection at dispatch. Probe results are scoped to the request and draft, with cancellation, a 20-second deadline, output limits and sanitized errors.
+- Windows CurrentUser DPAPI protects API keys bound to a connection, a provider and an endpoint. Host/origin/session checks gate the loopback settings channel. Explicit anonymous loopback omits authorization, remote endpoints require HTTPS, and redirects are rejected.
+- To migrate legacy authenticated API calls, add a connection in the local window and replace `--api-key` / `--api-key-env` with `--connection`. Implicit global keys and addresses are retired. Legacy explicit anonymous loopback remains supported. API history follows the selected connection revision and model.
+- Added isolated, selectable selftest suites with strict results by default, explicit restricted mode and Windows fault injection. The suite reports remaining checks after failures. See the [CLI probe follow-up](./docs/round4-cli-verification.md) and the [round-four verification record](./docs/round4-verification.md) for reruns and screenshots.
 
 ### Windows cancellation and clean builds
 

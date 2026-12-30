@@ -5,7 +5,7 @@ import {
 } from '@modelcontextprotocol/ext-apps/app-with-deps';
 import { readCleanupEvidence } from '../cleanup-evidence.mjs';
 
-const app = new App({ name: 'DSH Bridge Monitor', version: '1.1.1' }, {});
+const app = new App({ name: 'DSH Bridge Monitor', version: '1.2.0' }, {});
 
 const LANG_STORAGE_KEY = 'dsh_bridge_lang_v1';
 const PIN_MISSION_STORAGE_KEY = 'dsh_bridge_pin_mission_v1';
@@ -602,6 +602,7 @@ function applyStaticI18n() {
   const L = dict();
   document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
   document.title = L.appTitle;
+  renderConnectionShortcut();
   if (el.langToggleBtn) {
     el.langToggleBtn.textContent = L.langSwitchText;
     el.langToggleBtn.title = L.langSwitchTitle;
@@ -1864,10 +1865,12 @@ function openSplitForRun(runId) {
 }
 
 async function refreshMissionList() {
+  if (connectionsDialog?.open) return;
   const res = await app.callServerTool({
     name: 'bridge_list_missions',
     arguments: {},
   });
+  if (connectionsDialog?.open) return;
   const sc = res?.structuredContent;
   if (sc && Array.isArray(sc.missions)) {
     state.missions = sc.missions;
@@ -2090,8 +2093,82 @@ async function handleSendFollowup() {
   }
 }
 
+const connectionsDialog = document.getElementById('connectionsDialog');
+const connectionsBtn = document.getElementById('connectionsBtn');
+const connectionTabIds = ['connectDsh', 'connectCodex', 'connectApi'];
+let connectionTab = 0;
+
+function renderConnectionShortcut() {
+  if (!connectionsDialog) return;
+  const en = state.lang === 'en';
+  const title = en ? 'Connections' : '连接设置';
+  connectionsBtn.textContent = title;
+  document.getElementById('connectionsTitle').textContent = title;
+  document.getElementById('connectionsClose').textContent = en ? 'Close' : '关闭';
+  const summaries = en ? [
+    'Check DSH installation and set an explicit provider and model.',
+    'Check Codex CLI installation and choose a model or follow the CLI configuration.',
+    'Manage API connections, model lists and one-time probes.',
+  ] : [
+    '检查 DSH 安装，设置明确的服务商与模型。',
+    '检查 Codex CLI 安装，指定模型或跟随 CLI 配置。',
+    '管理 API 连接、模型列表和一次性测通。',
+  ];
+  const panel = document.getElementById('connectionsIntro');
+  panel.setAttribute('aria-labelledby', connectionTabIds[connectionTab]);
+  document.getElementById('connectionsSummary').textContent = summaries[connectionTab];
+  document.getElementById('connectionsInstructions').textContent = en
+    ? 'Start the protected settings window from your local terminal, then use the session code shown there.'
+    : '在本机终端启动受保护的设置窗，再输入终端显示的会话码。';
+  document.getElementById('connectionsOpen').textContent = en ? 'Open local settings' : '打开本机设置';
+  document.getElementById('connectionsAddress').textContent = 'http://127.0.0.1:47841/';
+  connectionTabIds.forEach((id, index) => {
+    const tab = document.getElementById(id);
+    tab.setAttribute('aria-selected', String(index === connectionTab));
+    tab.tabIndex = index === connectionTab ? 0 : -1;
+  });
+}
+
+function bindConnectionShortcut() {
+  if (!connectionsDialog) return;
+  connectionsBtn.addEventListener('click', () => {
+    document.getElementById('connectionsFeedback').textContent = '';
+    connectionsBtn.focus({ preventScroll: true });
+    connectionsDialog.showModal();
+  });
+  document.getElementById('connectionsClose').addEventListener('click', () => connectionsDialog.close());
+  connectionsDialog.addEventListener('close', () => connectionsBtn.focus({ preventScroll: true }));
+  const tabs = document.getElementById('connectionsTabs');
+  tabs.addEventListener('click', (event) => {
+    const index = connectionTabIds.indexOf(event.target.id);
+    if (index < 0) return;
+    connectionTab = index;
+    renderConnectionShortcut();
+  });
+  tabs.addEventListener('keydown', (event) => {
+    const next = { Home: 0, End: 2, ArrowLeft: (connectionTab + 2) % 3, ArrowRight: (connectionTab + 1) % 3 }[event.key];
+    if (!Number.isInteger(next)) return;
+    event.preventDefault();
+    connectionTab = next;
+    renderConnectionShortcut();
+    document.getElementById(connectionTabIds[next]).focus();
+  });
+  document.getElementById('connectionsOpen').addEventListener('click', async () => {
+    const engine = document.getElementById(connectionTabIds[connectionTab]).dataset.engine;
+    try {
+      const reply = await app.openLink({ url: 'http://127.0.0.1:47841/#' + engine + '-' + state.lang });
+      if (reply?.isError) throw new Error();
+    } catch {
+      document.getElementById('connectionsFeedback').textContent = state.lang === 'en'
+        ? 'Open the address above in your local browser.' : '请在本机浏览器打开上面的地址。';
+    }
+  });
+}
+
+
 function bindEvents() {
   applyStaticI18n();
+  bindConnectionShortcut();
   if (el.langToggleBtn) {
     el.langToggleBtn.addEventListener('click', () => {
       state.lang = state.lang === 'zh' ? 'en' : 'zh';
