@@ -303,6 +303,7 @@ export async function makeCliFixtures(dir) {
   const dshCmd = path.join(dshRoot, 'dsh.cmd');
   const codexCmd = path.join(codexRoot, 'codex.cmd');
   const target = path.join(dir, 'mock-cli-output');
+  const loginFailure = path.join(dir, 'fixture-login-failure');
   const dshMain = path.join(dshRoot, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js');
   const codexMain = path.join(codexRoot, 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
   const testHome = path.join(dir, 'synthetic-home');
@@ -349,6 +350,10 @@ export async function makeCliFixtures(dir) {
       respond(dsh ? 'Synthetic DSH task' : 'Synthetic Codex task');
       if (!dsh) process.stdin.resume();
       return;
+    }
+    if (fs.existsSync(${JSON.stringify(loginFailure)})) {
+      console.error('account_sign_in_required SYNTHETIC_UNBOUND_KEY_309');
+      process.exit(1);
     }
     const run = async () => {
       const chunks = [];
@@ -410,7 +415,7 @@ export async function makeCliFixtures(dir) {
     assert.ok(['api.deepseek.com', 'api.openai.com'].includes(target.hostname));
     return fetch(origin + target.pathname, options);
   };
-  return { dshCmd, codexCmd, dshMain, codexMain, env, target, priorHistory, testHome, server, calls, request,
+  return { dshCmd, codexCmd, dshMain, codexMain, env, target, loginFailure, priorHistory, testHome, server, calls, request,
     release: () => unblock?.(), setBehavior: (value) => { behavior = value; },
     expectedDshProfile: profileDigest(fakeProfile) };
 }
@@ -460,6 +465,14 @@ export async function testCliConnections(dir) {
       } : { model, input: PROBE_PROMPT, store: false, max_output_tokens: 128, tools: [], tool_choice: 'none' });
       assertNoSecrets(core);
       assert.ok(!fs.existsSync(path.join(dir, 'missions-data')) || !dsh);
+      fs.writeFileSync(mock.loginFailure, 'synthetic only');
+      const beforeLoginError = mock.calls.length;
+      try {
+        const rejectedLogin = await post({ op: 'probe', id: randomUUID(), draft: bound });
+        assert.equal(rejectedLogin.body.code, 'NOT_LOGGED_IN');
+        assertNoSecrets(rejectedLogin);
+        assert.equal(mock.calls.length, beforeLoginError);
+      } finally { fs.unlinkSync(mock.loginFailure); }
 
       for (const [mode, code] of [['401', 'AUTH_FAILED'], ['404', 'MODEL_NOT_FOUND'], ['429', 'RATE_LIMITED'],
         ['echo', 'PROTOCOL_ERROR'], ['empty', 'EMPTY_REPLY']]) {
@@ -500,8 +513,10 @@ export async function testCliConnections(dir) {
       if (dsh) {
         assert.match(patch, /provider: "deepseek-official"/);
         assert.match(patch, /model: "deepseek-v4-pro"/);
+        assert.match(patch, /reasoningEffort: "high"/);
       } else {
         assert.ok(args.includes('mock-codex-next'));
+        assert.ok(args.includes('high'));
       }
       assert.ok(args.includes('read-only'));
       await assert.rejects(formal(dir, dsh ? 'codex' : 'dsh', saved.id, [], env),

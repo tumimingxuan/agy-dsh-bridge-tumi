@@ -225,6 +225,7 @@ export function createConnectionChecks({ store, timeout = 20_000, env = process.
       if (abort.signal.aborted) {
         code = abort.signal.reason.code;
         if (connection.engine === 'api') cleanup = { status: 'confirmed', reason: 'local_request_aborted' };
+        else cleanup ||= { status: 'unknown', reason: 'tree_stop_unavailable' };
       } else if (!store.isCurrent(input.id, input.revision)) {
         code = 'STALE_CONFIG';
       }
