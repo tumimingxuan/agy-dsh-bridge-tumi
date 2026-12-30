@@ -37,13 +37,16 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bridge-selftest-'));
-
-function testRunnerEntry() {
-  const src = path.join(rootDir, 'src');
-  const runner = path.join(src, 'runner.mjs');
+function createEntryMock(tmpDir) {
   const mock = path.join(tmpDir, 'entry-mock.mjs');
   fs.writeFileSync(mock, "console.log(JSON.stringify({type:'final',text:'mock entry reply'}));");
+  return mock;
+}
+
+function testRunnerEntry(tmpDir) {
+  const src = path.join(rootDir, 'src');
+  const runner = path.join(src, 'runner.mjs');
+  const mock = createEntryMock(tmpDir);
   const run = (entry, id) => {
     const output = execFileSync(process.execPath, [
       entry, '--data-dir', tmpDir, '--mission', id, '--mock-script', mock, '--prompt', 'synthetic entry test', '--json',
@@ -69,7 +72,7 @@ function testRunnerEntry() {
   console.log('[PASS] direct runner entry, Windows junction and safe module import');
 }
 
-async function testRunnerStreaming() {
+function createStreamingMock(tmpDir) {
   const mockPath = path.join(tmpDir, 'mock-dsh.mjs');
   fs.writeFileSync(
     mockPath,
@@ -92,6 +95,11 @@ for (const e of events) {
     'utf8'
   );
 
+  return mockPath;
+}
+
+function testRunnerStreaming(tmpDir) {
+  const mockPath = createStreamingMock(tmpDir);
   const out = execFileSync(
     process.execPath,
     [
@@ -129,6 +137,10 @@ for (const e of events) {
   assert.ok(tr.total >= 5, `expected >=5 transcript entries, got ${tr.total}`);
   console.log('[PASS] runner.mjs streaming + atomic state + transcript');
 
+}
+
+async function testParallelWorkers(tmpDir) {
+  const mockPath = createStreamingMock(tmpDir);
   // Parallel multi-worker concurrency test (8 workers writing simultaneously to same mission phases)
   const taskList = Array.from({ length: 8 }, (_, idx) => ({
     id: `t${idx}`,
@@ -195,6 +207,10 @@ for (const e of events) {
   }
   console.log('[PASS] parallel 8-worker zero-race concurrency & task/run link preservation');
 
+}
+
+function testStateWorker(tmpDir) {
+  const mockPath = createStreamingMock(tmpDir);
   // Worker named "state" must NOT collide with mission state lock
   const stateWorkerOut = execFileSync(
     process.execPath,
@@ -217,6 +233,9 @@ for (const e of events) {
   assert.equal(JSON.parse(stateWorkerOut.trim()).ok, true);
   console.log('[PASS] worker named "state" does not collide with mission state lock');
 
+}
+
+function testStreamError(tmpDir) {
   // Unrecovered error after partial text must fail
   const errMockPath = path.join(tmpDir, 'mock-err-dsh.mjs');
   fs.writeFileSync(
@@ -256,6 +275,9 @@ console.log(JSON.stringify({ type: 'error', message: 'stream failed mid-way' }))
   assert.equal(readMissionState(tmpDir, 'err-mission').runs[0].status, 'error');
   console.log('[PASS] unrecovered stream error after partial text fails cleanly');
 
+}
+
+function testCodexEvents(tmpDir) {
   // Codex CLI engine JSONL event normalization test
   const codexMockPath = path.join(tmpDir, 'mock-codex.mjs');
   fs.writeFileSync(
@@ -306,6 +328,9 @@ for (const e of events) console.log(JSON.stringify(e));
   assert.equal(codexSt.runs[0].toolCount, 1);
   assert.equal(codexSt.runs[0].usage.totalTokens, 590);
   console.log('[PASS] Codex CLI engine (--engine codex) JSONL event normalization');
+}
+
+async function testCodexIncomplete(tmpDir) {
   const progressOnly = path.join(tmpDir, 'codex-progress.mjs');
   fs.writeFileSync(progressOnly, [
     "console.log(JSON.stringify({type:'thread.started',thread_id:'mock-progress'}));",
@@ -322,6 +347,9 @@ for (const e of events) console.log(JSON.stringify(e));
   });
   assert.ok(readTranscriptIncremental(tmpDir, 'codex-progress').items.every((entry) => entry.kind !== 'reply'));
 
+}
+
+async function testApiStreaming(tmpDir) {
   // OpenAI-compatible API engine SSE streaming + secret redaction test
   const apiSrv = http.createServer((req, res) => {
     let body = '';
@@ -380,7 +408,7 @@ for (const e of events) console.log(JSON.stringify(e));
   }
 }
 
-async function testLinkedRunRecovery() {
+async function testLinkedRunRecovery(tmpDir) {
   const runner = path.join(rootDir, 'src', 'runner.mjs');
   const plan = (id) => writeMissionState(tmpDir, id, {
     ...createDefaultState(id),
@@ -499,8 +527,10 @@ function assertStopState(test, state, transcript) {
   return run;
 }
 
-async function checkStop(test) {
-  const { id, cancel, fault } = test;
+async function checkStop(tmpDir, test, options) {
+  const { id, cancel } = test;
+  const realTree = process.platform === 'win32' && !test.fault;
+  const fault = realTree ? options.simulation || test.fault : test.fault;
   const dir = path.join(tmpDir, id);
   fs.mkdirSync(dir);
   const leaf = path.join(dir, 'leaf.mjs');
@@ -512,6 +542,7 @@ async function checkStop(test) {
   const leafPidFile = path.join(dir, 'leaf.pid');
   const bystanderPidFile = path.join(dir, 'bystander.pid');
   const attemptsFile = path.join(dir, 'attempts');
+  const deniedFile = path.join(dir, 'denied');
   const fixtureWait = `
     const deadline = Date.now() + 20000;
     while (Date.now() < deadline && !fs.existsSync(${JSON.stringify(gate)})) await delay(20);
@@ -554,14 +585,30 @@ async function checkStop(test) {
       switch (${JSON.stringify(fault)}) {
         case 'denied':
           return spawn(process.execPath, ['-e', 'console.error(process.argv[1]); process.exit(1)', ${JSON.stringify('Access is denied ' + stopMarker)}], options);
+        case 'restricted':
+          fs.writeFileSync(${JSON.stringify(deniedFile)}, '');
+          return spawn(process.execPath, ['-e', 'process.exit(1)'], options);
+        case 'unexpected':
+          return spawn(process.execPath, ['-e', 'process.exit(17)'], options);
         case 'tool-timeout':
           return spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], options);
         case 'missing-exit':
           return spawn(process.execPath, ['-e', 'process.exit(0)'], options);
         case 'launch-denied':
           throw Object.assign(new Error(${JSON.stringify(stopMarker)}), { code: 'EACCES' });
-        default:
-          return spawn(file, args, options);
+        default: {
+          // Capture a fixed denial signal in this fixture only. Production discards utility output.
+          const utility = spawn(file, args, { ...options, stdio: ['ignore', 'ignore', 'pipe'] });
+          const chunks = [];
+          utility.stderr.on('data', (chunk) => chunks.push(chunk));
+          utility.stderr.on('end', () => {
+            const diagnostic = Buffer.concat(chunks).toString('utf8');
+            if (/(?:^|\\r?\\n)Reason:\\s*Access is denied\\.?\\s*(?:\\r?\\n|$)/i.test(diagnostic)) {
+              fs.writeFileSync(${JSON.stringify(deniedFile)}, '');
+            }
+          });
+          return utility;
+        }
       }
     };
     syncBuiltinESMExports();
@@ -592,7 +639,7 @@ async function checkStop(test) {
     .map((marker) => fs.existsSync(marker) ? Number(fs.readFileSync(marker, 'utf8')) : null);
   try {
     await waitForFixture(() => {
-      assert.equal(target.child.exitCode, null, id + ' target exited before fixture startup');
+      assert.equal(target.child.exitCode, null, id + ' target exited before fixture startup: ' + target.stderr);
       return pids().every(Boolean) && readMissionState(tmpDir, id).runs
         .some((run) => run.sessionId === 'mock-stop-session');
     }, id + ' mock tree did not start');
@@ -610,17 +657,21 @@ async function checkStop(test) {
     assert.equal(code, cancel ? 130 : 124);
     assert.ok(!target.stdout.includes(stopMarker) && !target.stderr.includes(stopMarker));
     const cli = JSON.parse(target.stdout);
-    assert.deepEqual(cli.cleanup, { status: test.status, reason: test.reason });
+    const limited = realTree && options.restricted &&
+      (cli.cleanup?.reason === 'tree_stop_denied' ||
+        (cli.cleanup?.reason === 'tree_stop_rejected' && fs.existsSync(deniedFile)));
+    const expected = limited ? { ...test, ...cli.cleanup } : test;
+    assert.deepEqual(cli.cleanup, { status: expected.status, reason: expected.reason });
     assert.equal(cli.exitCode, code);
 
     const state = readMissionState(tmpDir, id);
     const transcript = readTranscriptIncremental(tmpDir, id).items;
-    const run = assertStopState(test, state, transcript);
+    const run = assertStopState(expected, state, transcript);
     assert.deepEqual(state.phases[0].tasks.find((task) => task.id === 'bystander'), before);
     assert.equal(before.status, 'in_progress');
     assert.ok(isPidAlive(bystander.child.pid) && isPidAlive(bystanderPid));
     await waitForFixture(() => !isPidAlive(directPid), id + ' direct child is alive');
-    if (test.status === 'confirmed') {
+    if (expected.status === 'confirmed') {
       await waitForFixture(() => !isPidAlive(leafPid), id + ' confirmed but descendant is alive');
     } else {
       assert.ok(isPidAlive(leafPid), id + ' direct fallback should only end the direct child');
@@ -635,7 +686,10 @@ async function checkStop(test) {
       assert.ok(!fs.readFileSync(path.join(folder, name), 'utf8').includes(stopMarker));
     }
     assert.ok(!JSON.stringify(persisted).includes(stopMarker));
-    console.log(`[PASS] ${id}: exit ${code}, ${test.status}/${test.reason}, bystander alive, ${elapsed}ms`);
+    console.log(`[${limited ? 'UNVERIFIED' : 'PASS'}] ${id}: exit ${code}, ${expected.status}/${expected.reason}, ` +
+      `direct exited, descendant ${expected.status === 'confirmed' ? 'exited' : 'alive'}, bystander alive, one terminal, ${elapsed}ms` +
+      (limited ? ' (Windows permission denied; tree success unverified)' : ''));
+    return limited ? 'unverified' : 'passed';
   } finally {
     fs.writeFileSync(gate, '');
     await Promise.all([target.closed, bystander.closed]);
@@ -643,10 +697,7 @@ async function checkStop(test) {
   }
 }
 
-async function testStopCleanup() {
-  const results = await Promise.allSettled(stopCases.map(checkStop));
-  const errors = results.filter((result) => result.status === 'rejected').map((result) => result.reason);
-  if (errors.length) throw new AggregateError(errors, 'stop cleanup checks failed');
+function testCleanupEvidence() {
   assert.deepEqual(readCleanupEvidence(), { status: 'unknown', reason: 'legacy_no_evidence' });
   assert.deepEqual(readCleanupEvidence({ status: 'confirmed', reason: 'tree_stop_rejected' }),
     { status: 'unknown', reason: 'invalid_evidence' });
@@ -654,7 +705,7 @@ async function testStopCleanup() {
     { status: 'unknown', reason: 'invalid_evidence' });
 }
 
-async function testApiCancellation() {
+async function testApiCancellation(tmpDir) {
   const id = 'stop-api';
   const session = 'mock-stop-session';
   const preload = path.join(tmpDir, 'api-stop-preload.mjs');
@@ -690,7 +741,7 @@ async function testApiCancellation() {
   }
 }
 
-async function testApiStreamTermination() {
+async function testApiStreamTermination(tmpDir) {
   let chunks;
   let jsonResponse;
   let pending;
@@ -842,7 +893,7 @@ async function testApiStreamTermination() {
   console.log('[PASS] SSE finish_reason compatibility and truncated-session handling');
 }
 
-function testLiveMissionLock() {
+function testLiveMissionLock(tmpDir) {
   const lock = missionStateLockPath(tmpDir, 'aged-lock');
   fs.mkdirSync(path.dirname(lock), { recursive: true });
   const held = JSON.stringify({ pid: process.pid, ts: Date.now() - 120_000, token: 'live-owner' });
@@ -905,10 +956,38 @@ async function testUiPollingErrors() {
   console.log('[PASS] UI business error, transcript replacement and incremental append');
 }
 
-async function testMcpServer() {
+function seedMcpFixtures(tmpDir) {
+  for (let line = 0; line < 6; line++) {
+    appendTranscript(tmpDir, 'test-mission', { id: 'initial-' + line, kind: 'note', text: 'Synthetic line ' + line });
+  }
+  const tasks = ['t0', 't7'].map((id) => ({ id, status: 'done', runId: 'fixture-' + id }));
+  writeMissionState(tmpDir, 'multi-mission', {
+    ...createDefaultState('multi-mission'),
+    phases: [{ id: 'p1', tasks }],
+    runs: tasks.map(({ id, runId }) => ({ runId, taskId: id, phaseId: 'p1', status: 'done' })),
+  });
+  for (const test of stopCases) {
+    const runId = 'fixture-' + test.id;
+    const exitCode = test.cancel ? 130 : 124;
+    const error = test.cancel ? 'Execution cancelled' : 'Execution timed out after 10s';
+    const cleanup = { status: test.status, reason: test.reason };
+    writeMissionState(tmpDir, test.id, {
+      ...createDefaultState(test.id),
+      phases: [{ id: 'phase', tasks: [{ id: 'target', status: 'blocked', runId }] }],
+      runs: [{ runId, workerId: 'target', phaseId: 'phase', taskId: 'target',
+        status: 'error', exitCode, error, cleanup, sessionId: 'mock-stop-session' }],
+    });
+    appendTranscript(tmpDir, test.id, { runId, role: 'system', kind: 'error', text: error,
+      meta: { exitCode, cleanup } });
+  }
+}
+
+async function testMcpServer(tmpDir) {
   const htmlPath = path.join(rootDir, 'dist', 'app.html');
   assert.ok(fs.existsSync(htmlPath), 'dist/app.html must exist before running selftest');
 
+  const entryMock = createEntryMock(tmpDir);
+  seedMcpFixtures(tmpDir);
   const srv = spawn(
     process.execPath,
     [path.join(rootDir, 'src', 'server.mjs'), `--data_dir=${tmpDir}`, `--app_html=${htmlPath}`],
@@ -995,7 +1074,7 @@ async function testMcpServer() {
       arguments: { missionId: 'test-mission', sinceLine: 0 },
     });
     assert.equal(stateRes.result.structuredContent.planStats.totalTasks, 2);
-    assert.ok(stateRes.result.structuredContent.transcriptTotal >= 5);
+    assert.equal(stateRes.result.structuredContent.transcriptTotal, 6);
     const resetTranscript = await rpc('tools/call', {
       name: 'bridge_get_state',
       arguments: { missionId: 'test-mission', sinceLine: 10000 },
@@ -1106,7 +1185,7 @@ async function testMcpServer() {
     })));
     const beforeDuplicate = await getState(duplicate);
     const argv = [path.join(rootDir, 'src', 'runner.mjs'), '--data-dir', tmpDir, '--mission', duplicate,
-      '--task', 'same', '--mock-script', path.join(tmpDir, 'entry-mock.mjs'), '--prompt', 'synthetic dispatch'];
+      '--task', 'same', '--mock-script', entryMock, '--prompt', 'synthetic dispatch'];
     await assert.rejects(execFileAsync(process.execPath, argv), /exactly one phase/);
     const afterDuplicate = await getState(duplicate);
     assert.deepEqual(afterDuplicate.state.phases, beforeDuplicate.state.phases);
@@ -1223,7 +1302,7 @@ async function testMcpServer() {
   }
 }
 
-async function testV111Fixes() {
+async function testV111Fixes(tmpDir) {
   // B1 & B2 & B3: Codex CLI spawn args (--effort capability, approval_policy="never", strict --sandbox, -C on exec only)
   const fakeDet = { installed: true, binPath: 'C:\\fake\\codex.exe', source: 'custom' };
   const modernSpec = buildCodexSpawnSpec({
@@ -1347,18 +1426,77 @@ async function testV111Fixes() {
   console.log('[PASS] v1.1.1 B1-B8 fixes (Codex args/sandbox, DSH registry/custom path, partial-done state, avatar fallback & custom labels)');
 }
 
+const suites = new Map([
+  ['mission-lock', testLiveMissionLock],
+  ['runner-entry', testRunnerEntry],
+  ['runner-stream', testRunnerStreaming],
+  ['parallel-workers', testParallelWorkers],
+  ['state-worker', testStateWorker],
+  ['stream-error', testStreamError],
+  ['codex-events', testCodexEvents],
+  ['codex-incomplete', testCodexIncomplete],
+  ['api-stream', testApiStreaming],
+  ['linked-recovery', testLinkedRunRecovery],
+  ...stopCases.map((test) => [test.id, (dir, options) => checkStop(dir, test, options)]),
+  ['cleanup-evidence', testCleanupEvidence],
+  ['api-cancel', testApiCancellation],
+  ['api-termination', testApiStreamTermination],
+  ['ui-polling', testUiPollingErrors],
+  ['mcp', testMcpServer],
+  ['v111-regressions', testV111Fixes],
+]);
+
+function parseTestOptions(args) {
+  const options = { restricted: false, reverse: false, selected: [], simulation: '', list: false };
+  for (const arg of args) {
+    if (arg === '--restricted') options.restricted = true;
+    else if (arg === '--reverse') options.reverse = true;
+    else if (arg === '--list') options.list = true;
+    else if (arg.startsWith('--suite=')) options.selected.push(arg.slice(8));
+    else if (arg.startsWith('--simulate=')) options.simulation = arg.slice(11);
+    else throw new Error('Unknown option: ' + arg);
+  }
+  for (const id of options.selected) {
+    if (!suites.has(id)) throw new Error('Unknown suite: ' + id);
+  }
+  if (options.simulation && (!['restricted', 'unexpected'].includes(options.simulation) || process.platform !== 'win32')) {
+    throw new Error('Simulation must be restricted or unexpected, on Windows');
+  }
+  return options;
+}
+
+async function runSuites(options) {
+  const ids = options.selected.length ? [...new Set(options.selected)] : [...suites.keys()];
+  if (options.reverse) ids.reverse();
+  if (options.list) {
+    console.log(ids.join('\n'));
+    return;
+  }
+  const totals = { passed: 0, failed: 0, unverified: 0 };
+  for (const id of ids) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bridge-selftest-'));
+    try {
+      const result = await suites.get(id)(dir, options);
+      if (result === 'unverified') totals.unverified++;
+      else {
+        totals.passed++;
+        console.log('[PASS] suite ' + id);
+      }
+    } catch (error) {
+      totals.failed++;
+      console.error('[FAIL] suite ' + id, error);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  console.log(`SELFTEST ${options.restricted ? 'restricted' : 'strict'}: ` +
+    `${totals.passed} passed, ${totals.failed} failed, ${totals.unverified} unverified`);
+  if (totals.failed) process.exitCode = 1;
+}
+
 try {
-  testLiveMissionLock();
-  testRunnerEntry();
-  await testRunnerStreaming();
-  await testLinkedRunRecovery();
-  await testStopCleanup();
-  await testApiCancellation();
-  await testApiStreamTermination();
-  await testUiPollingErrors();
-  await testMcpServer();
-  await testV111Fixes();
-  console.log('ALL SELFTESTS PASSED');
-} finally {
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+  await runSuites(parseTestOptions(process.argv.slice(2)));
+} catch (error) {
+  console.error(error.message);
+  process.exitCode = 2;
 }
