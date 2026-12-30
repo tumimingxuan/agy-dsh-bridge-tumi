@@ -194,12 +194,14 @@ async function testParallelWorkers(tmpDir) {
       });
     });
 
-  const workerResults = await Promise.all(
+  const workerResults = await Promise.allSettled(
     taskList.map((t, idx) =>
       runWorker(`w${idx}`, `@worker-${idx}`, idx % 2 === 0 ? 'gpt-6.2-sol' : 'DeepSeek V4.1 Flash', t.id)
     )
   );
   assert.equal(workerResults.length, 8);
+  const failures = workerResults.filter((result) => result.status === 'rejected');
+  if (failures.length) throw new AggregateError(failures.map((result) => result.reason), 'parallel worker checks failed');
   const multiSt = readMissionState(tmpDir, 'multi-mission');
   assert.equal(multiSt.workers.length, 8);
   assert.equal(multiSt.runs.length, 8);
@@ -913,6 +915,34 @@ function testLiveMissionLock(tmpDir) {
   console.log('[PASS] aged mission lock remains owned by its live holder');
 }
 
+function testWindowsLockReleaseRace(tmpDir) {
+  if (process.platform !== 'win32') {
+    console.log('[SKIP] Delete-pending lock fixture is Windows-specific');
+    return 'skipped';
+  }
+  const id = 'delete-pending';
+  const lock = missionStateLockPath(tmpDir, id);
+  const release = tryAcquireProcessLock(lock);
+  assert.ok(release);
+  const read = fs.readFileSync;
+  let injected = false;
+  fs.readFileSync = (file, ...args) => {
+    if (file !== lock || injected) return read(file, ...args);
+    injected = true;
+    release();
+    throw Object.assign(new Error('synthetic delete-pending lock read'), { code: 'EPERM' });
+  };
+  try {
+    assert.equal(withMissionLock(tmpDir, id, () => 'acquired', { timeoutMs: 250 }), 'acquired');
+    assert.ok(injected);
+    assert.ok(!fs.existsSync(lock));
+  } finally {
+    fs.readFileSync = read;
+    release();
+  }
+  console.log('[PASS] Windows delete-pending mission lock is retried without taking another owner’s lock');
+}
+
 async function testUiPollingErrors() {
   const source = fs.readFileSync(path.join(rootDir, 'src', 'ui', 'app.js'), 'utf8');
   const syncState = source.slice(source.indexOf('async function syncState('), source.indexOf('async function refreshQuota('));
@@ -1037,6 +1067,9 @@ async function testMcpServer(tmpDir) {
     assert.ok(toolNames.includes('open_dsh_bridge'));
     assert.ok(toolNames.includes('bridge_set_plan'));
     assert.ok(toolNames.includes('bridge_get_state'));
+    assert.ok(toolNames.every((name) => !/connection|probe/i.test(name)));
+    const refused = await rpc('tools/call', { name: 'bridge_test_connection', arguments: { engine: 'api' } });
+    assert.ok(refused.error || refused.result?.isError);
 
     const resRead = await rpc('resources/read', { uri: 'ui://dsh-bridge/app.html' });
     const content = resRead.result.contents[0];
@@ -1428,6 +1461,7 @@ async function testV111Fixes(tmpDir) {
 
 const suites = new Map([
   ['mission-lock', testLiveMissionLock],
+  ['windows-lock-release-race', testWindowsLockReleaseRace],
   ['runner-entry', testRunnerEntry],
   ['runner-stream', testRunnerStreaming],
   ['parallel-workers', testParallelWorkers],

@@ -248,6 +248,9 @@ export function tryAcquireProcessLock(lockPath) {
         raw = fs.readFileSync(lockPath, 'utf8');
       } catch (err) {
         if (err.code === 'ENOENT') continue;
+        // On Windows, a lock that existed at link() can be delete-pending at
+        // open(). Treat this as contention and leave ownership untouched.
+        if (process.platform === 'win32' && err.code === 'EPERM') return null;
         throw err;
       }
       let pid;
@@ -262,6 +265,7 @@ export function tryAcquireProcessLock(lockPath) {
       try {
         if (fs.readFileSync(lockPath, 'utf8') === raw) fs.unlinkSync(lockPath);
       } catch (err) {
+        if (process.platform === 'win32' && err.code === 'EPERM') return null;
         if (err.code !== 'ENOENT') throw err;
       } finally {
         fs.closeSync(fd);
