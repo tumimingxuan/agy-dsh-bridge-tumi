@@ -54,5 +54,6 @@ node "$HOME/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs" \
 - Supports `--profile`, `--provider`, `--model` (or `provider::model`), `--reasoning-effort`, `--session-id`, `--timeout`, and `DSH_INSTALL_DIR` / `DSH_CMD`.
 
 ## 3. Review & Update Status (验收并更新状态)
+- For cancellation (`130`) or timeout (`124`), keep the linked task blocked. Read `cleanup.status` and `cleanup.reason` in the run or terminal log before reporting process-tree cleanup. `failed` or `unknown` means descendants may still be active. A new attempt requires an explicit dispatch.
 - Independently verify file edits or run checks after DSH finishes;
 - Call `bridge_update_status` with the explicit `missionId`, `phaseId`, and `taskId` to mark the task as `done` (or `blocked` / `pending`), update Antigravity's status (`working` / `done` / `idle`), and attach review notes via `note`.
