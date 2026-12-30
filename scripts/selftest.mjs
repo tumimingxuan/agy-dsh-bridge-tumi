@@ -18,8 +18,9 @@ import {
 } from '../src/engines.mjs';
 import { resolveDshRuntime } from '../src/runner.mjs';
 import { readCleanupEvidence } from '../src/cleanup-evidence.mjs';
-import { testApiConnections, testCliConnections } from './connection-test.mjs';
-import { testConnectionBrowser } from './connection-browser-test.mjs';
+import { taskkillAccessDenied } from './windows-stop-diagnostic.mjs';
+import { testApiConnections, testCliConnections, testCurrentRoutes } from './connection-test.mjs';
+import { BrowserReportError, testBrowserFailureReporting, testConnectionBrowser } from './connection-browser-test.mjs';
 import { testHeadlessPanel } from './headless-panel-test.mjs';
 import {
   appendTranscript,
@@ -545,6 +546,16 @@ async function checkStop(tmpDir, test, options) {
   const bystanderPidFile = path.join(dir, 'bystander.pid');
   const attemptsFile = path.join(dir, 'attempts');
   const deniedFile = path.join(dir, 'denied');
+  let codePages = fault === 'restricted-zh' ? [936] : [];
+  if (realTree && options.restricted && !fault) {
+    const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    try {
+      const pages = execFileSync(powershell, ['-NoProfile', '-NonInteractive', '-Command',
+        '[Console]::OutputEncoding.CodePage; (Get-WinSystemLocale).TextInfo.OEMCodePage; (Get-WinSystemLocale).TextInfo.ANSICodePage'],
+      { windowsHide: true, encoding: 'ascii', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] });
+      codePages = pages.trim().split(/\s+/).filter((page) => /^\d{2,5}$/.test(page)).map(Number);
+    } catch { /* Unavailable code page metadata leaves UTF-8 and BOM decoding. */ }
+  }
   const fixtureWait = `
     const deadline = Date.now() + 20000;
     while (Date.now() < deadline && !fs.existsSync(${JSON.stringify(gate)})) await delay(20);
@@ -577,7 +588,22 @@ async function checkStop(tmpDir, test, options) {
     import path from 'node:path';
     import cp from 'node:child_process';
     import { syncBuiltinESMExports } from 'node:module';
+    import { taskkillAccessDenied } from ${JSON.stringify(new URL('./windows-stop-diagnostic.mjs', import.meta.url).href)};
     const spawn = cp.spawn;
+    const recordDenial = (utility) => {
+      const chunks = [];
+      let length = 0;
+      utility.stderr.on('data', (chunk) => {
+        length += chunk.length;
+        if (length <= 8192) chunks.push(chunk);
+      });
+      utility.stderr.on('end', () => {
+        if (length <= 8192 && taskkillAccessDenied(Buffer.concat(chunks), ${JSON.stringify(codePages)})) {
+          fs.writeFileSync(${JSON.stringify(deniedFile)}, '');
+        }
+      });
+      return utility;
+    };
     cp.spawn = (file, args, options) => {
       if (path.basename(file).toLowerCase() !== 'taskkill.exe') return spawn(file, args, options);
       const target = fs.readFileSync(${JSON.stringify(targetPidFile)}, 'utf8');
@@ -588,29 +614,23 @@ async function checkStop(tmpDir, test, options) {
         case 'denied':
           return spawn(process.execPath, ['-e', 'console.error(process.argv[1]); process.exit(1)', ${JSON.stringify('Access is denied ' + stopMarker)}], options);
         case 'restricted':
-          fs.writeFileSync(${JSON.stringify(deniedFile)}, '');
-          return spawn(process.execPath, ['-e', 'process.exit(1)'], options);
+        case 'restricted-zh':
         case 'unexpected':
-          return spawn(process.execPath, ['-e', 'process.exit(17)'], options);
+          return recordDenial(spawn(process.execPath, ['-e',
+            'process.stderr.write(Buffer.from(process.argv[1], "hex")); process.exitCode = 1',
+            ${JSON.stringify(fault === 'restricted-zh' ? 'd4add2f23a20bedcbef8b7c3cecaa1a3' :
+              Buffer.from(fault === 'restricted' ? 'Reason: Access is denied.' : 'Reason: unknown failure').toString('hex'))}],
+          { ...options, stdio: ['ignore', 'ignore', 'pipe'] }));
         case 'tool-timeout':
           return spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], options);
         case 'missing-exit':
           return spawn(process.execPath, ['-e', 'process.exit(0)'], options);
         case 'launch-denied':
           throw Object.assign(new Error(${JSON.stringify(stopMarker)}), { code: 'EACCES' });
-        default: {
-          // Capture a fixed denial signal in this fixture only. Production discards utility output.
-          const utility = spawn(file, args, { ...options, stdio: ['ignore', 'ignore', 'pipe'] });
-          const chunks = [];
-          utility.stderr.on('data', (chunk) => chunks.push(chunk));
-          utility.stderr.on('end', () => {
-            const diagnostic = Buffer.concat(chunks).toString('utf8');
-            if (/(?:^|\\r?\\n)Reason:\\s*Access is denied\\.?\\s*(?:\\r?\\n|$)/i.test(diagnostic)) {
-              fs.writeFileSync(${JSON.stringify(deniedFile)}, '');
-            }
-          });
-          return utility;
-        }
+        default:
+          return ${realTree && options.restricted} ?
+            recordDenial(spawn(file, args, { ...options, stdio: ['ignore', 'ignore', 'pipe'] })) :
+            spawn(file, args, options);
       }
     };
     syncBuiltinESMExports();
@@ -700,6 +720,13 @@ async function checkStop(tmpDir, test, options) {
 }
 
 function testCleanupEvidence() {
+  assert.ok(taskkillAccessDenied(Buffer.from('ERROR: synthetic failure\r\nReason: Access is denied.\r\n')));
+  assert.ok(taskkillAccessDenied(Buffer.from('原因：拒绝访问。\n')));
+  assert.ok(taskkillAccessDenied(Buffer.from('d4add2f23a20bedcbef8b7c3cecaa1a3', 'hex'), [936]));
+  assert.ok(taskkillAccessDenied(Buffer.from('adeca65d3a20a9dab5b4a673a8faa143', 'hex'), [950]));
+  assert.ok(taskkillAccessDenied(Buffer.from('\ufeff原因: 拒绝访问。', 'utf16le')));
+  assert.equal(taskkillAccessDenied(Buffer.from('Reason: Access is denied while looking up an unrelated process.')), false);
+  assert.equal(taskkillAccessDenied(Buffer.from('原因: 找不到进程。')), false);
   assert.deepEqual(readCleanupEvidence(), { status: 'unknown', reason: 'legacy_no_evidence' });
   assert.deepEqual(readCleanupEvidence({ status: 'confirmed', reason: 'tree_stop_rejected' }),
     { status: 'unknown', reason: 'invalid_evidence' });
@@ -1068,8 +1095,10 @@ async function testMcpServer(tmpDir) {
     assert.ok(toolNames.includes('bridge_set_plan'));
     assert.ok(toolNames.includes('bridge_get_state'));
     assert.ok(toolNames.every((name) => !/connection|probe/i.test(name)));
-    const refused = await rpc('tools/call', { name: 'bridge_test_connection', arguments: { engine: 'api' } });
-    assert.ok(refused.error || refused.result?.isError);
+    for (const name of ['bridge_test_connection', 'bridge_test_current_route', 'bridge_save_connection']) {
+      const refused = await rpc('tools/call', { name, arguments: { engine: 'codex' } });
+      assert.ok(refused.error || refused.result?.isError);
+    }
 
     const resRead = await rpc('resources/read', { uri: 'ui://dsh-bridge/app.html' });
     const content = resRead.result.contents[0];
@@ -1480,6 +1509,8 @@ const suites = new Map([
   ['v111-regressions', testV111Fixes],
   ['connections-api', testApiConnections],
   ['connections-cli', testCliConnections],
+  ['connections-current-route', testCurrentRoutes],
+  ['connections-browser-cleanup', testBrowserFailureReporting],
   ['connections-browser', testConnectionBrowser],
 ]);
 
@@ -1496,8 +1527,8 @@ function parseTestOptions(args) {
   for (const id of options.selected) {
     if (!suites.has(id)) throw new Error('Unknown suite: ' + id);
   }
-  if (options.simulation && (!['restricted', 'unexpected'].includes(options.simulation) || process.platform !== 'win32')) {
-    throw new Error('Simulation must be restricted or unexpected, on Windows');
+  if (options.simulation && (!['restricted', 'restricted-zh', 'unexpected'].includes(options.simulation) || process.platform !== 'win32')) {
+    throw new Error('Simulation must be restricted, restricted-zh or unexpected, on Windows');
   }
   return options;
 }
@@ -1527,7 +1558,7 @@ async function runSuites(options) {
     }
     if (failure) {
       totals.failed++;
-      console.error('[FAIL] suite ' + id, failure);
+      console.error('[FAIL] suite ' + id, failure instanceof BrowserReportError ? failure.message : failure);
     } else if (result === 'unverified') totals.unverified++;
     else if (result === 'skipped') totals.skipped++;
     else {

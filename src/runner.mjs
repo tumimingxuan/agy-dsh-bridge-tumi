@@ -92,7 +92,6 @@ export function resolveDshRuntime({ env = process.env, extraInstallDirs = [] } =
     env.ProgramFiles ? path.join(env.ProgramFiles, 'DeepSeekHarness') : '',
     'C:\\DeepSeekHarness',
     'D:\\DeepSeekHarness',
-    ...discoverWindowsDshInstallDirs(),
   ].filter(Boolean);
   const seen = new Set();
   for (const dir of candidates) {
@@ -110,11 +109,58 @@ export function resolveDshRuntime({ env = process.env, extraInstallDirs = [] } =
     const cmd = path.join(dir, 'resources', 'runtime', 'cli', 'bin', 'dsh.cmd');
     if (fs.existsSync(cmd)) return { mode: 'cmd', cmd };
   }
+  for (const dir of discoverWindowsDshInstallDirs()) {
+    if (seen.has(dir)) continue;
+    const exe = path.join(dir, 'DeepSeek Harness.exe');
+    const asar = path.join(dir, 'resources', 'app.asar');
+    if (fs.existsSync(exe) && fs.existsSync(asar)) {
+      return { mode: 'electron-node', exe, cliJs: path.join(asar, 'dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js') };
+    }
+    const cmd = path.join(dir, 'resources', 'runtime', 'cli', 'bin', 'dsh.cmd');
+    if (fs.existsSync(cmd)) return { mode: 'cmd', cmd };
+  }
   const npmBinJs = findNpmDshBinScript('', env);
   if (npmBinJs) {
     return { mode: 'node-script', script: npmBinJs };
   }
   return { mode: 'cmd', cmd: 'dsh' };
+}
+
+export function resolveDshCommand({ env = process.env } = {}) {
+  const runtime = resolveDshRuntime({ env });
+  if (runtime.mode === 'electron-node') {
+    return { cmd: runtime.exe, args: ['--expose-internals', runtime.cliJs], source: 'desktop-app', electron: true };
+  }
+  if (runtime.mode === 'node-script') {
+    return { cmd: process.execPath, args: [runtime.script], source: 'npm', entry: runtime.script };
+  }
+  if (/\.(cmd|bat)$/i.test(runtime.cmd)) {
+    const bin = path.dirname(runtime.cmd);
+    const desktop = path.resolve(bin, '../../../..');
+    const cmd = path.join(desktop, 'DeepSeek Harness.exe');
+    const archive = path.join(desktop, 'resources', 'app.asar');
+    if (fs.existsSync(cmd) && fs.existsSync(archive)) {
+      const script = path.join(archive, 'dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js');
+      return { cmd, args: ['--expose-internals', script], source: 'desktop-app', electron: true };
+    }
+    const entry = findNpmDshBinScript(bin, env);
+    return entry ? { cmd: process.execPath, args: [entry], source: 'npm', entry } :
+      { cmd: '', args: [], source: 'wrapper' };
+  }
+  return { cmd: runtime.cmd, args: [], source: runtime.cmd === 'dsh' ? 'path' : 'configured' };
+}
+
+export function resolveDshRoute({ provider, model, effort, profile = 'web' }) {
+  const separator = model.indexOf('::');
+  const composite = separator !== -1;
+  const selectedProvider = composite ? model.slice(0, separator) : (provider || 'chatgpt-siwc');
+  const headless = composite || selectedProvider.startsWith('@huai_xin/dsh-workbuddy/');
+  return { provider: selectedProvider, model: composite ? model.slice(separator + 2) : model,
+    effort: effort || 'high', profile: headless ? 'headless' : profile, composite, headless };
+}
+
+export function workBuddyEntry(dshHome) {
+  return path.join(dshHome, 'profiles', 'desktop', 'node_modules', '@huai_xin', 'dsh-workbuddy', 'src', 'index.js');
 }
 
 function parseArgs(argv) {
@@ -330,25 +376,14 @@ async function main() {
 
 
   // Build optional override patch and unify effective profile/provider/model once
-  const isCompositeModelKey = effectiveEngine === 'dsh' && modelDisplay.includes('::');
-  const [parsedProvider, parsedModel] = isCompositeModelKey
-    ? [modelDisplay.slice(0, modelDisplay.indexOf('::')), modelDisplay.slice(modelDisplay.indexOf('::') + 2)]
-    : [
-        opts.provider ||
-          (effectiveEngine === 'codex' ? 'codex-cli' : effectiveEngine === 'api' ? 'openai-api' : 'chatgpt-siwc'),
-        modelDisplay,
-      ];
-  const useHeadlessOnly =
-    effectiveEngine === 'dsh' &&
-    (isCompositeModelKey || parsedProvider.startsWith('@huai_xin/dsh-workbuddy/'));
-  const effectiveProfile =
-    effectiveEngine === 'codex'
-      ? 'codex'
-      : effectiveEngine === 'api'
-        ? 'api'
-        : useHeadlessOnly
-          ? 'headless'
-          : opts.profile;
+  const dshRoute = effectiveEngine === 'dsh' ? resolveDshRoute({
+    provider: opts.provider, model: modelDisplay, effort: effReasoningEffort, profile: opts.profile,
+  }) : undefined;
+  const isCompositeModelKey = dshRoute?.composite;
+  const parsedProvider = dshRoute?.provider ?? (opts.provider || (effectiveEngine === 'api' ? 'openai-api' : 'codex-cli'));
+  const parsedModel = dshRoute?.model ?? modelDisplay;
+  const useHeadlessOnly = dshRoute?.headless;
+  const effectiveProfile = dshRoute?.profile ?? effectiveEngine;
   const effectiveProvider = parsedProvider;
   const needOverride =
     effectiveEngine === 'dsh' &&
@@ -373,7 +408,7 @@ async function main() {
     }
     if (!yaml && parsedProvider.startsWith('@huai_xin/dsh-workbuddy/')) {
       const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
-      const wbSrc = path.join(dshHome, 'profiles', 'desktop', 'node_modules', '@huai_xin', 'dsh-workbuddy', 'src', 'index.js');
+      const wbSrc = workBuddyEntry(dshHome);
       if (fs.existsSync(wbSrc)) {
         const wbUrl = pathToFileURL(wbSrc).href;
         yaml = [
@@ -845,63 +880,15 @@ async function main() {
       }
       cliArgs.push(opts.prompt);
 
-      const runtime = resolveDshRuntime();
-      const safeEnv = { ...cliEnvironment('dsh'), ELECTRON_RUN_AS_NODE: '1' };
-      if (runtime.mode === 'electron-node') {
-        child = spawn(runtime.exe, ['--expose-internals', runtime.cliJs, ...cliArgs], {
-          cwd: opts.cwd,
-          env: safeEnv,
-          stdio: ['ignore', 'pipe', 'pipe'],
-          windowsHide: true,
-        });
-      } else if (runtime.mode === 'node-script') {
-        child = spawn(process.execPath, [runtime.script, ...cliArgs], {
-          cwd: opts.cwd,
-          env: safeEnv,
-          stdio: ['ignore', 'pipe', 'pipe'],
-          windowsHide: true,
-        });
-      } else if (/\.(cmd|bat)$/i.test(runtime.cmd)) {
-        const parentInstall = path.resolve(path.dirname(runtime.cmd), '..', '..', '..', '..');
-        const siblingExe = path.join(parentInstall, 'DeepSeek Harness.exe');
-        const siblingAsar = path.join(parentInstall, 'resources', 'app.asar');
-        const siblingNpmBin = findNpmDshBinScript(path.dirname(runtime.cmd));
-        if (fs.existsSync(siblingExe) && fs.existsSync(siblingAsar)) {
-          child = spawn(
-            siblingExe,
-            [
-              '--expose-internals',
-              path.join(siblingAsar, 'dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js'),
-              ...cliArgs,
-            ],
-            {
-              cwd: opts.cwd,
-              env: safeEnv,
-              stdio: ['ignore', 'pipe', 'pipe'],
-              windowsHide: true,
-            }
-          );
-        } else if (siblingNpmBin) {
-          child = spawn(process.execPath, [siblingNpmBin, ...cliArgs], {
-            cwd: opts.cwd,
-            env: safeEnv,
-            stdio: ['ignore', 'pipe', 'pipe'],
-            windowsHide: true,
-          });
-        } else {
-          throw new Error(
-            `Refusing to invoke Windows batch wrapper (${runtime.cmd}) via shell. Set DSH_INSTALL_DIR or point DSH_CMD to a direct executable.`
-          );
-        }
-      } else {
-        child = spawn(runtime.cmd, cliArgs, {
-          cwd: opts.cwd,
-          env: safeEnv,
-          shell: false,
-          stdio: ['ignore', 'pipe', 'pipe'],
-          windowsHide: true,
-        });
-      }
+      const entry = resolveDshCommand();
+      if (!entry.cmd) throw new Error('Refusing to invoke an unrecognized DSH batch wrapper via shell. Set DSH_INSTALL_DIR or DSH_CMD.');
+      child = spawn(entry.cmd, [...entry.args, ...cliArgs], {
+        cwd: opts.cwd,
+        env: { ...cliEnvironment('dsh'), ELECTRON_RUN_AS_NODE: '1' },
+        shell: false,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
     }
 
     const rlErr = readline.createInterface({ input: child.stderr });

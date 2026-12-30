@@ -12,6 +12,21 @@ const labels = {
   inherit: ['跟随配置', 'Follow engine configuration'], save: ['仅保存', 'Save only'], saveUse: ['保存并选用', 'Save and select'],
   makeDefault: ['设为默认', 'Make default'], discard: ['放弃修改', 'Discard edits'], remove: ['删除', 'Delete'],
   test: ['模型测通', 'Model probe'], models: ['拉取模型列表', 'Fetch models'], probe: ['测试当前配置', 'Test current configuration'],
+  advanced: ['高级：独立官方密钥测试（可选）', 'Advanced: dedicated official key (optional)'],
+  officialTest: ['独立官方密钥测试', 'Dedicated official key test'],
+  currentRoute: ['当前路由', 'Current route'], currentProbe: ['测试当前路由', 'Test current route'],
+  runSimulation: ['运行模拟', 'Run simulation'],
+  simulationHint: ['仅使用虚构账号与本机回环服务，不会调用真实路由。', 'Simulation uses fictional accounts and a local loopback service.'],
+  currentBlocked: ['受阻 · 未发出请求', 'Blocked · No request sent'],
+  confirmCurrentProbe: ['确认测试当前路由', 'Confirm current route test'],
+  dismissCurrentProbe: ['返回', 'Go back'],
+  profileRemoved: ['临时配置档已清除', 'Temporary profile removed'],
+  workbuddyMode: ['使用 DSH 当前配置 · WorkBuddy', 'Use current DSH configuration · WorkBuddy'],
+  subscriptionMode: ['使用已登录的 ChatGPT 订阅', 'Use signed-in ChatGPT subscription'],
+  chooseWorkBuddy: ['请选择 DSH 中已启用的 WorkBuddy 提供商，并填入该路由的模型 ID。', 'Choose the WorkBuddy provider enabled in DSH and enter its model ID.'],
+  workbuddyQuota: ['Bridge 只发起一轮短提示，可能消耗 WorkBuddy 积分。插件可能断流续写、通过同区其他渠道或刷新鉴权后重发、选择同区其他账号，并运行启动定时器。', 'Bridge starts one short turn, which may use WorkBuddy credits. The plugin can continue interrupted streams, resubmit through another gateway in the same region or after refreshing auth, switch accounts in that region, and run startup timers.'],
+  codexQuota: ['Bridge 只发起一轮短提示，可能消耗 Codex 订阅额度。CLI 仍可能声明内建工具，读权限不由只读沙箱禁用，CLI 也可能在传输失败后重试。', 'Bridge starts one short turn, which may use Codex subscription allowance. Codex can still declare built-in tools, its read-only sandbox permits reads, and its transport can retry.'],
+  directoryRemoved: ['临时目录已清理', 'Temporary directory removed'],
   cancel: ['取消', 'Cancel'], checking: ['检测中…', 'Checking…'], working: ['请求进行中…', 'Request in progress…'],
   edit: ['编辑连接', 'Edit connection'], noSaved: ['还没有保存的连接', 'No saved connections'], default: ['默认', 'Default'],
   missing: ['未配置', 'Missing'], configured: ['已配置', 'Configured'], noCredential: ['匿名，不发送授权头', 'Anonymous, no authorization header'],
@@ -20,7 +35,7 @@ const labels = {
   ready: ['已发现 CLI', 'CLI found'], notConfigured: ['未选择配置', 'No saved selection'],
   cliHint: ['当前连接仅支持本地检查。请查看测通条件。', 'Only local checks are available for this connection. Review the probe requirements.'],
   cliProbeRoute: ['使用单独绑定的官方 API 密钥测通', 'Probe with a dedicated official API key'],
-  cliProbeKeyHint: ['只使用本连接的专用 API 密钥。现有 CLI 登录和正式任务配置不变。', 'This probe uses a dedicated key for this connection. It leaves CLI sign-in and task configuration as configured.'],
+  cliProbeKeyHint: ['专用密钥仅用于独立官方 API 测试，无法启用已有账号的测试。', 'The dedicated key tests the official API only. It cannot enable the signed-in account test.'],
   cliProbeModelRequired: ['请选择明确的模型 ID 以测通。正式任务仍可跟随 CLI 模型配置。', 'Choose an explicit model ID for a probe. Tasks can still follow the CLI model configuration.'],
   probeCleanupConfirmed: ['已确认所属进程树停止', 'Owned process tree stopped'],
   pathHint: ['终端运行 npm run connections -- --select-codex 选择可信的本机二进制文件。', 'Run npm run connections -- --select-codex in your terminal to choose a trusted local binary.'],
@@ -40,7 +55,36 @@ const labels = {
 const errors = {
   NOT_INSTALLED: ['没有找到可运行的 CLI', 'CLI was not found'],
   CLI_FAILED: ['CLI 未成功完成测通', 'CLI did not finish the probe'],
-  PROBE_PROVIDER_UNSUPPORTED: ['账号登录或插件路由仅支持本地检查。测通需受支持的直连配置和专用密钥。', 'Account sign-in and plugin routes support local checks. Probing needs a supported direct route and dedicated key.'],
+  PROBE_PROVIDER_UNSUPPORTED: ['当前配置不支持独立官方密钥测试。', 'The dedicated official key test is unavailable for this configuration.'],
+  WORKBUDDY_ROUTE_REQUIRED: ['请选择已启用的 WorkBuddy 中国或国际路由。', 'Select the enabled WorkBuddy China or international route.'],
+  WORKBUDDY_HOME_PATCH_PRESENT: ['无法验证 DSH 主目录补丁的文件类型或状态。', 'The DSH home patch type or state could not be verified.'],
+  WORKBUDDY_LOCAL_CHECK_REQUIRED: ['确认后 DSH 会在本机检查补丁。仅在生效配置与隔离基准完全一致时派发。', 'After confirmation, DSH checks the patch locally. Bridge dispatches only if the effective configuration matches the isolated baseline.'],
+  WORKBUDDY_CONFIG_MISMATCH: ['生效配置与隔离基准不同。', 'The effective configuration differs from the isolated baseline.'],
+  WORKBUDDY_CONFIG_UNVERIFIED: ['无法安全验证 DSH 生效配置。', 'The effective DSH configuration could not be verified safely.'],
+  WORKBUDDY_CONFIG_CHANGED: ['检查期间 DSH 配置发生变化。', 'DSH configuration changed during the check.'],
+  WORKBUDDY_SOURCE_UNVERIFIED: ['WorkBuddy 发布包或 DSH 启动入口未通过来源检查。', 'The WorkBuddy package or DSH launcher did not pass source verification.'],
+  WORKBUDDY_PLUGIN_OUTSIDE_HOME: ['WorkBuddy 安装联接指向 DSH 主目录之外。', 'The installed WorkBuddy path resolves outside the DSH home.'],
+  WORKBUDDY_PLUGIN_MISSING: ['未找到 WorkBuddy 插件或必要入口。', 'The WorkBuddy plugin or its required entry is missing.'],
+  WORKBUDDY_PLUGIN_VERSION_UNSUPPORTED: ['WorkBuddy 版本未经本功能审核。', 'The installed WorkBuddy version has not been reviewed for this probe.'],
+  WORKBUDDY_PLUGIN_ENTRY_UNVERIFIED: ['无法核实 WorkBuddy 的入口或包声明。', 'The WorkBuddy entry or package declaration could not be verified.'],
+  WORKBUDDY_RELEASE_UNVERIFIED: ['无法核实 WorkBuddy 发行文件的完整性。', 'The WorkBuddy release files could not be verified.'],
+  WORKBUDDY_CLI_ENTRY_UNSUPPORTED: ['当前 DSH CLI 启动方式不在支持范围内。', 'This DSH CLI launch method is unsupported.'],
+  WORKBUDDY_CLI_FILES_UNVERIFIED: ['无法核实 DSH CLI 的安装文件。', 'The DSH CLI installation files could not be verified.'],
+  WORKBUDDY_MODEL_ID_REQUIRED: ['只填写所选地区的模型 ID。', 'Enter only the model ID for the selected region.'],
+  WORKBUDDY_ENV_OVERRIDE_PRESENT: ['发现 DSH 环境覆盖文件，无法验证 WorkBuddy 路由隔离。', 'A DSH environment file prevents verifying WorkBuddy route isolation.'],
+  CODEX_ENV_OVERRIDE_PRESENT: ['发现 Codex 环境覆盖文件，无法验证仅使用订阅端点。', 'A Codex environment file prevents verifying subscription-only routing.'],
+  AUTH_MODE_MISMATCH: ['现有鉴权不是 ChatGPT 订阅模式。', 'The active login mode is not ChatGPT subscription auth.'],
+  SUBSCRIPTION_AUTH_UNVERIFIED: ['无法安全确认当前 ChatGPT 登录方式。', 'The ChatGPT login mode could not be safely determined.'],
+  SUBSCRIPTION_AUTH_STORE_UNVERIFIED: ['无法唯一确认 Codex 当前使用的订阅认证来源。', 'The current Codex subscription credential source could not be uniquely identified.'],
+  CONFIRMATION_REQUIRED: ['请先确认本次测试。', 'Confirm this test first.'],
+  SIMULATED_OK: ['模拟通过', 'Simulation passed'],
+  CURRENT_ROUTE_OK: ['真实当前路由已验证', 'Live current route verified'],
+  ROUTE_UNVERIFIED: ['调用成功，路由未核实', 'Call succeeded, route unverified'],
+  PLUGIN_DISABLED: ['WorkBuddy 插件不可用或未启用', 'WorkBuddy plugin is unavailable or disabled'],
+  CREDITS_EXHAUSTED: ['积分或额度不足', 'Credits or allowance exhausted'],
+  MODEL_FORBIDDEN: ['当前账号无权使用该模型', 'The current account cannot use this model'],
+  AUTH_EXPIRED: ['账号登录已过期', 'Account sign-in expired'],
+  WORKSPACE_CLEANUP_UNVERIFIED: ['临时目录清理未确认', 'Temporary directory cleanup unconfirmed'],
   PROBE_VERSION_UNVERIFIED: ['该 CLI 版本的隔离能力未经验证。可用受支持版本后重扫。', 'Probe isolation is unverified for this CLI version. Use a supported version and rescan.'],
   PROBE_POLICY_UNVERIFIED: ['本机有托管策略或无法确认策略状态。此环境仅提供本地检查。', 'Managed policy is present or its status cannot be confirmed. This environment supports local checks only.'],
   PROBE_PROFILE_UNVERIFIED: ['DSH 的默认组合与已复核版本不同，当前仅提供本地检查。', 'The DSH profile differs from the reviewed bundle. Only local checks are available.'],
@@ -67,6 +111,7 @@ const errors = {
   MODELS_UNAVAILABLE: ['模型列表不可用，可手填模型 ID', 'Model list unavailable. Enter a model ID manually'],
   NETWORK_ERROR: ['连接失败，请检查目标服务', 'Connection failed. Check the target service'],
   HTTP_FAILED: ['服务拒绝了请求', 'Provider rejected the request'], CHECK_BUSY: ['已有请求正在运行', 'A request is already running'],
+  CHECK_REPLAYED: ['此测试请求已使用，请重新点击发起。', 'This test request has already been used. Click to start a new one.'],
   ISOLATION_UNAVAILABLE: ['无法隔离 CLI 测试', 'CLI probe isolation unavailable'],
   CONFIG_UNREADABLE: ['无法读取配置文件', 'Settings file unreadable'],
   SETTINGS_UNAVAILABLE: ['本机设置服务不可用', 'Local settings service unavailable'],
@@ -93,6 +138,7 @@ let epoch = 0;
 let pending;
 let saving = false;
 let last;
+let lastCurrent;
 let apiHealth;
 let forgetCredential = false;
 let stagedKey;
@@ -173,9 +219,12 @@ function cancel() {
   }
 }
 
+let confirmation;
 function invalidate({ models = true } = {}) {
+  confirmation = undefined;
   epoch++;
   last = undefined;
+  lastCurrent = undefined;
   apiHealth = undefined;
   if (models && engine === 'api') $('models').replaceChildren();
   cancel();
@@ -197,6 +246,7 @@ function startEdit(item) {
   for (const key of ['name', 'provider', 'baseUrl', 'model', 'effort']) $(key).value = item?.[key] || '';
   $('mode').value = item?.mode || 'vault';
   $('cliProbeRoute').checked = item?.probeMode === 'provider-api';
+  $('cliProbeRouteRow').open = $('cliProbeRoute').checked;
   $('loopback').checked = item?.loopback || false;
   $('preset').value = '';
   feedback('');
@@ -250,15 +300,31 @@ function renderHealth() {
   }
 }
 
+function resultText(value) {
+  return value ? [tr(value.code === 'WORKBUDDY_SOURCE_UNVERIFIED' && Object.hasOwn(errors, value.sourceReason) ?
+    value.sourceReason : value.code), value.observedModel, value.at ? new Date(value.at).toLocaleString(lang) : '',
+    Number.isFinite(value.durationMs) ? value.durationMs + ' ms' : '',
+    value.cleanup ? tr(value.cleanup.reason === 'local_request_aborted' ? 'localAborted' :
+      value.cleanup.status === 'confirmed' ? 'probeCleanupConfirmed' : 'cleanupWarn') : '',
+    value.directoryCleanup ? tr(value.directoryCleanup === 'confirmed' ? 'directoryRemoved' : 'cleanupWarn') : '',
+    value.profileCleanup ? tr(value.profileCleanup === 'confirmed' ? 'profileRemoved' : 'cleanupWarn') : '',
+  ].filter(Boolean).join(' · ') : tr('notTested');
+}
+
 function renderDraft() {
   const api = engine === 'api';
   const item = current();
   const provider = $('provider').value;
   const model = $('model').value;
   const capability = local.get(engine);
+  const currentAvailability = capability?.currentRoute;
+  const simulation = currentAvailability === 'SIMULATION_AVAILABLE';
+  const workBuddyCheck = currentAvailability === 'WORKBUDDY_LOCAL_CHECK_REQUIRED';
+  const currentReady = simulation || workBuddyCheck || currentAvailability === 'AVAILABLE';
   const route = cliProbeAddress();
   const cliProbe = capability?.probe === 'AVAILABLE' && Boolean(route);
   const hasProbeKeyMode = !api && Boolean(route) && $('cliProbeRoute').checked;
+  const workbuddy = /^@huai_xin\/dsh-workbuddy\/(?:cn|intl)$/.test(provider.trim());
   $('editHeading').textContent = tr(item ? 'edit' : 'new');
   $('apiFields').hidden = !api;
   $('providerRow').hidden = engine === 'codex';
@@ -286,6 +352,26 @@ function renderDraft() {
   $('modelsBtn').hidden = !api;
   $('modelsBtn').disabled = Boolean(pending) || saving;
   $('cancel').disabled = !pending;
+  $('cancel').hidden = !pending;
+  $('apiProbePanel').hidden = !api && !hasProbeKeyMode;
+  $('testHeading').textContent = tr(api ? 'test' : 'officialTest');
+  $('currentRoutePanel').hidden = api;
+  const compositeWorkBuddyModel = engine === 'dsh' && workbuddy && model.includes('::');
+  $('currentProbe').disabled = saving || Boolean(pending) || !currentReady ||
+    (engine === 'dsh' && (!workbuddy || !model.trim() || compositeWorkBuddyModel));
+  $('currentProbe').textContent = tr(simulation ? 'runSimulation' : 'currentProbe');
+  $('currentConfirm').hidden = !currentReady || confirmation !== epoch;
+  $('currentTarget').textContent = [tr(engine === 'dsh' ? 'workbuddyMode' : 'subscriptionMode'),
+    engine === 'dsh' && workbuddy ? provider : '', model || tr('inherit')].filter(Boolean).join(' · ');
+  const currentHint = !currentReady ? (currentAvailability || capability?.error || 'checking') :
+    simulation ? 'simulationHint' : engine === 'dsh' ? 'workbuddyQuota' : 'codexQuota';
+  $('currentHint').textContent = [tr(currentHint),
+    workBuddyCheck ? tr('WORKBUDDY_LOCAL_CHECK_REQUIRED') : '',
+    currentReady && engine === 'dsh' && !workbuddy ? tr('chooseWorkBuddy') : '',
+    currentReady && compositeWorkBuddyModel ? tr('WORKBUDDY_MODEL_ID_REQUIRED') : ''].filter(Boolean).join(' ');
+  $('currentResult').textContent = pending?.kind === 'current-route' ? tr('working') :
+    lastCurrent?.request === 'not_sent' ? [resultText(lastCurrent), tr('currentBlocked')].join(' · ') :
+      !currentReady && (currentAvailability || capability?.error) ? tr('currentBlocked') : resultText(lastCurrent);
   $('target').textContent = [api ? $('baseUrl').value : (hasProbeKeyMode ? route : provider || engine), model || tr('inherit'),
     ...(engine === 'dsh' && provider ? [tr('cliRoute') + ' ' + tr(provider.startsWith('@huai_xin/dsh-workbuddy/') ? 'plugin' : 'direct')] : [])]
     .filter(Boolean).join(' · ');
@@ -294,10 +380,7 @@ function renderDraft() {
       : !model ? 'cliProbeModelRequired' : credentialStatus() === 'missing' ? 'CREDENTIAL_REQUIRED' : 'cliProbeHint';
   $('probeHint').textContent = tr(api ? 'apiHint' : aboutProbe) +
     (!api && aboutProbe !== 'cliProbeHint' ? ' ' + tr('cliProbeHint') : '');
-  $('result').textContent = pending ? tr('working') : last ?
-    [tr(last.code), last.at ? new Date(last.at).toLocaleString(lang) : '', Number.isFinite(last.durationMs) ? last.durationMs + ' ms' : '',
-      last.cleanup ? tr(last.cleanup.reason === 'local_request_aborted' ? 'localAborted' :
-        last.cleanup.status === 'confirmed' ? 'probeCleanupConfirmed' : 'cleanupWarn') : ''].filter(Boolean).join(' · ') : tr('notTested');
+  $('result').textContent = pending && pending.kind !== 'current-route' ? tr('working') : resultText(last);
   renderHealth();
 }
 
@@ -314,12 +397,15 @@ function render() {
   }
   $('editor').setAttribute('aria-labelledby', engine + 'Tab');
   const items = snapshot?.connections.filter((item) => item.engine === engine) || [];
-  const providerIds = engine === 'dsh' ? ['deepseek-official', 'deepseek-account'] : providers.map(([id]) => id);
+  const providerIds = engine === 'dsh' ? ['@huai_xin/dsh-workbuddy/cn', '@huai_xin/dsh-workbuddy/intl',
+    'deepseek-official', 'deepseek-account'] : providers.map(([id]) => id);
   $('providers').replaceChildren(...[...new Set([...providerIds, ...items.map((item) => item.provider)])]
     .filter(Boolean).map((id) => new Option(id)));
   if (engine !== 'api') {
     const catalog = engine === 'dsh' && $('provider').value.trim() !== 'deepseek-official' ? [] : local.get(engine)?.models || [];
-    $('models').replaceChildren(...[...new Set([...catalog, ...items.map((item) => item.model).filter(Boolean)])].map((model) => new Option(model)));
+    const savedModels = items.filter((item) => engine !== 'dsh' || item.provider === $('provider').value.trim())
+      .map((item) => item.model).filter(Boolean);
+    $('models').replaceChildren(...[...new Set([...catalog, ...savedModels])].map((model) => new Option(model)));
   }
   $('list').replaceChildren(...items.map((item) => {
     const button = document.createElement('button');
@@ -395,24 +481,32 @@ function editChanged(event) {
 }
 
 async function request(kind) {
-  if (saving || pending || !$('edit').reportValidity()) return;
-  if (requiresKey() && (forgetCredential || keyWasEdited) && !draftKey()) {
+  const currentRoute = kind === 'current-route';
+  if (saving || pending || (!currentRoute && !$('edit').reportValidity())) return;
+  if (!currentRoute && requiresKey() && (forgetCredential || keyWasEdited) && !draftKey()) {
     setResult({ code: 'CREDENTIAL_REQUIRED' });
     return;
   }
-  const data = draft();
+  const item = current();
+  const data = currentRoute ? {
+    ...(item ? { id: item.id, revision: item.revision } : {}),
+    engine, model: $('model').value.trim(), effort: $('effort').value,
+    ...(engine === 'dsh' ? { provider: $('provider').value.trim() } : {}),
+  } : draft();
+  const record = (value) => { if (currentRoute) lastCurrent = value; else last = value; };
   const id = crypto.randomUUID();
   const version = epoch;
-  const operation = { id, cancelled: false };
+  const operation = { id, kind, cancelled: false };
   pending = operation;
-  last = undefined;
-  hideKeyInput();
+  record(undefined);
+  if (!currentRoute) hideKeyInput();
   renderDraft();
   try {
-    const result = await rpc({ op: kind, draft: data, id });
-    if (epoch !== version || result.id !== id || result.revision !== (data.revision || 0)) return;
+    const result = await rpc({ op: kind, draft: data, id, ...(currentRoute ? { confirmed: true } : {}) });
+    if (epoch !== version || result.id !== id || result.engine !== data.engine ||
+        result.revision !== (data.revision || 0)) return;
     if (operation.cancelled && result.code !== 'CANCELLED') {
-      last = cancelledWithoutEvidence();
+      record(cancelledWithoutEvidence());
       return;
     }
     if (result.models) {
@@ -423,9 +517,9 @@ async function request(kind) {
       }));
       result.code = 'modelFetched';
     }
-    last = result;
+    record(result);
   } catch (error) {
-    if (epoch === version) last = operation.cancelled ? cancelledWithoutEvidence() : { code: error.message };
+    if (epoch === version) record(operation.cancelled ? cancelledWithoutEvidence() : { code: error.message });
   } finally {
     if (pending === operation) pending = undefined;
     renderDraft();
@@ -483,6 +577,21 @@ $('forgetSecret').addEventListener('click', () => {
 });
 $('modelsBtn').addEventListener('click', () => { void request('models'); });
 $('probe').addEventListener('click', () => { void request('probe'); });
+$('currentProbe').addEventListener('click', () => {
+  confirmation = epoch;
+  renderDraft();
+  $('confirmCurrentProbe').focus();
+});
+$('confirmCurrentProbe').addEventListener('click', () => {
+  if (confirmation !== epoch || $('currentProbe').disabled) return;
+  confirmation = undefined;
+  void request('current-route');
+});
+$('dismissCurrentProbe').addEventListener('click', () => {
+  confirmation = undefined;
+  renderDraft();
+  $('currentProbe').focus();
+});
 $('cancel').addEventListener('click', cancel);
 $('edit').addEventListener('input', (event) => { if (event.target.id !== 'preset') editChanged(event); });
 $('preset').addEventListener('change', () => {

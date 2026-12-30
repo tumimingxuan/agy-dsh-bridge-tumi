@@ -4,14 +4,76 @@ import { once } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { performance } from 'node:perf_hooks';
 import { promisify } from 'node:util';
 import { createConnectionChecks } from '../src/connection-checks.mjs';
 import { createConnectionStore } from '../src/connections.mjs';
 import { startSettings } from '../src/settings-server.mjs';
+import { stopOwnedChild } from '../src/stop-child.mjs';
 import { ROOT_DIR } from '../src/store.mjs';
 import { apiFixture, closeServer, makeCliFixtures, settingsClient } from './connection-test.mjs';
 
 const exec = promisify(execFile);
+
+class BrowserDeadline extends Error {}
+export class BrowserReportError extends Error {}
+class BrowserCommandError extends Error {
+  constructor(method, status) { super(status); this.method = method; }
+}
+
+async function withDeadline(action, ms) {
+  let timer;
+  try {
+    return await Promise.race([Promise.resolve().then(action), new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new BrowserDeadline()), ms);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
+async function runBrowserCase(action, cleanupTimeout = 7000) {
+  const cleanup = new Map();
+  const started = performance.now();
+  let stage = 'setup';
+  let first;
+  try {
+    await action((next) => { stage = next; }, (name, close) => { cleanup.set(name, close); });
+  } catch (error) {
+    const diagnostic = error instanceof BrowserCommandError ? ' ' + error.method + ' ' + error.message : '';
+    first = 'page ' + stage + diagnostic + ' (' + Math.round(performance.now() - started) + ' ms)';
+  }
+  const failures = await Promise.all([...cleanup].map(async ([name, close]) => {
+    const started = performance.now();
+    try { await withDeadline(close, cleanupTimeout); }
+    catch (error) {
+      return 'cleanup ' + name + ' ' + (error instanceof BrowserDeadline ? 'timed out' : 'failed') +
+        ' (' + Math.round(performance.now() - started) + ' ms)';
+    }
+  }));
+  const report = [first, ...failures].filter(Boolean);
+  if (report.length) throw new BrowserReportError(report.join(' | '));
+}
+
+export async function testBrowserFailureReporting() {
+  for (const [pageFails, cleanupFails] of [[true, false], [false, true], [true, true]]) {
+    let siblingClosed = false;
+    const result = runBrowserCase(async (stage, defer) => {
+      defer('browser', () => cleanupFails ? Promise.reject(new Error('FICTIONAL_TOKEN')) : undefined);
+      defer('service', () => { siblingClosed = true; });
+      stage('navigation');
+      if (pageFails) throw new Error('FICTIONAL_PAGE_BODY');
+    });
+    await assert.rejects(result, ({ message }) => {
+      assert.equal(message.startsWith('page navigation ('), pageFails);
+      assert.equal(message.includes('cleanup browser failed ('), cleanupFails);
+      assert.ok(!message.includes('FICTIONAL_'));
+      return true;
+    });
+    assert.equal(siblingClosed, true);
+  }
+  await assert.rejects(runBrowserCase(async (_, defer) => {
+    defer('browser', () => new Promise(() => {}));
+  }, 15), /cleanup browser timed out \(\d+ ms\)/);
+}
 
 async function waitFor(action, label) {
   for (let attempt = 0; attempt < 250; attempt++) {
@@ -22,7 +84,7 @@ async function waitFor(action, label) {
   assert.fail(label);
 }
 
-async function startBrowser(binary, dir) {
+async function startBrowser(binary, dir, defer) {
   const profile = path.join(dir, 'isolated Chromium');
   const child = spawn(binary, [
     '--headless', '--disable-background-networking', '--disable-component-update', '--disable-sync',
@@ -31,56 +93,93 @@ async function startBrowser(binary, dir) {
     '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1',
     '--user-data-dir=' + profile, 'about:blank',
   ], { windowsHide: true, stdio: 'ignore' });
-  const closed = once(child, 'exit');
+  let exited = false;
+  let stopping = false;
+  const closed = once(child, 'exit').catch(() => {}).then(() => { exited = true; });
   const active = path.join(profile, 'DevToolsActivePort');
   let ws;
-  try {
-    const [port, browserPath] = await waitFor(() => fs.existsSync(active) &&
-      fs.readFileSync(active, 'utf8').trim().split(/\r?\n/), 'Chromium debugging port unavailable');
-    ws = new WebSocket('ws://127.0.0.1:' + port + browserPath);
-    await new Promise((resolve, reject) => {
-      ws.addEventListener('open', resolve, { once: true });
-      ws.addEventListener('error', reject, { once: true });
-    });
-    const callbacks = new Map();
-    let nextId = 0;
-    ws.addEventListener('message', ({ data }) => {
-      const { id, result, error } = JSON.parse(data);
-      const callback = callbacks.get(id);
-      if (!callback) return;
-      callbacks.delete(id);
-      callback(error, result);
-    });
-    const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
-      const id = ++nextId;
-      const timer = setTimeout(() => {
-        callbacks.delete(id);
-        reject(new Error('Chromium timed out in ' + method));
-      }, 8000);
-      callbacks.set(id, (error, result) => {
-        clearTimeout(timer);
-        if (error) reject(new Error('Chromium failed in ' + method));
-        else resolve(result);
-      });
-      ws.send(JSON.stringify({ id, method, params, sessionId }));
-    });
-    const { targetId } = await send('Target.createTarget', { url: 'about:blank' });
-    const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true });
-    const page = (method, params) => send(method, params, sessionId);
-    const evaluate = async (expression) => {
-      const result = await page('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
-      if (result.exceptionDetails) throw new Error('Browser test script error');
-      return result.result.value;
-    };
-    return { page, evaluate, close: async () => {
-      try { await send('Browser.close'); } finally { ws.close(); await closed; }
-    } };
-  } catch (error) {
-    ws?.close();
-    child.kill();
-    await closed.catch(() => {});
+  let send;
+  defer('browser', async () => {
+    stopping = true;
+    try {
+      if (send && ws.readyState === WebSocket.OPEN) {
+        await withDeadline(async () => {
+          // Chromium can exit before acknowledging Browser.close.
+          const closing = send('Browser.close');
+          await Promise.race([closing.catch(() => closed), closed]);
+          await closed;
+        }, 2200);
+      } else if (!exited) {
+        await stopOwnedChild(child);
+        await withDeadline(() => closed, 1000);
+      }
+    } catch (error) {
+      await stopOwnedChild(child);
+      throw error;
+    } finally {
+      ws?.close();
+      child.unref();
+    }
+  });
+  const [port, browserPath] = await withDeadline(async () => {
+    while (!exited && !stopping) {
+      const lines = fs.existsSync(active) && fs.readFileSync(active, 'utf8').trim().split(/\r?\n/);
+      if (lines && /^\d+$/.test(lines[0]) && lines[1]?.startsWith('/devtools/browser/')) return lines;
+      await delay(35);
+    }
+    throw new BrowserCommandError('DevToolsActivePort', 'browser exited');
+  }, 10_000).catch((error) => {
+    if (error instanceof BrowserDeadline) throw new BrowserCommandError('DevToolsActivePort', 'timed out');
     throw error;
-  }
+  });
+  ws = new WebSocket('ws://127.0.0.1:' + port + browserPath);
+  await withDeadline(() => new Promise((resolve, reject) => {
+    ws.addEventListener('open', resolve, { once: true });
+    ws.addEventListener('error', reject, { once: true });
+  }), 5000);
+  const callbacks = new Map();
+  let runtimeErrors = 0;
+  let nextId = 0;
+  ws.addEventListener('message', ({ data }) => {
+    const { id, result, error, method } = JSON.parse(data);
+    if (method === 'Runtime.exceptionThrown') runtimeErrors++;
+    const callback = callbacks.get(id);
+    if (!callback) return;
+    callbacks.delete(id);
+    callback(error, result);
+  });
+  ws.addEventListener('close', () => {
+    for (const callback of callbacks.values()) callback(true);
+    callbacks.clear();
+  });
+  send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
+    const id = ++nextId;
+    const timer = setTimeout(() => {
+      callbacks.delete(id);
+      reject(new BrowserCommandError(method, 'timed out'));
+    }, 8000);
+    callbacks.set(id, (error, result) => {
+      clearTimeout(timer);
+      if (error) reject(new BrowserCommandError(method, 'failed'));
+      else resolve(result);
+    });
+    try { ws.send(JSON.stringify({ id, method, params, sessionId })); }
+    catch {
+      clearTimeout(timer);
+      callbacks.delete(id);
+      reject(new BrowserCommandError(method, 'disconnected'));
+    }
+  });
+  const { targetId } = await send('Target.createTarget', { url: 'about:blank' });
+  const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true });
+  const page = (method, params) => send(method, params, sessionId);
+  await page('Runtime.enable');
+  const evaluate = async (expression) => {
+    const result = await page('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+    if (result.exceptionDetails) throw new BrowserCommandError('Runtime.evaluate', 'script error');
+    return result.result.value;
+  };
+  return { page, evaluate, runtimeErrors: () => runtimeErrors };
 }
 
 export async function testConnectionBrowser(dir, options) {
@@ -93,23 +192,28 @@ export async function testConnectionBrowser(dir, options) {
   }
   const secret = 'SYNTHETIC_BROWSER_ONLY_KEY_486';
   const rotatedApiKey = 'SYNTHETIC_BROWSER_API_ROTATED_157';
-  const mock = apiFixture('browser-fixture', process.platform === 'win32' ? secret : '');
-  const origin = await mock.listen();
-  const dirSettings = path.join(dir, 'settings fixture');
-  const store = createConnectionStore(dirSettings);
-  const cli = await makeCliFixtures(dir);
-  const cliKeys = { dsh: 'SYNTHETIC_BROWSER_DSH_KEY', codex: 'SYNTHETIC_BROWSER_CODEX_KEY' };
-  const rotatedCliKeys = { dsh: 'SYNTHETIC_BROWSER_DSH_ROTATED', codex: 'SYNTHETIC_BROWSER_CODEX_ROTATED' };
-  const cliModels = { dsh: 'deepseek-flash', codex: 'mock-codex' };
-  const rotatedCliModels = { dsh: 'deepseek-v4-pro', codex: 'mock-codex-next' };
-  const checksFor = (currentStore) => createConnectionChecks({
-    store: currentStore, env: cli.env, request: cli.request, expectedDshProfile: cli.expectedDshProfile,
-  });
-  let service = await startSettings({ port: 0, store, checks: checksFor(store) });
-  let browser;
-  const shotDir = process.env.DSH_BRIDGE_TEST_SCREENSHOTS;
-  try {
-    browser = await startBrowser(binary, dir);
+  await runBrowserCase(async (stage, defer) => {
+    const mock = apiFixture('browser-fixture', process.platform === 'win32' ? secret : '');
+    defer('api fixture', () => closeServer(mock.server));
+    const origin = await mock.listen();
+    const dirSettings = path.join(dir, 'settings fixture');
+    const store = createConnectionStore(dirSettings);
+    const cli = await makeCliFixtures(dir);
+    defer('cli fixture', () => closeServer(cli.server));
+    const cliKeys = { dsh: 'SYNTHETIC_BROWSER_DSH_KEY', codex: 'SYNTHETIC_BROWSER_CODEX_KEY' };
+    const rotatedCliKeys = { dsh: 'SYNTHETIC_BROWSER_DSH_ROTATED', codex: 'SYNTHETIC_BROWSER_CODEX_ROTATED' };
+    const cliModels = { dsh: 'deepseek-flash', codex: 'mock-codex' };
+    const rotatedCliModels = { dsh: 'deepseek-v4-pro', codex: 'mock-codex-next' };
+    const checksFor = (currentStore, simulate = true) => createConnectionChecks({
+      store: currentStore, env: cli.env, request: cli.request, expectedDshProfile: cli.expectedDshProfile,
+      expectedWorkBuddy: cli.expectedWorkBuddy,
+      simulation: simulate, policyKnown: cli.policyKnown,
+    });
+    let service = await startSettings({ port: 0, store, checks: checksFor(store) });
+    defer('settings server', () => closeServer(service.server));
+    const shotDir = process.env.DSH_BRIDGE_TEST_SCREENSHOTS;
+    stage('browser launch');
+    const browser = await startBrowser(binary, dir, defer);
     const { page, evaluate } = browser;
     const click = async (id) => {
       const point = await evaluate(`(() => {
@@ -130,6 +234,12 @@ export async function testConnectionBrowser(dir, options) {
       input.dispatchEvent(new Event('input', { bubbles: true }));
     })()`);
     const text = (id) => evaluate('document.getElementById(' + JSON.stringify(id) + ')?.textContent || ""');
+    const confirmRoute = async () => {
+      const count = cli.currentCalls.length;
+      await click('currentProbe');
+      assert.equal(cli.currentCalls.length, count);
+      await click('confirmCurrentProbe');
+    };
     const untilText = (id, contains) => waitFor(async () => (await text(id)).includes(contains), id + ' expected ' + contains);
     const enterKey = async (key) => {
       await click('editSecret');
@@ -164,10 +274,48 @@ export async function testConnectionBrowser(dir, options) {
       await waitFor(() => evaluate('!document.querySelector("#settings").hidden'), 'settings did not unlock');
       assert.equal(await evaluate('document.querySelector("#access").value'), '');
     };
+    const screenshot = async (name) => {
+      if (!shotDir) return;
+      fs.mkdirSync(shotDir, { recursive: true });
+      await evaluate('window.scrollTo(0, 0)');
+      const { data } = await page('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+      fs.writeFileSync(path.join(shotDir, name), Buffer.from(data, 'base64'));
+    };
 
+    stage('unlock');
     await layout(1280, 950);
     await open('en');
+    if (process.platform === 'win32') {
+      for (const engine of ['dsh', 'codex']) {
+        stage(engine + ' current route');
+        await click(engine + 'Tab');
+        if (engine === 'dsh') {
+          await fill('provider', '@huai_xin/dsh-workbuddy/cn');
+          await fill('model', 'fictional-wb');
+        }
+        const count = cli.currentCalls.length;
+        assert.equal(await evaluate('document.querySelector("#credentialControls").hidden'), true);
+        await untilText('currentProbe', 'Run simulation');
+        await confirmRoute();
+        await untilText('currentResult', 'Simulation passed');
+        assert.equal(cli.currentCalls.length, count + 1);
+        assert.equal(cli.calls.length, 0);
+        assert.equal(mock.calls.length, 0);
+        await fill('model', engine === 'dsh' ? 'fictional-next' : 'mock-codex-next');
+        await untilText('currentResult', 'Not tested');
+        cli.setCurrentBehavior('hold');
+        await confirmRoute();
+        await waitFor(() => cli.currentCalls.length === count + 2, 'current route did not start');
+        await fill('model', engine === 'dsh' ? 'fictional-retarget' : 'mock-codex');
+        cli.releaseCurrent();
+        await waitFor(() => evaluate('!document.getElementById("currentProbe").disabled'), 'current route cancellation did not settle');
+        await untilText('currentResult', 'Not tested');
+        cli.setCurrentBehavior('OK');
+        await click('new');
+      }
+    }
     for (const engine of ['dsh', 'codex']) {
+      stage(engine + ' settings');
       await click(engine + 'Tab');
       await untilText('healthText', engine === 'dsh' ? '0.4.0-rc.2' : '0.180.0');
       await fill('name', engine === 'dsh' ? 'Fictional DSH' : 'Fictional Codex');
@@ -177,6 +325,7 @@ export async function testConnectionBrowser(dir, options) {
       await fill('model', cliModels[engine]);
       const before = cli.calls.length;
       if (process.platform === 'win32') {
+        await click('advancedToggle');
         await click('cliProbeRoute');
         await enterKey(cliKeys[engine]);
         await click('probe');
@@ -215,6 +364,7 @@ export async function testConnectionBrowser(dir, options) {
         await untilText('result', 'Not tested');
       }
     }
+    stage('api settings');
     await click('apiTab');
     await fill('name', 'Fictional API');
     await fill('provider', 'fictional-browser');
@@ -327,35 +477,41 @@ export async function testConnectionBrowser(dir, options) {
     await click('probe');
     await untilText('result', 'Probe succeeded');
 
-    const screenshots = [
-      ['connections-wide-en.png', 1280, 1200, 'en', 'api'],
-      ['connections-wide-zh.png', 1280, 1200, 'zh', 'dsh'],
-      ['connections-narrow-zh.png', 430, 1580, 'zh', 'api'],
-      ['connections-narrow-en.png', 430, 1400, 'en', 'codex'],
+    stage('screenshots');
+    const layouts = [
+      [1280, 1200, 'en', { api: 'connections-wide-en.png' }],
+      [1280, 1200, 'zh', { dsh: 'connections-wide-zh.png' }],
+      [430, 1580, 'zh', { api: 'connections-narrow-zh.png' }],
+      [430, 1400, 'en', { codex: 'connections-narrow-en.png' }],
     ];
     let lang = 'en';
-    for (const [name, width, height, nextLang, tab] of screenshots) {
+    for (const [width, height, nextLang, screenshots] of layouts) {
       await layout(width, height);
       if (lang !== nextLang) { await click('language'); lang = nextLang; }
-      await click(tab + 'Tab');
-      assert.equal(await evaluate('document.documentElement.lang'), lang === 'en' ? 'en' : 'zh-CN');
-      assert.equal(await evaluate('document.getElementById(' + JSON.stringify(tab + 'Tab') + ').getAttribute("aria-selected")'), 'true');
-      assert.ok(await evaluate('document.documentElement.scrollWidth <= innerWidth'), 'settings overflows viewport');
-      assert.ok(!(await evaluate('document.documentElement.innerHTML')).includes(secret));
-      if (tab !== 'api' && process.platform === 'win32') {
-        await waitFor(() => evaluate('!document.getElementById("probe").disabled'), 'CLI probe unavailable');
-        await click('probe');
-        await untilText('result', lang === 'en' ? 'Probe succeeded' : '测通成功');
-      }
-      for (const key of Object.values(cliKeys)) assert.ok(!(await evaluate('document.documentElement.innerHTML')).includes(key));
-      if (shotDir) {
-        fs.mkdirSync(shotDir, { recursive: true });
-        await evaluate('window.scrollTo(0, 0)');
-        const { data } = await page('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
-        fs.writeFileSync(path.join(shotDir, name), Buffer.from(data, 'base64'));
+      for (const tab of ['dsh', 'codex', 'api']) {
+        if (await evaluate('document.querySelector("[aria-selected=true]").id') !== tab + 'Tab') {
+          await click(tab + 'Tab');
+        }
+        assert.equal(await evaluate('document.documentElement.lang'), lang === 'en' ? 'en' : 'zh-CN');
+        assert.equal(await evaluate('document.getElementById(' + JSON.stringify(tab + 'Tab') + ').getAttribute("aria-selected")'), 'true');
+        assert.ok(await evaluate('document.documentElement.scrollWidth <= innerWidth'), 'settings overflows viewport');
+        const name = screenshots[tab];
+        if (name && tab !== 'api' && process.platform === 'win32') {
+          await click('new');
+          if (tab === 'dsh') {
+            await fill('provider', '@huai_xin/dsh-workbuddy/intl');
+            await fill('model', 'fictional-screenshot-model');
+          }
+          await confirmRoute();
+          await untilText('currentResult', lang === 'en' ? 'Simulation passed' : '模拟通过');
+        }
+        const html = await evaluate('document.documentElement.innerHTML');
+        for (const key of [secret, ...Object.values(cliKeys)]) assert.ok(!html.includes(key));
+        if (name) await screenshot(name);
       }
     }
 
+    stage('navigation history');
     if (process.platform === 'win32') {
       await click('apiTab');
       await enterKey(secret);
@@ -368,6 +524,7 @@ export async function testConnectionBrowser(dir, options) {
         'return to settings restored an unlocked page');
       assert.ok(await keyInputEmpty());
     }
+    stage('settings restart');
     await closeServer(service.server);
     const restarted = createConnectionStore(dirSettings);
     service = await startSettings({ port: 0, store: restarted, checks: checksFor(restarted) });
@@ -383,6 +540,7 @@ export async function testConnectionBrowser(dir, options) {
     if (process.platform === 'win32') {
       for (const engine of ['dsh', 'codex']) {
         await click(engine + 'Tab');
+        await untilText('currentResult', 'Not tested');
         assert.equal(await evaluate('document.querySelector("#model").value'), rotatedCliModels[engine]);
         assert.ok(await keyInputEmpty());
         assert.ok(storedCliKey(restarted, engine) === rotatedCliKeys[engine]);
@@ -409,8 +567,80 @@ export async function testConnectionBrowser(dir, options) {
       assert.ok(!(await evaluate('document.documentElement.innerHTML')).includes(key), 'fixture key echoed by settings page');
     }
     assert.equal(await evaluate('localStorage.length + sessionStorage.length'), 0);
-    console.log('[PASS] browser API/DSH/Codex draft probe and models before save, rotation, cancel/retarget/expiry, restart and formal tasks');
-  } finally {
-    await Promise.all([browser?.close(), closeServer(service.server), closeServer(mock.server), closeServer(cli.server)]);
-  }
+    if (process.platform === 'win32') {
+      stage('production account route result and preflight refusal');
+      await closeServer(service.server);
+      const production = createConnectionStore(path.join(dir, 'production settings fixture'));
+      service = await startSettings({ port: 0, store: production, checks: checksFor(production, false) });
+      const counters = [cli.currentCalls.length, cli.calls.length, mock.calls.length];
+      await layout(1280, 1000);
+      await open('zh');
+      for (const [engine, lang, width, height] of [
+        ['dsh', 'zh', 1280, 1000],
+        ['codex', 'en', 430, 1500],
+      ]) {
+        stage(engine + ' production settings with fictional CLI');
+        await layout(width, height);
+        if (lang === 'en') await click('language');
+        if (engine === 'dsh') {
+          const patch = path.join(cli.testHome, 'cordis.patch.yml');
+          fs.writeFileSync(patch, JSON.stringify([{ insert: [{ id: 'fixture-extra', name: 'fixture-extension' }] }]), { flag: 'wx' });
+          try {
+            await click('dshTab');
+            await fill('provider', '@huai_xin/dsh-workbuddy/cn');
+            await fill('model', 'fictional-wb');
+            await untilText('currentHint', '确认后 DSH 会在本机检查补丁');
+            await click('currentProbe');
+            assert.deepEqual([cli.currentCalls.length, cli.calls.length, mock.calls.length], counters);
+            await click('confirmCurrentProbe');
+            await untilText('currentResult', '生效配置与隔离基准不同');
+            await untilText('currentResult', '未发出请求');
+            assert.equal(await evaluate('document.querySelector("#currentConfirm").hidden'), true);
+            assert.deepEqual([cli.currentCalls.length, cli.calls.length, mock.calls.length], counters);
+            await screenshot('route-preflight-dsh-zh.png');
+            const packageFile = path.join(path.dirname(cli.pluginEntry), '..', 'package.json');
+            const original = fs.readFileSync(packageFile);
+            try {
+              const pkg = JSON.parse(original);
+              pkg.version = '99.0.0';
+              fs.writeFileSync(packageFile, JSON.stringify(pkg));
+              await confirmRoute();
+              await untilText('currentResult', 'WorkBuddy 版本未经本功能审核');
+              await untilText('currentResult', '未发出请求');
+              await click('language');
+              await untilText('currentResult', 'The installed WorkBuddy version has not been reviewed');
+              await click('language');
+              assert.deepEqual([cli.currentCalls.length, cli.calls.length, mock.calls.length], counters);
+            } finally { fs.writeFileSync(packageFile, original); }
+            fs.writeFileSync(patch, JSON.stringify([{ id: 'agent-default-model', config: { model: 'fixture-home-default' } }]));
+          } catch (error) {
+            fs.unlinkSync(patch);
+            throw error;
+          }
+        } else await click(engine + 'Tab');
+        await waitFor(() => evaluate('!document.querySelector("#currentProbe").disabled'), 'production route test unavailable');
+        assert.equal(await evaluate('document.querySelector("#credentialControls").hidden'), true);
+        await click('currentProbe');
+        assert.equal(cli.currentCalls.length, counters[0] + (engine === 'codex' ? 1 : 0));
+        assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
+        await screenshot('route-confirm-' + engine + '-' + lang + '.png');
+        await click('confirmCurrentProbe');
+        await untilText('currentResult', lang === 'en' ? 'unverified' : '未核实');
+        await screenshot('route-unverified-' + engine + '-' + lang + '.png');
+        if (engine === 'dsh') fs.unlinkSync(path.join(cli.testHome, 'cordis.patch.yml'));
+        if (engine === 'codex') {
+          fs.writeFileSync(cli.statusMarker, 'API key configured');
+          try {
+            await confirmRoute();
+            await untilText('currentResult', 'No request sent');
+            await screenshot('route-preflight-codex-en.png');
+          } finally { fs.unlinkSync(cli.statusMarker); }
+        }
+      }
+      assert.deepEqual([cli.currentCalls.length, cli.calls.length, mock.calls.length], [counters[0] + 2, counters[1], counters[2]]);
+      assert.equal(production.list().connections.length, 0);
+    }
+    assert.equal(browser.runtimeErrors(), 0);
+  });
+  console.log('[PASS] browser API/DSH/Codex drafts, cancellation, restart, formal tasks and zero uncaught page errors');
 }
