@@ -64,8 +64,7 @@ node "$HOME/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs" \
 # 3) Universal OpenAI-compatible API engine (DeepSeek / OpenRouter / Ollama / LM Studio)
 node "$HOME/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs" \
   --engine api --mission "$MISSION_ID" --worker writer \
-  --base-url "https://api.deepseek.com/v1" --api-key-env DEEPSEEK_API_KEY \
-  --model deepseek-chat --prompt "Summarize today's commits" --json
+  --connection default --prompt "Summarize today's commits" --json
 ```
 
 ### 2. Install into Antigravity Plugins
@@ -74,7 +73,7 @@ node "$HOME/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs" \
 ```bash
 git clone https://github.com/tumimingxuan/agy-dsh-bridge-tumi.git ~/.gemini/config/plugins/agy-dsh-bridge-tumi
 cd ~/.gemini/config/plugins/agy-dsh-bridge-tumi
-npm install
+npm ci
 npm run build:ui
 ```
 
@@ -82,7 +81,7 @@ npm run build:ui
 ```powershell
 git clone https://github.com/tumimingxuan/agy-dsh-bridge-tumi.git "$HOME\.gemini\config\plugins\agy-dsh-bridge-tumi"
 Set-Location "$HOME\.gemini\config\plugins\agy-dsh-bridge-tumi"
-npm install
+npm ci
 npm run build:ui
 ```
 
@@ -91,6 +90,22 @@ npm run build:ui
 Antigravity automatically discovers the plugin once installed. Open **DSH 协同面板** from the right sidebar `+` menu (or let the bundled skill `agy-dsh-bridge-tumi` open and drive it automatically whenever you delegate work to DSH).
 
 > **Note on Model Skins:** Built-in skins (including MiniMax, Hunyuan, Claude, ChatGPT, etc.) are visual avatars mapped to whatever models you already configured in your local DSH setup; this plugin does not include third-party API keys or hosted billing.
+
+### Connection settings
+
+1. After installing and building, run `npm run connections` in an interactive terminal in the plugin folder. Keep it open while configuring.
+2. In the dashboard, choose **Connections** and a tab, then click **Open local settings**. If the host blocks the link, open `http://127.0.0.1:47841/` in a local browser. Enter the session code shown in the terminal. Closing the dashboard drawer returns to the same mission and conversation. Press **Ctrl+C** in the terminal to end the settings session.
+3. DSH uses explicit provider and model IDs. Enter plugin provider IDs as configured by DSH. Codex can follow its own model configuration or use an explicit model and reasoning effort. Use **Rescan** for CLI installation and version information. Codex sign-in is shown as unknown in this release. To choose a trusted Codex binary, run `npm run connections -- --select-codex` in an interactive terminal. The Codex tab can restore autodetection.
+4. For API connections, choose a preset or enter your provider ID and address. Use **Fetch models** or enter a model manually. **Save only** changes the saved entry. **Save and select** and **Make default** set the default for the engine. AGY explicitly chooses a saved ID or `--connection default` for each new dispatch. Deleting a default clears that selection.
+5. **Test current configuration** sends one fixed short request to the API address and may incur charges. The target and model are shown before the click. The probe has an approximately 20-second deadline, an output budget and a Cancel button. It runs independently of tasks, usage counters and session history. Cancel only confirms that the local request stopped. The provider may already have accepted or billed it. A model list or local check alone does not establish inference success. DSH and Codex are limited to local checks until their tools and session history can be isolated.
+
+For authenticated API connections, enter the key in the protected local window. Windows CurrentUser DPAPI encrypts it with a binding to the connection ID, provider and normalized endpoint. Bridge stores settings in `%LOCALAPPDATA%/agy-dsh-bridge/connections` on Windows, and under `$XDG_CONFIG_HOME` or `~/.config` on other platforms. Session codes stay in memory and the terminal. The window only shows whether an API key is configured after save. Authenticated saves fail safely when DPAPI is unavailable. Explicit anonymous loopback remains available. Moving an encrypted configuration to another user or machine can require re-entering keys.
+
+A changed provider or address requires a new binding. Remote services require HTTPS, and HTTP requires explicit loopback selection. Addresses cannot include embedded credentials, queries or fragments. Redirects are rejected. Anonymous loopback requests omit authorization. The protected loopback server checks its host, the browser origin and the session code. MCP tools expose dashboard functions, with no settings mutation or probe capability. Keep the settings terminal and session code private.
+
+**Migrating 1.1.x API dispatches.** Create an API connection locally, set its key again, and change AGY's runner arguments to `--engine api --connection <id>` or `--connection default` with `--engine api`. The old `--api-key`, `--api-key-env` and implicit API URL/key environment fallbacks are retired. Explicit `--base-url` and `--model` remain available for anonymous loopback. The runner scopes new API history to the chosen connection revision, address and model. Existing mission records remain readable. The old `--codex-cmd` argument is replaced by the interactive local selector. Explicit DSH and Codex model arguments remain supported. Default read-only permissions are unchanged.
+
+See the [round-four verification record](./docs/round4-verification.md) for commands, screenshots and limits.
 
 ### 3. Optional Environment Variables
 

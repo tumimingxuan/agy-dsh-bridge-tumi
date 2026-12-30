@@ -2,10 +2,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { atomicWriteJson, tryAcquireProcessLock } from './store.mjs';
+import { ConnectionError } from './connections.mjs';
 
 const REASONING_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+
+export function cliEnvironment(engine, env = process.env) {
+  const common = /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|SYSTEMDRIVE|TEMP|TMP|TMPDIR|USERPROFILE|HOME|APPDATA|LOCALAPPDATA|PROGRAMDATA|PROGRAMFILES(?:\(X86\))?|LANG|LC_ALL|TERM|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_CACHE_HOME)$/i;
+  const profile = engine === 'codex' ? /^(CODEX_HOME)$/i : /^(DSH_HOME)$/i;
+  return Object.fromEntries(Object.entries(env).filter(([name]) => common.test(name) || profile.test(name)));
+}
 
 function findBinaryInPath(binName, pathEnv = process.env.PATH || '') {
   const dirs = String(pathEnv || '').split(path.delimiter).filter(Boolean);
@@ -26,9 +34,47 @@ export function normalizeOpenAiBaseUrl(rawUrl) {
 
 export function redactSecret(text, secret) {
   const str = String(text ?? '');
-  const sec = String(secret || '').trim();
-  if (!sec || sec.length < 6) return str;
-  return str.split(sec).join('***');
+  const variants = secretVariants(secret);
+  const marker = variants.some((value) => '***'.includes(value)) ? '' : '***';
+  return variants.reduce((result, value) => result.split(value).join(marker), str);
+}
+
+function secretVariants(secret) {
+  const key = String(secret || '').trim();
+  if (!key) return [];
+  return [...new Set([key, encodeURIComponent(key), JSON.stringify(key).slice(1, -1)])]
+    .sort((left, right) => right.length - left.length);
+}
+
+export function apiHttpCode(status) {
+  if (status >= 300 && status < 400) return 'REDIRECT_REJECTED';
+  if (status === 401 || status === 403) return 'AUTH_FAILED';
+  if (status === 404) return 'MODEL_NOT_FOUND';
+  if (status === 429) return 'RATE_LIMITED';
+  return 'HTTP_FAILED';
+}
+
+export async function readBoundedApiJson(body, limit) {
+  if (!body) throw new ConnectionError('EMPTY_REPLY');
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of body) {
+    size += chunk.length;
+    if (size > limit) throw new ConnectionError('RESPONSE_LIMIT');
+    chunks.push(chunk);
+  }
+  if (!size) throw new ConnectionError('EMPTY_REPLY');
+  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+  catch { throw new ConnectionError('PROTOCOL_ERROR'); }
+}
+
+async function readApiBadRequest(body) {
+  try {
+    const payload = await readBoundedApiJson(body, 16 * 1024);
+    return payload?.error || {};
+  } catch {
+    return {};
+  }
 }
 
 // ============================================================================
@@ -37,7 +83,7 @@ export function redactSecret(text, secret) {
 
 let cachedWinCodexAppxBin = null;
 
-function discoverCodexDesktopBins(home = os.homedir(), env = process.env) {
+function discoverCodexDesktopBins(home = os.homedir(), env = process.env, inspectDesktopConfig = true) {
   const found = [];
   const push = (p) => {
     const clean = String(p || '').trim();
@@ -47,7 +93,7 @@ function discoverCodexDesktopBins(home = os.homedir(), env = process.env) {
   if (process.platform === 'win32') {
     const codexHome = env.CODEX_HOME || path.join(home, '.codex');
     const cfgPath = path.join(codexHome, 'config.toml');
-    if (fs.existsSync(cfgPath)) {
+    if (inspectDesktopConfig && fs.existsSync(cfgPath)) {
       try {
         const cfg = fs.readFileSync(cfgPath, 'utf8');
         const m = /([A-Za-z]:[\\/]+[^"'\r\n]*?WindowsApps[\\/]+OpenAI\.Codex_[^\\/"'\r\n]+)/i.exec(cfg);
@@ -101,7 +147,7 @@ function discoverCodexDesktopBins(home = os.homedir(), env = process.env) {
   return found;
 }
 
-export function detectCodexCli({ customPath = '', home = os.homedir(), env = process.env } = {}) {
+export function detectCodexCli({ customPath = '', home = os.homedir(), env = process.env, inspectDesktopConfig = true } = {}) {
   const candidates = [];
   const push = (p, source) => {
     const clean = String(p || '').trim().replace(/^["']|["']$/g, '');
@@ -133,7 +179,7 @@ export function detectCodexCli({ customPath = '', home = os.homedir(), env = pro
     push(path.join(home, '.bun', 'bin', 'codex'), 'bun-global');
   }
 
-  for (const dp of discoverCodexDesktopBins(home, env)) {
+  for (const dp of discoverCodexDesktopBins(home, env, inspectDesktopConfig)) {
     push(dp, 'desktop-app');
   }
 
@@ -414,7 +460,7 @@ export function normalizeCodexEvent(ev, tracker) {
 // Engine 2: Universal OpenAI-Compatible Chat Completions API (SSE Streaming)
 // ============================================================================
 
-async function* iterSseFromBody(body, signal) {
+async function* iterSseFromBody(body, signal, limit = Infinity) {
   const decoder = new StringDecoder('utf8');
   let buf = '';
   const flush = function* (final = false) {
@@ -441,8 +487,11 @@ async function* iterSseFromBody(body, signal) {
     }
   };
 
+  let size = 0;
   for await (const chunk of body) {
     if (signal?.aborted) break;
+    size += chunk.length;
+    if (size > limit) throw new ConnectionError('RESPONSE_LIMIT');
     buf += Buffer.isBuffer(chunk) ? decoder.write(chunk) : decoder.write(Buffer.from(chunk));
     yield* flush(false);
   }
@@ -470,16 +519,22 @@ function saveApiSessionMessages(dataDir, sessionId, messages) {
   atomicWriteJson(path.join(dir, `${sessionId}.json`), messages.slice(-40), { allowInPlaceFallback: false });
 }
 
+function apiStorageId(sessionId, scope) {
+  if (!sessionId || !scope) return sessionId;
+  return createHash('sha256').update(JSON.stringify([scope, sessionId])).digest('hex');
+}
+
 export async function runOpenAiApiEngine(options) {
-  const { dataDir, sessionId, onEvent } = options;
-  const lock = dataDir && sessionId && /^[A-Za-z0-9._-]+$/.test(sessionId)
-    ? path.join(dataDir, 'api-sessions', `${sessionId}.lock`) : '';
+  const { dataDir, sessionId, onEvent, sessionScope } = options;
+  const storageId = apiStorageId(sessionId, sessionScope);
+  const lock = dataDir && storageId && /^[A-Za-z0-9._-]+$/.test(storageId)
+    ? path.join(dataDir, 'api-sessions', `${storageId}.lock`) : '';
   const release = lock ? tryAcquireProcessLock(lock) : null;
   if (lock && !release) {
     onEvent({ type: 'error', message: 'API session is busy. Retry after the current turn finishes.' });
     return { exitCode: 1, sessionId };
   }
-  try { return await runApiTurn(options); } finally { release?.(); }
+  try { return await runApiTurn({ ...options, storageId }); } finally { release?.(); }
 }
 
 /**
@@ -494,9 +549,13 @@ async function runApiTurn({
   systemPrompt = '',
   reasoningEffort = '',
   sessionId = '',
+  storageId = sessionId,
+  sessionScope = '',
   dataDir = '',
   signal,
   onEvent,
+  probe = false,
+  secure = false,
 }) {
   const cleanBase = normalizeOpenAiBaseUrl(baseUrl);
   if (!cleanBase) {
@@ -510,7 +569,7 @@ async function runApiTurn({
   onEvent({ type: 'session', sessionId: effSessionId });
   onEvent({ type: 'status', phase: 'step_start', turn: 1, step: 1 });
 
-  const history = dataDir && sessionId ? loadApiSessionMessages(dataDir, sessionId) : [];
+  const history = dataDir && storageId ? loadApiSessionMessages(dataDir, storageId) : [];
   const messages = [];
   if (systemPrompt && !history.some((m) => m.role === 'system')) {
     messages.push({ role: 'system', content: systemPrompt });
@@ -527,6 +586,7 @@ async function runApiTurn({
     if (includeStreamOptions) {
       body.stream_options = { include_usage: true };
     }
+    if (probe) body.max_tokens = 16;
     if (reasoningEffort && REASONING_EFFORTS.has(reasoningEffort.toLowerCase())) {
       body.reasoning_effort = reasoningEffort.toLowerCase();
     }
@@ -539,17 +599,36 @@ async function runApiTurn({
   };
   if (apiKey) headers.authorization = `Bearer ${apiKey}`;
 
-  let res = await fetch(url, { method: 'POST', headers, body: buildBody(true), signal });
-  if (res.status === 400) {
+  const request = async (includeOptions) => {
+    try {
+      return await fetch(url, {
+        method: 'POST', headers, body: buildBody(includeOptions), signal, redirect: 'manual',
+      });
+    } catch (error) {
+      if (secure && !signal?.aborted) throw new ConnectionError('NETWORK_ERROR');
+      throw error;
+    }
+  };
+  let res = await request(!probe);
+  if (!secure && !probe && res.status === 400) {
     const errText = await res.text();
     if (/stream_options|unknown|unrecognized/i.test(errText)) {
-      res = await fetch(url, { method: 'POST', headers, body: buildBody(false), signal });
+      res = await request(false);
     } else {
       throw new Error(`API HTTP 400: ${redactSecret(errText.slice(0, 300), apiKey)}`);
     }
   }
+  if (secure && res.status === 400) {
+    const error = await readApiBadRequest(res.body);
+    if (!probe && error.param === 'stream_options') res = await request(false);
+    else throw new ConnectionError(error.code === 'model_not_found' ? 'MODEL_NOT_FOUND' : 'HTTP_FAILED');
+  }
 
   if (!res.ok) {
+    if (secure || (res.status >= 300 && res.status < 400)) {
+      await res.body?.cancel();
+      throw new ConnectionError(apiHttpCode(res.status));
+    }
     const errText = await res.text();
     let msg = errText.slice(0, 300);
     try {
@@ -561,9 +640,20 @@ async function runApiTurn({
 
   let fullText = '';
   let finishReason;
-  const fail = (message) => {
-    onEvent({ type: 'error', message: redactSecret(message, apiKey) });
+  const fail = (message, code = 'PROTOCOL_ERROR') => {
+    onEvent({ type: 'error', message: secure ? code : redactSecret(message, apiKey), code });
     return { exitCode: 1, sessionId: effSessionId };
+  };
+  const emitText = (text) => { if (text) onEvent({ type: 'text', text }); };
+  const variants = secretVariants(apiKey);
+  const maxTail = Math.max(0, (variants[0]?.length || 1) - 1);
+  let pendingText = '';
+  const emitDelta = (text, complete = false) => {
+    const safe = redactSecret(pendingText + text, apiKey);
+    let keep = complete ? 0 : Math.min(maxTail, safe.length);
+    while (keep && !variants.some((key) => key.startsWith(safe.slice(-keep)))) keep--;
+    pendingText = keep ? safe.slice(-keep) : '';
+    emitText(keep ? safe.slice(0, -keep) : safe);
   };
   const successfulEnd = (reason) => reason === 'stop' || reason === 'end_turn';
   let reasoningBuf = '';
@@ -571,15 +661,15 @@ async function runApiTurn({
 
   const ctype = String(res.headers.get('content-type') || '');
   if (!/text\/event-stream/i.test(ctype)) {
-    const data = await res.json();
+    const data = secure ? await readBoundedApiJson(res.body, probe ? 64 * 1024 : 8 * 1024 * 1024) : await res.json();
     if (data?.error) return fail(String(data.error.message || JSON.stringify(data.error)));
     const choice = data?.choices?.[0];
     finishReason = choice?.finish_reason;
     const msg = choice?.message || {};
     const rText = String(msg.reasoning_content || '').trim();
-    if (rText) onEvent({ type: 'thinking', text: rText });
+    if (rText) onEvent({ type: 'thinking', text: redactSecret(rText, apiKey) });
     fullText = typeof msg.content === 'string' ? msg.content : '';
-    if (fullText) onEvent({ type: 'text', text: fullText });
+    emitDelta(fullText, true);
     if (data?.usage) {
       const u = data.usage;
       const cached = Number(u.prompt_tokens_details?.cached_tokens ?? u.prompt_cache_hit_tokens ?? 0) || 0;
@@ -597,7 +687,8 @@ async function runApiTurn({
   } else {
     let emittedThinking = false;
     let streamEnded = false;
-    for await (const rawData of iterSseFromBody(res.body, signal)) {
+    if (!res.body) return fail('API response contained no deliverable text.', 'EMPTY_REPLY');
+    for await (const rawData of iterSseFromBody(res.body, signal, probe ? 64 * 1024 : Infinity)) {
       if (rawData.trim() === '[DONE]') {
         streamEnded = true;
         break;
@@ -610,9 +701,7 @@ async function runApiTurn({
       }
       if (obj === null || typeof obj !== 'object' || Array.isArray(obj)) continue;
       if (obj.error) {
-        const em = redactSecret(obj.error.message || JSON.stringify(obj.error), apiKey);
-        onEvent({ type: 'error', message: em });
-        return { exitCode: 1, sessionId: effSessionId };
+        return fail(obj.error.message || JSON.stringify(obj.error));
       }
       const choice = obj.choices?.[0];
       const rawFinishReason = choice?.finish_reason;
@@ -629,11 +718,11 @@ async function runApiTurn({
         }
         if (typeof delta.content === 'string' && delta.content) {
           if (reasoningBuf.trim()) {
-            onEvent({ type: 'thinking', text: reasoningBuf.trim() });
+            onEvent({ type: 'thinking', text: redactSecret(reasoningBuf.trim(), apiKey) });
             reasoningBuf = '';
           }
           fullText += delta.content;
-          onEvent({ type: 'text', text: delta.content });
+          emitDelta(delta.content);
         }
       }
       if (reason != null && reason !== '' && !successfulEnd(reason)) {
@@ -656,13 +745,13 @@ async function runApiTurn({
       }
     }
     if (reasoningBuf.trim()) {
-      onEvent({ type: 'thinking', text: reasoningBuf.trim() });
+      onEvent({ type: 'thinking', text: redactSecret(reasoningBuf.trim(), apiKey) });
     }
     signal?.throwIfAborted();
     if (!streamEnded && finishReason == null) {
-      onEvent({ type: 'error', message: 'API SSE stream ended before [DONE] or finish_reason' });
-      return { exitCode: 1, sessionId: effSessionId };
+      return fail('API SSE stream ended before [DONE] or finish_reason');
     }
+    emitDelta('', true);
   }
 
   if (finishReason != null && finishReason !== '' && !successfulEnd(finishReason)) {
@@ -672,14 +761,16 @@ async function runApiTurn({
     }
     return fail(`API response incomplete (finish_reason: ${String(finishReason)})`);
   }
-  if (!fullText.trim()) return fail('API response contained no deliverable text.');
+  if (!fullText.trim()) return fail('API response contained no deliverable text.', 'EMPTY_REPLY');
   signal?.throwIfAborted();
+  fullText = redactSecret(fullText, apiKey);
   if (usage.totalTokens > 0) {
     onEvent({ type: 'status', phase: 'step_end', turn: 1, step: 1, usage });
   }
   if (fullText) {
-    if (dataDir) {
-      saveApiSessionMessages(dataDir, effSessionId, [...messages, { role: 'assistant', content: fullText }]);
+    if (dataDir && !probe) {
+      const savedId = storageId || apiStorageId(effSessionId, sessionScope);
+      saveApiSessionMessages(dataDir, savedId, [...messages, { role: 'assistant', content: fullText }]);
     }
     onEvent({ type: 'final', sessionId: effSessionId, text: fullText });
   }

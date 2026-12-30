@@ -93,12 +93,12 @@ export function missionDir(dataDir, missionId) {
   return dir;
 }
 
-export function atomicWriteJson(filePath, obj, { allowInPlaceFallback = true } = {}) {
+export function atomicWriteJson(filePath, obj, { allowInPlaceFallback = true, mode } = {}) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const payload = JSON.stringify(obj, null, 2);
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
-  fs.writeFileSync(tmpPath, payload, 'utf8');
+  fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode });
   let renameError;
   for (let attempt = 0; attempt < 4; attempt++) {
     try {

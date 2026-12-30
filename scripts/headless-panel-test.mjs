@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
 import { once } from 'node:events';
 import http from 'node:http';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
-function testHost(panels, marker) {
+function testHost(panels, marker, shot = false) {
   const iframe = document.querySelector('iframe');
   const result = document.querySelector('#result');
   let active;
+  let openedUrl;
   window.addEventListener('message', ({ source, data }) => {
     if (source !== iframe.contentWindow || data?.jsonrpc !== '2.0' || data.id == null) return;
     const state = active.snapshot;
@@ -20,10 +22,14 @@ function testHost(panels, marker) {
         hostCapabilities: { serverTools: {} },
         hostContext: {},
       };
+    } else if (data.method === 'ui/open-link') {
+      openedUrl = data.params.url;
+      reply = {};
     } else if (data.method === 'tools/call') {
       const { name, arguments: args } = data.params;
       if (name === 'bridge_list_missions') {
-        reply = { structuredContent: { activeMissionId: state.missionId, missions: [{ missionId: state.missionId }] } };
+        reply = { structuredContent: { activeMissionId: state.missionId,
+          missions: [{ missionId: state.missionId, title: state.state.title || state.missionId }] } };
       }
       if (name === 'bridge_get_state') {
         reply = { structuredContent: args.sinceLine ? { ...state, transcriptDelta: [] } : state };
@@ -63,6 +69,28 @@ function testHost(panels, marker) {
       check(terminal.getClientRects().length > 0 && terminal.innerText.includes(panel.task) &&
         terminal.innerText.includes(panel.cleanup) && terminal.innerText.includes(panel.reason), 'terminal labels');
       check(!doc.body.innerText.includes(marker) && !doc.body.innerHTML.includes(marker), 'private marker leaked');
+      if (!seen.length || panel.lang === 'en') {
+        const button = doc.querySelector('#connectionsBtn');
+        const dialog = doc.querySelector('#connectionsDialog');
+        const picker = doc.querySelector('#missionSelect');
+        const pin = doc.querySelector('#pinMissionBtn');
+        if (pin.getAttribute('aria-pressed') === 'false') pin.click();
+        const mission = picker.value;
+        const pane = doc.querySelector('#overviewPane');
+        const initialScroll = pane.scrollTop;
+        button.click();
+        check(dialog.open && button.textContent === (panel.lang === 'en' ? 'Connections' : '连接设置'), 'connection shortcut');
+        doc.querySelector('#connectApi').click();
+        if (shot) return;
+        openedUrl = undefined;
+        doc.querySelector('#connectionsOpen').click();
+        await waitFor(() => openedUrl === 'http://127.0.0.1:47841/#api-' + panel.lang, 'local settings URL');
+        doc.querySelector('#connectionsClose').click();
+        await waitFor(() => !dialog.open && doc.activeElement === button, 'restore keyboard focus');
+        check(pin.getAttribute('aria-pressed') === 'true' && picker.value === mission, 'restore pinned mission');
+        check(pane.scrollTop === initialScroll && terminal.isConnected, 'restore overview and conversation');
+        pin.click();
+      }
       seen.push(panel.snapshot.missionId + '/' + panel.lang);
     }
     result.textContent = 'PASS ' + seen.join(' ');
@@ -74,26 +102,46 @@ export async function testHeadlessPanel(browser, tmpDir, appHtml, panels, marker
   const hostHtml = `<!doctype html><meta charset="utf-8"><title>Local panel test</title>
     <iframe width="1300" height="850"></iframe><pre id="result">PENDING</pre>
     <script>(${testHost.toString()})(...${input})</script>`;
+  const screenshotHost = (panel) => {
+    const params = JSON.stringify([[panel], marker, true]).replaceAll('<', '\\u003c');
+    return `<!doctype html><meta charset="utf-8"><style>
+      html, body, iframe { width:100%; height:100%; margin:0; border:0; overflow:hidden; }
+      pre { display:none; }</style><iframe></iframe><pre id="result"></pre>
+      <script>(${testHost.toString()})(...${params})</script>`;
+  };
   const server = http.createServer((req, res) => {
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     if (req.url?.startsWith('/panel?')) res.end(appHtml);
     else if (req.url === '/') res.end(hostHtml);
+    else if (req.url === '/shot-en') res.end(screenshotHost(panels.find((panel) => panel.lang === 'en')));
+    else if (req.url === '/shot-zh') res.end(screenshotHost(panels.find((panel) => panel.lang === 'zh')));
     else { res.statusCode = 404; res.end(); }
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   try {
-    const { stdout } = await promisify(execFile)(browser, [
+    const flags = [
       '--headless', '--disable-background-networking', '--disable-component-update', '--disable-sync',
       '--no-first-run', '--no-default-browser-check', '--no-proxy-server',
       '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
-      '--window-size=1440,1024', '--virtual-time-budget=20000', '--dump-dom',
-      `--user-data-dir=${path.join(tmpDir, 'headless-profile')}`,
-      `http://127.0.0.1:${server.address().port}/`,
-    ], { windowsHide: true, encoding: 'utf8', timeout: 30000, maxBuffer: 8 * 1024 * 1024 });
+      '--virtual-time-budget=20000',
+    ];
+    const origin = 'http://127.0.0.1:' + server.address().port;
+    const opts = { windowsHide: true, encoding: 'utf8', timeout: 30000, maxBuffer: 8 * 1024 * 1024 };
+    const { stdout } = await promisify(execFile)(browser, [...flags, '--window-size=1440,1024', '--dump-dom',
+      `--user-data-dir=${path.join(tmpDir, 'headless-profile')}`, origin + '/'], opts);
     const result = stdout.match(/<pre id="result">([^<]*)<\/pre>/)?.[1];
     const expected = 'PASS ' + panels.map(({ snapshot, lang }) => snapshot.missionId + '/' + lang).join(' ');
     assert.equal(result, expected);
+    const shots = process.env.DSH_BRIDGE_TEST_SCREENSHOTS;
+    if (shots) {
+      fs.mkdirSync(shots, { recursive: true });
+      for (const [name, width, lang] of [['dashboard-drawer-wide-en.png', 1280, 'en'], ['dashboard-drawer-narrow-zh.png', 500, 'zh']]) {
+        await promisify(execFile)(browser, [...flags, '--window-size=' + width + ',950',
+          '--screenshot=' + path.join(shots, name), `--user-data-dir=${path.join(tmpDir, 'headless-shot-' + lang)}`,
+          origin + '/shot-' + lang], opts);
+      }
+    }
     console.log('[PASS] Chromium loaded MCP HTML, blocked tasks, run cards and terminal messages: ' + result.slice(5));
   } finally {
     await new Promise((resolve) => server.close(resolve));

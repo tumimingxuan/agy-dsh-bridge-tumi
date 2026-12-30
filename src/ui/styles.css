@@ -1205,3 +1205,30 @@ a { color: var(--info); text-underline-offset: .16em; }
   }
   .seg-item[data-status="in_progress"]::after { opacity: 0; }
 }
+
+.connections-dialog {
+  position: fixed;
+  inset: 0 0 0 auto;
+  margin: 0;
+  width: min(440px, 100%);
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  overflow: auto;
+  padding: 22px;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--edge);
+  box-shadow: -12px 0 48px #0006;
+}
+.connections-dialog::backdrop { background: #080d1880; }
+.connections-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.connections-heading h2 { margin: 0; }
+.connections-tabs { display: flex; gap: 8px; margin: 20px 0 14px; }
+.connections-tabs button { flex: 1; padding: 7px 6px; border-radius: 6px; color: inherit; background: transparent; border: 1px solid currentColor; cursor: pointer; }
+.connections-tabs [aria-selected="true"] { color: var(--surface); background: var(--info); border-color: var(--info); }
+.connections-dialog p { margin: 10px 0; }
+.connections-dialog button:focus-visible { outline: 2px solid #a8d7ff; outline-offset: 3px; }
+@media (max-width: 640px) {
+  .connections-dialog { width: 100%; }
+}

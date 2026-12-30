@@ -35,6 +35,7 @@
           <span id="msgCountBadge" class="count-badge">0</span>
         </button>
         <button id="demoBtn" class="icon-btn" type="button" title="加载多引擎演示任务（无需账号）" aria-label="加载演示任务">🎬</button>
+        <button id="connectionsBtn" class="pill-btn" type="button" aria-haspopup="dialog">连接设置</button>
         <button id="langToggleBtn" class="icon-btn lang-btn" type="button" title="Switch to English" aria-label="Switch language">EN</button>
         <button id="refreshBtn" class="icon-btn" type="button" title="立即同步" aria-label="立即同步">↻</button>
       </div>
@@ -189,6 +190,25 @@
     </main>
   </div>
 
+  <dialog id="connectionsDialog" class="connections-dialog" aria-labelledby="connectionsTitle">
+    <div class="connections-heading">
+      <h2 id="connectionsTitle">连接设置</h2>
+      <button class="pill-btn" id="connectionsClose" type="button" autofocus>关闭</button>
+    </div>
+    <div id="connectionsTabs" class="connections-tabs" role="tablist" aria-labelledby="connectionsTitle">
+      <button type="button" role="tab" id="connectDsh" aria-controls="connectionsIntro" data-engine="dsh">DSH</button>
+      <button type="button" role="tab" id="connectCodex" aria-controls="connectionsIntro" data-engine="codex">Codex CLI</button>
+      <button type="button" role="tab" id="connectApi" aria-controls="connectionsIntro" data-engine="api">API</button>
+    </div>
+    <section id="connectionsIntro" role="tabpanel">
+      <p id="connectionsSummary"></p>
+      <p id="connectionsInstructions"></p>
+      <code>npm run connections</code>
+      <p><button class="pill-btn" id="connectionsOpen" type="button"></button></p>
+      <p id="connectionsAddress"></p>
+      <p id="connectionsFeedback" role="status"></p>
+    </section>
+  </dialog>
   <script>
     window.__DSH_ASSETS__ = {
       dshAll: "__DSH_AVATAR_ALL__",

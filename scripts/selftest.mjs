@@ -18,6 +18,8 @@ import {
 } from '../src/engines.mjs';
 import { resolveDshRuntime } from '../src/runner.mjs';
 import { readCleanupEvidence } from '../src/cleanup-evidence.mjs';
+import { testApiConnections, testCliConnections } from './connection-test.mjs';
+import { testConnectionBrowser } from './connection-browser-test.mjs';
 import { testHeadlessPanel } from './headless-panel-test.mjs';
 import {
   appendTranscript,
@@ -350,13 +352,13 @@ async function testCodexIncomplete(tmpDir) {
 }
 
 async function testApiStreaming(tmpDir) {
-  // OpenAI-compatible API engine SSE streaming + secret redaction test
+  // Legacy anonymous OpenAI-compatible API SSE streaming test
   const apiSrv = http.createServer((req, res) => {
     let body = '';
     req.on('data', (c) => (body += c.toString('utf8')));
     req.on('end', () => {
       assert.equal(req.url, '/v1/chat/completions');
-      assert.equal(req.headers.authorization, 'Bearer test-secret-key-999');
+      assert.equal(req.headers.authorization, undefined);
       res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
       res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: 'Planning reply' } }] })}\n\n`);
       res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Hello from ' } }] })}\n\n`);
@@ -383,8 +385,6 @@ async function testApiStreaming(tmpDir) {
         'api-writer',
         '--base-url',
         `http://127.0.0.1:${apiPort}/v1`,
-        '--api-key',
-        'test-secret-key-999',
         '--model',
         'qwen-3-coder',
         '--timeout',
@@ -721,7 +721,7 @@ async function testApiCancellation(tmpDir) {
   const runner = spawn(process.execPath, [
     '--import', pathToFileURL(preload).href, path.join(rootDir, 'src', 'runner.mjs'),
     '--engine', 'api', '--base-url', `http://127.0.0.1:${server.address().port}/v1`, '--model', 'fixture',
-    '--api-key', stopMarker, '--data-dir', tmpDir, '--mission', id, '--worker', 'target',
+    '--data-dir', tmpDir, '--mission', id, '--worker', 'target',
     '--phase', 'phase', '--task', 'target', '--session-id', session,
     '--timeout', '10', '--prompt', 'synthetic API cancellation test',
   ], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'], windowsHide: true });
@@ -732,7 +732,7 @@ async function testApiCancellation(tmpDir) {
     assert.equal((await exited)[0], 130);
     assertStopState({ id, cancel: true, reason: 'no_local_child', status: 'unknown' },
       readMissionState(tmpDir, id), readTranscriptIncremental(tmpDir, id).items);
-    assert.ok(!fs.existsSync(path.join(tmpDir, 'api-sessions', session + '.lock')));
+    assert.deepEqual(fs.readdirSync(path.join(tmpDir, 'api-sessions')), []);
     console.log('[PASS] loopback API cancellation released its session lock and recorded no local child');
   } finally {
     await exited;
@@ -973,8 +973,8 @@ function seedMcpFixtures(tmpDir) {
     const cleanup = { status: test.status, reason: test.reason };
     writeMissionState(tmpDir, test.id, {
       ...createDefaultState(test.id),
-      phases: [{ id: 'phase', tasks: [{ id: 'target', status: 'blocked', runId }] }],
-      runs: [{ runId, workerId: 'target', phaseId: 'phase', taskId: 'target',
+      phases: [{ id: 'phase', title: 'Synthetic review', tasks: [{ id: 'target', title: 'Synthetic task', status: 'blocked', runId }] }],
+      runs: [{ runId, workerId: 'target', phaseId: 'phase', taskId: 'target', model: 'mock-model',
         status: 'error', exitCode, error, cleanup, sessionId: 'mock-stop-session' }],
     });
     appendTranscript(tmpDir, test.id, { runId, role: 'system', kind: 'error', text: error,
@@ -1444,6 +1444,9 @@ const suites = new Map([
   ['ui-polling', testUiPollingErrors],
   ['mcp', testMcpServer],
   ['v111-regressions', testV111Fixes],
+  ['connections-api', testApiConnections],
+  ['connections-cli', testCliConnections],
+  ['connections-browser', testConnectionBrowser],
 ]);
 
 function parseTestOptions(args) {
@@ -1472,25 +1475,34 @@ async function runSuites(options) {
     console.log(ids.join('\n'));
     return;
   }
-  const totals = { passed: 0, failed: 0, unverified: 0 };
+  const totals = { passed: 0, failed: 0, unverified: 0, skipped: 0 };
   for (const id of ids) {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bridge-selftest-'));
+    let dir;
+    let result;
+    let failure;
     try {
-      const result = await suites.get(id)(dir, options);
-      if (result === 'unverified') totals.unverified++;
-      else {
-        totals.passed++;
-        console.log('[PASS] suite ' + id);
-      }
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bridge-selftest-'));
+      result = await suites.get(id)(dir, options);
     } catch (error) {
-      totals.failed++;
-      console.error('[FAIL] suite ' + id, error);
+      failure = error;
     } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
+      try { if (dir) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 4 }); }
+      catch (error) {
+        failure = failure ? new AggregateError([failure, error], 'check and fixture cleanup failed') : error;
+      }
+    }
+    if (failure) {
+      totals.failed++;
+      console.error('[FAIL] suite ' + id, failure);
+    } else if (result === 'unverified') totals.unverified++;
+    else if (result === 'skipped') totals.skipped++;
+    else {
+      totals.passed++;
+      console.log('[PASS] suite ' + id);
     }
   }
   console.log(`SELFTEST ${options.restricted ? 'restricted' : 'strict'}: ` +
-    `${totals.passed} passed, ${totals.failed} failed, ${totals.unverified} unverified`);
+    `${totals.passed} passed, ${totals.failed} failed, ${totals.unverified} unverified, ${totals.skipped} skipped`);
   if (totals.failed) process.exitCode = 1;
 }
 

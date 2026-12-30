@@ -43,9 +43,10 @@ node "$HOME/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs" \
 # Universal OpenAI-compatible API engine (DeepSeek / OpenRouter / Ollama / LM Studio)
 node "$HOME/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs" \
   --engine api --mission "$MISSION_ID" --worker api-helper \
-  --base-url "$BASE_URL" --api-key-env "$API_KEY_ENV" \
-  --model "$MODEL" --prompt-file "$PROMPT_FILE" --json
+  --connection "$CONNECTION_ID" --prompt-file "$PROMPT_FILE" --json
 ```
+
+For an API task, ask which existing connection ID to dispatch with, or use `default` when the user selects the saved API default. The local Connections window shows safe dispatch arguments. The user manages credentials and one-time probes there. Keep secrets out of conversation, MCP arguments, environment fallbacks and runner commands.
 
 `runner.mjs` automatically:
 - Records Antigravity's prompt and switches avatars to `waiting` ↔ `booting`;
