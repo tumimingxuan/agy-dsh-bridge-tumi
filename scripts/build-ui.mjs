@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
@@ -8,12 +9,35 @@ const rootDir = path.resolve(__dirname, '..');
 const uiDir = path.join(rootDir, 'src', 'ui');
 const distDir = path.join(rootDir, 'dist');
 const outHtmlPath = path.join(distDir, 'app.html');
+const require = createRequire(import.meta.url);
+
+const uiSources = {
+  name: 'ui-sources',
+  setup(build) {
+    // Read the explicit files without esbuild scanning directories above the project.
+    const namespace = 'ui-source';
+    build.onResolve({ filter: /^\.\.?\// }, ({ path: specifier, importer }) => ({
+      path: path.posix.join(path.posix.dirname(importer), specifier),
+      namespace,
+    }));
+    build.onResolve({ filter: /^@modelcontextprotocol\/ext-apps\/app-with-deps$/ }, ({ path: specifier }) => ({
+      path: path.relative(rootDir, require.resolve(specifier)).split(path.sep).join('/'),
+      namespace,
+    }));
+    build.onLoad({ filter: /.*/, namespace }, ({ path: source }) => ({
+      contents: fs.readFileSync(path.resolve(rootDir, source), 'utf8'),
+      loader: 'js',
+    }));
+  },
+};
 
 async function build() {
   fs.mkdirSync(distDir, { recursive: true });
 
   const bundled = await esbuild.build({
-    entryPoints: [path.join(uiDir, 'app.js')],
+    absWorkingDir: rootDir,
+    entryPoints: ['./src/ui/app.js'],
+    plugins: [uiSources],
     bundle: true,
     format: 'iife',
     platform: 'browser',

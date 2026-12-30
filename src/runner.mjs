@@ -28,6 +28,7 @@ import {
   workerLockFilePath,
   writePrefs,
 } from './store.mjs';
+import { stopOwnedChild } from './stop-child.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -544,8 +545,9 @@ async function main() {
     });
   };
 
+  let stopCode = 0;
   const handleBridgeEvent = (evt) => {
-    if (!evt || typeof evt !== 'object') return;
+    if (stopCode || !evt || typeof evt !== 'object') return;
     eventCount += 1;
     const nowIso = new Date().toISOString();
     const hhmmss = formatHHMMSS();
@@ -738,114 +740,48 @@ async function main() {
   let child = null;
   let apiAbortController = null;
   let finalized = false;
-  let timedOut = false;
-  let killFollowupTimer = null;
-
-  const stopChild = () => {
-    if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
-    if (process.platform === 'win32') {
-      const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
-      const result = spawnSync(taskkill, ['/PID', String(child.pid), '/T', '/F'], {
-        stdio: 'ignore',
-        windowsHide: true,
-        timeout: 3000,
-      });
-      if (result.status === 0) return;
-    }
-    try { child.kill('SIGTERM'); } catch {}
+  let resolveStop;
+  const stopRequested = new Promise((resolve) => { resolveStop = resolve; });
+  const requestStop = (code) => {
+    if (finalized || stopCode) return;
+    stopCode = code;
+    resolveStop(code);
   };
 
-  const timeoutTimer = setTimeout(() => {
-    if (finalized) return;
-    timedOut = true;
-    stderrLines.push(`Execution timed out after ${opts.timeoutSec}s`);
-    if (apiAbortController) {
-      try { apiAbortController.abort(); } catch {}
-    }
-    if (child) {
-      stopChild();
-      killFollowupTimer = setTimeout(() => {
-        try { child.kill('SIGKILL'); } catch {}
-      }, 3000);
-      killFollowupTimer.unref?.();
-    }
-  }, opts.timeoutSec * 1000);
+  const timeoutTimer = setTimeout(() => requestStop(124), opts.timeoutSec * 1000);
   timeoutTimer.unref?.();
+  process.on('SIGINT', () => requestStop(130));
+  process.on('SIGTERM', () => requestStop(130));
 
-  const handleAbortSignal = (sig) => {
-    if (finalized) return;
-    finalized = true;
-    clearTimeout(timeoutTimer);
-    if (killFollowupTimer) clearTimeout(killFollowupTimer);
-    try { apiAbortController?.abort(); } catch {}
-    stopChild();
-    const now = new Date().toISOString();
-    try {
-      updateWorkerState(dataDir, missionId, workerId, (w) => {
-        const run = (w.runs || []).find((r) => r.runId === runId);
-        if (run && run.status === 'running') {
-          run.status = 'error';
-          run.endedAt = now;
-          run.durationMs = Date.now() - startedMs;
-          run.exitCode = 130;
-          run.sessionId = parsedSessionId || run.sessionId;
-          run.liveStreamText = '';
-          run.error = `收到中断信号 ${sig}，已停止`;
-          run.currentAction = `⏹️ 已中断 (${sig})`;
-        }
-        w.pid = null;
-        w.status = 'error';
-        w.currentTool = '';
-        w.activity = `已中断 (${sig})，等待重试`;
-        w.updatedAt = now;
-        return w;
-      });
-    } catch {}
-    try {
-      updateMissionState(dataDir, missionId, (st) => st);
-    } catch {}
-    try {
-      appendTranscript(dataDir, missionId, {
-        runId, workerId, workerLabel, role: 'system', kind: 'error',
-        title: `${workerLabel} 执行已中断`, text: `收到中断信号 ${sig}，已停止`,
-      });
-    } catch {}
-    releaseWorkerLock();
-    process.exit(130);
-  };
-  process.once('SIGINT', () => handleAbortSignal('SIGINT'));
-  process.once('SIGTERM', () => handleAbortSignal('SIGTERM'));
-
-  let exitCode = 1;
   let partial = false;
   let nativeCodex = false;
   let nativeCodexFinal = false;
   let nativeCodexFailed = false;
-  if (effectiveEngine === 'api' && !opts.mockCommand) {
-    apiAbortController = new AbortController();
-    try {
-      const apiRes = await runOpenAiApiEngine({
-        baseUrl: resolvedBaseUrl,
-        apiKey: resolvedApiKey,
-        model: opts.model,
-        prompt: opts.prompt,
-        systemPrompt: opts.systemPrompt,
-        reasoningEffort: effReasoningEffort,
-        sessionId: effectiveSessionId,
-        dataDir,
-        signal: apiAbortController.signal,
-        onEvent: handleBridgeEvent,
-      });
-      exitCode = timedOut ? 124 : apiRes.exitCode;
-      partial = Boolean(apiRes.partial);
-    } catch (err) {
-      if (!timedOut) {
+  const executeEngine = async () => {
+    if (effectiveEngine === 'api' && !opts.mockCommand) {
+      apiAbortController = new AbortController();
+      try {
+        const apiRes = await runOpenAiApiEngine({
+          baseUrl: resolvedBaseUrl,
+          apiKey: resolvedApiKey,
+          model: opts.model,
+          prompt: opts.prompt,
+          systemPrompt: opts.systemPrompt,
+          reasoningEffort: effReasoningEffort,
+          sessionId: effectiveSessionId,
+          dataDir,
+          signal: apiAbortController.signal,
+          onEvent: handleBridgeEvent,
+        });
+        partial = Boolean(apiRes.partial);
+        return apiRes.exitCode;
+      } catch (err) {
         hasUnrecoveredError = true;
         stderrLines.push(redactSecret(String(err?.message || err), resolvedApiKey));
+        return 1;
       }
-      exitCode = timedOut ? 124 : 1;
     }
-  } else {
+
     if (opts.mockCommand) {
       child = spawn(process.execPath, [path.resolve(opts.mockCommand)], {
         cwd: opts.cwd,
@@ -1002,32 +938,48 @@ async function main() {
       }
     });
 
-    exitCode = await new Promise((resolve) => {
-      child.on('close', (code) => resolve(timedOut ? 124 : (code ?? 1)));
+    return new Promise((resolve) => {
+      child.on('close', (code) => resolve(code ?? 1));
       child.on('error', (err) => {
         stderrLines.push(String(err.message || err));
         resolve(1);
       });
     });
-  }
+  };
 
+  // A descendant can hold the child's stdio open. Stopping the run must not wait for 'close'.
+  const engineFinished = executeEngine();
+  let exitCode = await Promise.race([engineFinished, stopRequested]);
   finalized = true;
   clearTimeout(timeoutTimer);
-  if (killFollowupTimer) clearTimeout(killFollowupTimer);
+
+  const timedOut = stopCode === 124;
+  const stopMessage = timedOut ? `Execution timed out after ${opts.timeoutSec}s` : 'Execution cancelled';
+  let cleanup;
+  if (stopCode) {
+    exitCode = stopCode;
+    if (apiAbortController) {
+      apiAbortController.abort();
+      await engineFinished; // Let the API engine release its session lock.
+    }
+    partial = false;
+    cleanup = await stopOwnedChild(child);
+  }
   cleanupTempPatch();
 
-  const replyText = finalText !== null ? finalText : textChunks.join('');
+  const replyText = stopCode ? '' : (finalText !== null ? finalText : textChunks.join(''));
   if (exitCode === 0 && nativeCodex && (!nativeCodexFinal || nativeCodexFailed)) {
     exitCode = 1;
     stderrLines.push('Codex ended without a completed turn containing a final reply.');
   }
   const durationMs = Date.now() - startedMs;
-  const ok = exitCode === 0 && !timedOut && !hasUnrecoveredError && Boolean(replyText && replyText.trim());
-  const rawErrText = stderrLines.join('\n') || (timedOut ? `Execution timed out after ${opts.timeoutSec}s` : `${defaultWorkerLabel} 进程异常退出（exitCode=${exitCode}）`);
+  const ok = exitCode === 0 && !hasUnrecoveredError && Boolean(replyText && replyText.trim());
+  const rawErrText = stopCode
+    ? stopMessage
+    : stderrLines.join('\n') || `${defaultWorkerLabel} 进程异常退出（exitCode=${exitCode}）`;
   const codexDiag =
-    !ok && effectiveEngine === 'codex'
+    !ok && !stopCode && effectiveEngine === 'codex'
       ? formatCodexRuntimeDiagnostics(rawErrText, {
-          timedOut,
           sessionId: parsedSessionId,
           permissionMode: opts.permissionMode,
         })
@@ -1060,9 +1012,12 @@ async function main() {
       workerLabel,
       role: 'system',
       kind: 'error',
-      title: `${workerLabel} 执行失败 (${exitCode})`,
+      title: stopCode
+        ? `${workerLabel} ${timedOut ? '执行超时' : '执行已取消'} (${exitCode})`
+        : `${workerLabel} 执行失败 (${exitCode})`,
       text: partial ? `${errDetail}\n\n${replyText}` : errDetail,
-      ...(partial ? { meta: { partial: true, sessionId: parsedSessionId } } : {}),
+      ...(cleanup ? { meta: { exitCode, cleanup } }
+        : partial ? { meta: { partial: true, sessionId: parsedSessionId } } : {}),
     });
   }
 
@@ -1075,17 +1030,18 @@ async function main() {
       run.endedAt = now;
       run.durationMs = durationMs;
       run.exitCode = exitCode;
+      if (cleanup) run.cleanup = cleanup;
       run.sessionId = parsedSessionId || run.sessionId;
       run.replyPreview = truncateText(replyText, 280);
       run.liveStreamText = '';
       run.error = errDetail;
       run.currentAction = ok
         ? `✅ 已交付（耗时 ${(durationMs / 1000).toFixed(1)}s）`
-        : `❌ 执行失败（退出码 ${exitCode}）`;
+        : stopCode ? errDetail : `❌ 执行失败（退出码 ${exitCode}）`;
       pushRecentEvent(run, {
         time: formatHHMMSS(),
         kind: ok ? 'done' : 'error',
-        label: ok ? '✅ 已向 Antigravity 交付回复' : `❌ 异常退出 (${exitCode})`,
+        label: stopCode ? errDetail : ok ? '✅ 已向 Antigravity 交付回复' : `❌ 异常退出 (${exitCode})`,
         status: ok ? 'completed' : 'error',
       });
     }
@@ -1144,6 +1100,7 @@ async function main() {
         events: eventCount,
         text: replyText,
         ...(partial ? { partial: true } : {}),
+        ...(cleanup ? { cleanup } : {}),
         error: errDetail,
       }) + '\n'
     );
@@ -1151,7 +1108,8 @@ async function main() {
     if (ok) {
       process.stdout.write(`[missionId] ${missionId}\n[workerId] ${workerId}\n[runId] ${runId}\n[sessionId] ${parsedSessionId}\n\n${replyText}\n`);
     } else {
-      process.stderr.write(`${errDetail}\n`);
+      const cleanupLine = cleanup ? `Process tree cleanup: ${cleanup.status} (${cleanup.reason})\n` : '';
+      process.stderr.write(`${errDetail}\n${cleanupLine}`);
     }
   }
 

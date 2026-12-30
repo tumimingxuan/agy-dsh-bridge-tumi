@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Windows cancellation and clean builds
+
+- A graceful cancel returns `130`, and a run timeout returns `124`. The linked task remains blocked under its run ID. The run, single terminal transcript event, CLI JSON, and dashboard carry separate process-tree evidence. The first stop request wins.
+- Windows cleanup is `confirmed` when the system utility reports success and the runner observes its direct child exit. A utility rejection is `failed`. A utility timeout or incomplete evidence is `unknown`. The fallback targets the direct child. Cleanup records use fixed reason codes, and recognizable older stop records display unconfirmed evidence. Other workers retain their task links and continue running. A new attempt requires an explicit dispatch.
+- The UI build reads explicitly resolved project sources and the MCP Apps SDK's self-contained browser entry. This fixes resolution when the checkout is readable and Windows denies listing an ancestor directory.
+- At `0e6d3a7`, both cancellation and timeout preserved the exit code while injected Windows tree-stop rejection left a mock descendant alive with no cleanup evidence. The fix records the rejection and also covers utility timeout, missing direct-exit evidence, and bounded shutdown with inherited stdio. A temporary ancestor listing restriction reproduced the original esbuild error and the revised build succeeded under the same restriction.
+- The Windows check used fresh ordinary and space-containing paths with `npm ci --ignore-scripts --no-audit --no-fund`, `npm run build:ui`, and `npm test`. The test compares the new HTML with the MCP resource byte for byte. With `DSH_BRIDGE_TEST_CHROME` set to a Chromium executable, it also loads the resource in a fresh headless profile and checks actual run cards and terminal messages. Results, permission evidence, reproduction commands and remaining limits are in the [Windows 验证报告](./docs/windows-review.md).
+
 ### Task ownership and recovery
 
 | Case | Previous behavior | Current behavior and regression |
@@ -14,7 +22,7 @@
 | F8 · Plan edits | Replacing a stage title while a run was active could lose its execution link. | Replacing a plan preserves stage ownership for matching stage IDs. A subsequent error can still block the stage. |
 | F10 · Lock publication | A peer could observe an empty lock during publication and start the same worker twice. | A complete candidate is linked atomically to the lock path. Release compares the ownership token and stale-owner recovery is serialized. Mission locks keep live owners regardless of age. |
 
-Failure and cancellation keep the current run ID on the linked task. A superseded run cannot replace the new link or set its status. Graceful cancellation and timeout also attempt to stop the active child tree on Windows.
+Failure and cancellation keep the current run ID on the linked task. A superseded run cannot replace the new link or set its status.
 
 ### Engine responses
 

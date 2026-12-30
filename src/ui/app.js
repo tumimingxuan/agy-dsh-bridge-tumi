@@ -2,7 +2,8 @@ import {
   App,
   applyDocumentTheme,
   applyHostStyleVariables,
-} from '@modelcontextprotocol/ext-apps';
+} from '@modelcontextprotocol/ext-apps/app-with-deps';
+import { readCleanupEvidence } from '../cleanup-evidence.mjs';
 
 const app = new App({ name: 'DSH Bridge Monitor', version: '1.1.1' }, {});
 
@@ -152,6 +153,23 @@ const I18N = {
     runStatusRunning: '执行中',
     runStatusDone: '已交付',
     runStatusFailed: '失败',
+    runStatusCancelled: '任务已取消 (130)',
+    runStatusTimedOut: '任务已超时 (124)',
+    cleanupStatus: { confirmed: '进程树清理已确认', failed: '进程树清理失败', unknown: '进程树清理未确认' },
+    cleanupReasons: {
+      windows_tree_stopped: '系统报告树终止成功，且已观察到直属进程退出',
+      tree_stop_rejected: '系统报告树终止失败',
+      tree_stop_denied: '系统拒绝启动树终止工具',
+      tree_stop_timeout: '树终止工具超时',
+      tree_stop_unavailable: '树终止工具未返回有效结果',
+      direct_exit_unobserved: '未观察到直属进程退出',
+      direct_only: '仅向直属进程请求终止',
+      child_already_exited: '直属进程先前已退出',
+      child_not_started: '未观察到直属进程启动',
+      no_local_child: '此次执行没有本地子进程',
+      legacy_no_evidence: '旧记录缺少清理证据',
+      invalid_evidence: '清理证据无效',
+    },
     runDefaultRunning: '正在执行…',
     runDefaultDone: '已完成',
     runViewing: '查看中',
@@ -296,6 +314,23 @@ const I18N = {
     runStatusRunning: 'Running',
     runStatusDone: 'Delivered',
     runStatusFailed: 'Failed',
+    runStatusCancelled: 'Task cancelled (130)',
+    runStatusTimedOut: 'Task timed out (124)',
+    cleanupStatus: { confirmed: 'Process tree cleanup confirmed', failed: 'Process tree cleanup failed', unknown: 'Process tree cleanup unconfirmed' },
+    cleanupReasons: {
+      windows_tree_stopped: 'System reported tree termination and the direct child was observed exiting',
+      tree_stop_rejected: 'System reported tree termination failure',
+      tree_stop_denied: 'System denied starting the tree termination utility',
+      tree_stop_timeout: 'Tree termination utility timed out',
+      tree_stop_unavailable: 'Tree termination utility returned no usable result',
+      direct_exit_unobserved: 'Direct child exit was not observed',
+      direct_only: 'Stop requested for the direct child only',
+      child_already_exited: 'Direct child had already exited',
+      child_not_started: 'No direct child was observed starting',
+      no_local_child: 'This run had no local child process',
+      legacy_no_evidence: 'Older record without cleanup evidence',
+      invalid_evidence: 'Invalid cleanup evidence',
+    },
     runDefaultRunning: 'Running…',
     runDefaultDone: 'Completed',
     runViewing: 'Viewing',
@@ -1411,6 +1446,25 @@ function renderPlan() {
     .join('');
 }
 
+function getStopLabels(record) {
+  const exitCode = record?.exitCode;
+  if (exitCode !== 130 && exitCode !== 124) return null;
+  if (!Object.prototype.hasOwnProperty.call(record, 'cleanup')) {
+    // An engine can also exit with one of these codes on its own.
+    const legacyStop = exitCode === 130
+      ? /^收到中断信号 SIG(?:INT|TERM)，已停止$/.test(record.error || '')
+      : /^Execution timed out after [0-9.e+]+s$/m.test(record.error || '');
+    if (!legacyStop) return null;
+  }
+  const L = dict();
+  const evidence = readCleanupEvidence(record.cleanup);
+  return {
+    task: exitCode === 130 ? L.runStatusCancelled : L.runStatusTimedOut,
+    cleanup: L.cleanupStatus[evidence.status],
+    reason: L.cleanupReasons[evidence.reason],
+  };
+}
+
 function renderRuns() {
   const L = dict();
   const allRuns = Array.isArray(state.missionState?.runs) ? state.missionState.runs : [];
@@ -1452,7 +1506,8 @@ function renderRuns() {
       const isRunning = r.status === 'running';
       const isSelected = state.splitOpen && state.selectedRunId === r.runId;
       const liveMs = isRunning && r.startedAt ? Math.max(0, nowMs - Date.parse(r.startedAt)) : r.durationMs || 0;
-      const statusLabel = isRunning ? L.runStatusRunning : r.status === 'done' ? L.runStatusDone : L.runStatusFailed;
+      const stop = r.status === 'error' ? getStopLabels(r) : null;
+      const statusLabel = stop?.task ?? (isRunning ? L.runStatusRunning : r.status === 'done' ? L.runStatusDone : L.runStatusFailed);
       const totalTok = r.usage?.totalTokens || 0;
       const recent = Array.isArray(r.recentEvents) ? r.recentEvents.slice(-3) : [];
       const workerBadge = isMulti
@@ -1477,7 +1532,7 @@ function renderRuns() {
       const streamPreview =
         isRunning && r.liveStreamText
           ? `<div class="run-stream-preview">${esc(r.liveStreamText.slice(-180))}</div>`
-          : !isRunning && r.replyPreview
+          : !isRunning && !stop && r.replyPreview
             ? `<div class="run-reply-preview">${esc(r.replyPreview)}</div>`
             : '';
 
@@ -1490,7 +1545,9 @@ function renderRuns() {
           <span class="run-status-pill" data-status="${esc(r.status)}">${esc(statusLabel)}</span>
         </div>
 
-        <div class="run-current-action">${esc(localizeSystemText(r.currentAction || (isRunning ? L.runDefaultRunning : L.runDefaultDone)))}</div>
+        <div class="run-current-action">${esc(stop
+          ? `${stop.cleanup} · ${stop.reason}`
+          : localizeSystemText(r.currentAction || (isRunning ? L.runDefaultRunning : L.runDefaultDone)))}</div>
 
         ${miniFeedHtml}
         ${streamPreview}
@@ -1737,6 +1794,9 @@ function renderSplitPane({ forceStream = false } = {}) {
     const m = blk.item;
     const roleClass = `role-${m.role || 'system'}`;
     const isNote = m.kind === 'note';
+    const stop = m.kind === 'error'
+      ? getStopLabels(m.meta) || getStopLabels(runs.find((run) => run.runId === m.runId && run.status === 'error'))
+      : null;
     const wTag = m.workerLabel && m.workerLabel !== 'DSH' ? ` ${m.workerLabel}` : '';
     const replyModel = m.meta?.model ? stripProviderPrefix(m.meta.model) : '';
     const speaker =
@@ -1746,12 +1806,13 @@ function renderSplitPane({ forceStream = false } = {}) {
           : L.speakerAgyPrompt(wTag)
         : m.role === 'dsh'
           ? L.speakerDshReply(wTag, replyModel)
-          : localizeSystemText(m.title || L.speakerSystem);
+          : stop?.task ?? localizeSystemText(m.title || L.speakerSystem);
 
     const metaTags = [];
     if (m.meta?.permissionMode) metaTags.push(m.meta.permissionMode);
     if (m.meta?.durationMs) metaTags.push(formatDuration(m.meta.durationMs));
     if (m.kind === 'prompt' && m.title) metaTags.push(m.title);
+    if (stop) metaTags.push(stop.cleanup);
 
     return `<article class="msg-bubble ${esc(roleClass)}${isNote ? ' msg-note' : ''}">
       <div class="msg-head">
@@ -1759,7 +1820,7 @@ function renderSplitPane({ forceStream = false } = {}) {
         <span class="msg-time">${esc(formatClock(m.time))}</span>
       </div>
       ${metaTags.length > 0 ? `<div class="msg-submeta">${metaTags.map((t) => `<span class="meta-tag">${esc(t)}</span>`).join('')}</div>` : ''}
-      <div class="msg-body">${renderMarkdown(m.text || '')}</div>
+      <div class="msg-body">${stop ? esc(stop.reason) : renderMarkdown(m.text || '')}</div>
     </article>`;
   });
 

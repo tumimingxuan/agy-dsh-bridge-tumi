@@ -7,6 +7,7 @@ import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
+import { StringDecoder } from 'node:string_decoder';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 const execFileAsync = promisify(execFile);
@@ -16,6 +17,8 @@ import {
   runOpenAiApiEngine,
 } from '../src/engines.mjs';
 import { resolveDshRuntime } from '../src/runner.mjs';
+import { readCleanupEvidence } from '../src/cleanup-evidence.mjs';
+import { testHeadlessPanel } from './headless-panel-test.mjs';
 import {
   appendTranscript,
   createDefaultState,
@@ -27,6 +30,7 @@ import {
   updateWorkerState,
   writeMissionState,
   withMissionLock,
+  workerFilePath,
   missionStateLockPath,
   tryAcquireProcessLock,
 } from '../src/store.mjs';
@@ -451,64 +455,239 @@ async function testLinkedRunRecovery() {
     await force.exited;
   }
 
-  const signalPreload = path.join(tmpDir, 'mock-signal.mjs');
-  fs.writeFileSync(signalPreload, "process.on('message', () => process.emit('SIGTERM'));");
-  const checkStop = async (mode) => {
-    const id = 'stop-' + mode;
-    const script = path.join(tmpDir, id + '.mjs');
-    const marker = path.join(tmpDir, id + '.pid');
-    const release = path.join(tmpDir, id + '.release');
-    const leaf = path.join(tmpDir, id + '-leaf.mjs');
-    fs.writeFileSync(leaf, [
-      "import fs from 'node:fs';",
-      "import { setTimeout as delay } from 'node:timers/promises';",
-      'fs.writeFileSync(' + JSON.stringify(marker) + ', String(process.pid));',
-      'const deadline = Date.now() + 15000;',
-      'while (Date.now() < deadline && !fs.existsSync(' + JSON.stringify(release) + ')) await delay(20);',
-    ].join('\n'));
-    fs.writeFileSync(script, [
-      "import { spawn } from 'node:child_process';",
-      "console.log(JSON.stringify({ type: 'session', sessionId: 'mock-stop-session' }));",
-      'spawn(process.execPath, [' + JSON.stringify(leaf) + '], { stdio: "ignore", detached: process.platform === "win32", windowsHide: true });',
-      'setTimeout(() => {}, 15000);',
-    ].join('\n'));
-    plan(id);
-    const running = start(id, 'mock', script, {
-      preload: ['--import', pathToFileURL(signalPreload).href], extra: ['--timeout', '10'],
+  console.log('[PASS] linked task ownership and orphan recovery');
+}
+
+const stopMarker = 'SYNTH_PRIVATE_cleanup_';
+const stopCases = [
+  { id: 'stop-cancel', cancel: true, reason: 'windows_tree_stopped', status: 'confirmed' },
+  { id: 'stop-timeout', cancel: false, reason: 'windows_tree_stopped', status: 'confirmed' },
+  ...(process.platform === 'win32' ? [
+    { id: 'stop-denied', cancel: true, fault: 'denied', reason: 'tree_stop_rejected', status: 'failed' },
+    { id: 'stop-denied-timeout', cancel: false, fault: 'denied', reason: 'tree_stop_rejected', status: 'failed' },
+    { id: 'stop-tool-timeout', cancel: true, fault: 'tool-timeout', reason: 'tree_stop_timeout', status: 'unknown' },
+    { id: 'stop-missing-exit', cancel: true, fault: 'missing-exit', reason: 'direct_exit_unobserved', status: 'unknown' },
+    { id: 'stop-launch-denied', cancel: true, fault: 'launch-denied', reason: 'tree_stop_denied', status: 'failed' },
+  ] : []),
+].map((test) => process.platform === 'win32' ? test : { ...test, reason: 'direct_only', status: 'unknown' });
+
+async function waitForFixture(ready, description) {
+  for (let attempt = 0; attempt < 250; attempt++) {
+    if (ready()) return;
+    await delay(20);
+  }
+  assert.fail(description);
+}
+
+function assertStopState(test, state, transcript) {
+  const expected = { status: test.status, reason: test.reason };
+  const resultCode = test.cancel ? 130 : 124;
+  const runs = state.runs.filter((run) => run.workerId === 'target');
+  assert.equal(runs.length, 1, test.id + ' must not retry');
+  const [run] = runs;
+  assert.deepEqual([run.status, run.exitCode, run.sessionId], ['error', resultCode, 'mock-stop-session']);
+  assert.deepEqual(run.cleanup, expected);
+  assert.equal(run.error, test.cancel ? 'Execution cancelled' : 'Execution timed out after 10s');
+  const task = state.phases[0].tasks.find((entry) => entry.id === 'target');
+  assert.deepEqual([task.status, task.runId], ['blocked', run.runId]);
+  const terminals = transcript.filter((entry) => entry.runId === run.runId && ['reply', 'error'].includes(entry.kind));
+  assert.equal(terminals.length, 1, test.id + ' must record exactly one terminal event');
+  assert.equal(terminals[0].kind, 'error');
+  assert.deepEqual(terminals[0].meta, { exitCode: resultCode, cleanup: expected });
+  assert.equal(terminals[0].text, run.error);
+  assert.ok(!JSON.stringify({ state, transcript }).includes(stopMarker));
+  return run;
+}
+
+async function checkStop(test) {
+  const { id, cancel, fault } = test;
+  const dir = path.join(tmpDir, id);
+  fs.mkdirSync(dir);
+  const leaf = path.join(dir, 'leaf.mjs');
+  const mock = path.join(dir, 'target.mjs');
+  const bystanderMock = path.join(dir, 'bystander.mjs');
+  const preload = path.join(dir, 'preload.mjs');
+  const gate = path.join(dir, 'release');
+  const targetPidFile = path.join(dir, 'target.pid');
+  const leafPidFile = path.join(dir, 'leaf.pid');
+  const bystanderPidFile = path.join(dir, 'bystander.pid');
+  const attemptsFile = path.join(dir, 'attempts');
+  const fixtureWait = `
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline && !fs.existsSync(${JSON.stringify(gate)})) await delay(20);
+  `;
+  const fixtureImports = `
+    import fs from 'node:fs';
+    import { setTimeout as delay } from 'node:timers/promises';
+  `;
+  for (const [script, marker] of [[leaf, leafPidFile], [bystanderMock, bystanderPidFile]]) {
+    fs.writeFileSync(script, `${fixtureImports}
+      fs.writeFileSync(${JSON.stringify(marker)}, String(process.pid));
+      ${fixtureWait}
+      console.log(JSON.stringify({ type: 'final', text: 'fixture released' }));
+    `);
+  }
+  fs.writeFileSync(mock, `${fixtureImports}
+    import { spawn } from 'node:child_process';
+    fs.writeFileSync(${JSON.stringify(targetPidFile)}, String(process.pid));
+    spawn(process.execPath, [${JSON.stringify(leaf)}], {
+      stdio: ${JSON.stringify(fault === 'denied' && !cancel ? 'inherit' : 'ignore')},
+      windowsHide: true, detached: process.platform === 'win32',
     });
-    let leafPid;
-    try {
-      await waitFor(() => fs.existsSync(marker) && readMissionState(tmpDir, id).runs[0]?.sessionId, 'mock tree did not start');
-      leafPid = Number(fs.readFileSync(marker, 'utf8'));
-      assert.ok(isPidAlive(leafPid));
-      if (mode === 'cancel') running.child.send('stop');
-      const [code] = await running.exited;
-      const st = readMissionState(tmpDir, id);
-      assert.equal(st.runs[0].status, 'error');
-      assert.equal(st.runs[0].sessionId, 'mock-stop-session');
-      assert.deepEqual([task(id).runId, task(id).status], [st.runs[0].runId, 'blocked']);
-      if (mode === 'cancel') {
-        assert.equal(code, 130);
-        assert.ok(readTranscriptIncremental(tmpDir, id).items.some((entry) => entry.kind === 'error' && entry.runId === st.runs[0].runId));
-      } else {
-        assert.equal(code, 124);
-        assert.match(st.runs[0].error, /timed out/i);
+    console.error(${JSON.stringify(`"C:\\synthetic path\\${stopMarker}command.exe" --workdir "C:\\${stopMarker}path" --token ${stopMarker}credential`)});
+    console.log(JSON.stringify({ type: 'session', sessionId: 'mock-stop-session' }));
+    ${fixtureWait}
+  `);
+  fs.writeFileSync(preload, `
+    import assert from 'node:assert/strict';
+    import fs from 'node:fs';
+    import path from 'node:path';
+    import cp from 'node:child_process';
+    import { syncBuiltinESMExports } from 'node:module';
+    const spawn = cp.spawn;
+    cp.spawn = (file, args, options) => {
+      if (path.basename(file).toLowerCase() !== 'taskkill.exe') return spawn(file, args, options);
+      const target = fs.readFileSync(${JSON.stringify(targetPidFile)}, 'utf8');
+      assert.deepEqual(args, ['/PID', target, '/T', '/F']);
+      assert.equal(options.stdio, 'ignore');
+      fs.appendFileSync(${JSON.stringify(attemptsFile)}, 'attempt\\n');
+      switch (${JSON.stringify(fault)}) {
+        case 'denied':
+          return spawn(process.execPath, ['-e', 'console.error(process.argv[1]); process.exit(1)', ${JSON.stringify('Access is denied ' + stopMarker)}], options);
+        case 'tool-timeout':
+          return spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], options);
+        case 'missing-exit':
+          return spawn(process.execPath, ['-e', 'process.exit(0)'], options);
+        case 'launch-denied':
+          throw Object.assign(new Error(${JSON.stringify(stopMarker)}), { code: 'EACCES' });
+        default:
+          return spawn(file, args, options);
       }
-      if (process.platform === 'win32') {
-        await waitFor(() => !isPidAlive(leafPid), mode + ' left a mock descendant alive');
-      }
-    } finally {
-      fs.writeFileSync(release, '');
-      if (running.child.exitCode === null && running.child.signalCode === null) running.child.kill();
-      await running.exited;
-      if (leafPid && process.platform === 'win32') {
-        await waitFor(() => !isPidAlive(leafPid), 'mock descendant did not exit after fixture release');
-      }
+    };
+    syncBuiltinESMExports();
+    process.on('message', () => process.emit('SIGTERM'));
+  `);
+  writeMissionState(tmpDir, id, {
+    ...createDefaultState(id),
+    phases: [{ id: 'phase', tasks: ['target', 'bystander'].map((taskId) => ({ id: taskId, status: 'pending' })) }],
+  });
+
+  const start = (worker, script, nodeArgs, timeout) => {
+    const child = spawn(process.execPath, [
+      ...nodeArgs, path.join(rootDir, 'src', 'runner.mjs'), '--mock-script', script, '--data-dir', tmpDir,
+      '--mission', id, '--worker', worker, '--phase', 'phase', '--task', worker,
+      '--prompt', 'synthetic stop test', '--timeout', String(timeout), '--json',
+    ], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'], windowsHide: true });
+    const result = { child, closed: once(child, 'close'), stdout: '', stderr: '' };
+    for (const channel of ['stdout', 'stderr']) {
+      child[channel].setEncoding('utf8').on('data', (chunk) => { result[channel] += chunk; });
     }
+    return result;
   };
-  await checkStop('cancel');
-  await checkStop('timeout');
-  console.log('[PASS] linked task ownership, orphan recovery, cancellation and timeout');
+
+  const bystander = start('bystander', bystanderMock, [], 25);
+  const target = start('target', mock, ['--import', pathToFileURL(preload).href], 10);
+  const started = Date.now();
+  const pids = () => [targetPidFile, leafPidFile, bystanderPidFile]
+    .map((marker) => fs.existsSync(marker) ? Number(fs.readFileSync(marker, 'utf8')) : null);
+  try {
+    await waitForFixture(() => {
+      assert.equal(target.child.exitCode, null, id + ' target exited before fixture startup');
+      return pids().every(Boolean) && readMissionState(tmpDir, id).runs
+        .some((run) => run.sessionId === 'mock-stop-session');
+    }, id + ' mock tree did not start');
+    const [directPid, leafPid, bystanderPid] = pids();
+    assert.ok(pids().every(isPidAlive));
+    const before = readMissionState(tmpDir, id).phases[0].tasks.find((task) => task.id === 'bystander');
+    const stopStarted = cancel ? Date.now() : started + 10000;
+    if (cancel) {
+      target.child.send('stop');
+      if (fault === 'tool-timeout') target.child.send('stop again');
+    }
+    const [code] = await target.closed;
+    const elapsed = Date.now() - stopStarted;
+    assert.ok(elapsed < 6000, id + ' must stop even when descendant stdio is open');
+    assert.equal(code, cancel ? 130 : 124);
+    assert.ok(!target.stdout.includes(stopMarker) && !target.stderr.includes(stopMarker));
+    const cli = JSON.parse(target.stdout);
+    assert.deepEqual(cli.cleanup, { status: test.status, reason: test.reason });
+    assert.equal(cli.exitCode, code);
+
+    const state = readMissionState(tmpDir, id);
+    const transcript = readTranscriptIncremental(tmpDir, id).items;
+    const run = assertStopState(test, state, transcript);
+    assert.deepEqual(state.phases[0].tasks.find((task) => task.id === 'bystander'), before);
+    assert.equal(before.status, 'in_progress');
+    assert.ok(isPidAlive(bystander.child.pid) && isPidAlive(bystanderPid));
+    await waitForFixture(() => !isPidAlive(directPid), id + ' direct child is alive');
+    if (test.status === 'confirmed') {
+      await waitForFixture(() => !isPidAlive(leafPid), id + ' confirmed but descendant is alive');
+    } else {
+      assert.ok(isPidAlive(leafPid), id + ' direct fallback should only end the direct child');
+    }
+    if (process.platform === 'win32') assert.equal(fs.readFileSync(attemptsFile, 'utf8'), 'attempt\n');
+
+    const persisted = JSON.parse(fs.readFileSync(workerFilePath(tmpDir, id, 'target'), 'utf8'));
+    assert.deepEqual(persisted.runs[0].cleanup, run.cleanup);
+    assert.equal(persisted.pid, null);
+    const folder = missionDir(tmpDir, id);
+    for (const name of ['state.json', 'transcript.jsonl']) {
+      assert.ok(!fs.readFileSync(path.join(folder, name), 'utf8').includes(stopMarker));
+    }
+    assert.ok(!JSON.stringify(persisted).includes(stopMarker));
+    console.log(`[PASS] ${id}: exit ${code}, ${test.status}/${test.reason}, bystander alive, ${elapsed}ms`);
+  } finally {
+    fs.writeFileSync(gate, '');
+    await Promise.all([target.closed, bystander.closed]);
+    await waitForFixture(() => pids().every((pid) => !pid || !isPidAlive(pid)), id + ' owned fixture did not self-exit');
+  }
+}
+
+async function testStopCleanup() {
+  const results = await Promise.allSettled(stopCases.map(checkStop));
+  const errors = results.filter((result) => result.status === 'rejected').map((result) => result.reason);
+  if (errors.length) throw new AggregateError(errors, 'stop cleanup checks failed');
+  assert.deepEqual(readCleanupEvidence(), { status: 'unknown', reason: 'legacy_no_evidence' });
+  assert.deepEqual(readCleanupEvidence({ status: 'confirmed', reason: 'tree_stop_rejected' }),
+    { status: 'unknown', reason: 'invalid_evidence' });
+  assert.deepEqual(readCleanupEvidence({ status: 'confirmed', reason: stopMarker }),
+    { status: 'unknown', reason: 'invalid_evidence' });
+}
+
+async function testApiCancellation() {
+  const id = 'stop-api';
+  const session = 'mock-stop-session';
+  const preload = path.join(tmpDir, 'api-stop-preload.mjs');
+  fs.writeFileSync(preload, "process.on('message', () => process.emit('SIGTERM'));");
+  writeMissionState(tmpDir, id, {
+    ...createDefaultState(id),
+    phases: [{ id: 'phase', tasks: [{ id: 'target', status: 'pending' }] }],
+  });
+  const server = http.createServer();
+  const requested = once(server, 'request');
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const runner = spawn(process.execPath, [
+    '--import', pathToFileURL(preload).href, path.join(rootDir, 'src', 'runner.mjs'),
+    '--engine', 'api', '--base-url', `http://127.0.0.1:${server.address().port}/v1`, '--model', 'fixture',
+    '--api-key', stopMarker, '--data-dir', tmpDir, '--mission', id, '--worker', 'target',
+    '--phase', 'phase', '--task', 'target', '--session-id', session,
+    '--timeout', '10', '--prompt', 'synthetic API cancellation test',
+  ], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'], windowsHide: true });
+  const exited = once(runner, 'exit');
+  try {
+    assert.equal(await Promise.race([requested.then(() => 'request'), exited.then(() => 'exit')]), 'request');
+    runner.send('stop');
+    assert.equal((await exited)[0], 130);
+    assertStopState({ id, cancel: true, reason: 'no_local_child', status: 'unknown' },
+      readMissionState(tmpDir, id), readTranscriptIncremental(tmpDir, id).items);
+    assert.ok(!fs.existsSync(path.join(tmpDir, 'api-sessions', session + '.lock')));
+    console.log('[PASS] loopback API cancellation released its session lock and recorded no local child');
+  } finally {
+    await exited;
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
 }
 
 async function testApiStreamTermination() {
@@ -738,8 +917,9 @@ async function testMcpServer() {
 
   const responses = new Map();
   let buf = '';
+  const decoder = new StringDecoder('utf8');
   srv.stdout.on('data', (chunk) => {
-    buf += chunk.toString('utf8');
+    buf += decoder.write(chunk);
     const lines = buf.split('\n');
     buf = lines.pop() || '';
     for (const line of lines) {
@@ -782,6 +962,7 @@ async function testMcpServer() {
     const resRead = await rpc('resources/read', { uri: 'ui://dsh-bridge/app.html' });
     const content = resRead.result.contents[0];
     assert.equal(content.mimeType, 'text/html;profile=mcp-app');
+    assert.equal(content.text, fs.readFileSync(htmlPath, 'utf8'));
     assert.ok(content.text.includes('DSH 协同面板'));
     assert.ok(!content.text.includes('/*__INLINE_CSS__*/'));
     assert.ok(!content.text.includes('/*__INLINE_JS__*/'));
@@ -837,6 +1018,55 @@ async function testMcpServer() {
     const getState = async (missionId) => (await rpc('tools/call', {
       name: 'bridge_get_state', arguments: { missionId, sinceLine: 0 },
     })).result.structuredContent;
+    const snapshots = new Map();
+    for (const test of stopCases) {
+      const snapshot = await getState(test.id);
+      assertStopState(test, snapshot.state, snapshot.transcriptDelta);
+      snapshots.set(test.id, snapshot);
+    }
+    const browser = process.env.DSH_BRIDGE_TEST_CHROME;
+    if (browser) {
+      const reasons = {
+        windows_tree_stopped: '系统报告树终止成功',
+        tree_stop_rejected: '系统报告树终止失败',
+        tree_stop_denied: '系统拒绝启动树终止工具',
+        tree_stop_timeout: '树终止工具超时',
+        direct_exit_unobserved: '未观察到直属进程退出',
+        direct_only: '仅向直属进程请求终止',
+      };
+      const statuses = { confirmed: '进程树清理已确认', failed: '进程树清理失败', unknown: '进程树清理未确认' };
+      const panels = stopCases.map(({ id, cancel, status, reason }) => ({
+        snapshot: snapshots.get(id), lang: 'zh',
+        task: cancel ? '任务已取消 (130)' : '任务已超时 (124)', cleanup: statuses[status], reason: reasons[reason],
+      }));
+      for (const id of ['legacy-stop', 'invalid-stop']) {
+        const runId = id + '-run';
+        const legacy = id === 'legacy-stop';
+        const error = legacy ? '收到中断信号 SIGTERM，已停止' : 'Execution cancelled';
+        const cleanup = { status: 'confirmed', reason: stopMarker };
+        writeMissionState(tmpDir, id, {
+          ...createDefaultState(id),
+          phases: [{ id: 'phase', tasks: [{ id: 'task', title: 'Synthetic', status: 'blocked', runId }] }],
+          runs: [{
+            runId, workerId: 'target', phaseId: 'phase', taskId: 'task', status: 'error', exitCode: 130, error,
+            ...(!legacy ? { cleanup } : {}),
+          }],
+        });
+        appendTranscript(tmpDir, id, { runId, role: 'system', kind: 'error', text: error,
+          ...(!legacy ? { meta: { exitCode: 130, cleanup } } : {}),
+        });
+        panels.push({
+          snapshot: await getState(id), lang: 'zh', task: '任务已取消 (130)', cleanup: statuses.unknown,
+          reason: legacy ? '旧记录缺少清理证据' : '清理证据无效',
+        });
+      }
+      panels.push({
+        snapshot: snapshots.get('stop-cancel'), lang: 'en', task: 'Task cancelled (130)',
+        cleanup: process.platform === 'win32' ? 'Process tree cleanup confirmed' : 'Process tree cleanup unconfirmed',
+        reason: process.platform === 'win32' ? 'System reported tree termination' : 'Stop requested for the direct child only',
+      });
+      await testHeadlessPanel(browser, tmpDir, content.text, panels, stopMarker);
+    }
     const phase = { id: 'standalone', title: 'Original', status: 'in_progress', tasks: [] };
     await setPlan(phaseOwner, [phase]);
     updateMissionState(tmpDir, phaseOwner, (st) => {
@@ -1122,6 +1352,8 @@ try {
   testRunnerEntry();
   await testRunnerStreaming();
   await testLinkedRunRecovery();
+  await testStopCleanup();
+  await testApiCancellation();
   await testApiStreamTermination();
   await testUiPollingErrors();
   await testMcpServer();
