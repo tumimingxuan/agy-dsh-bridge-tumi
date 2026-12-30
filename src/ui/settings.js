@@ -141,7 +141,10 @@ function keyBinding() {
 }
 
 function draftKey() {
-  if (stagedKey && (stagedKey.expires <= Date.now() || stagedKey.binding !== keyBinding())) clearDraftKey();
+  if (stagedKey && (stagedKey.expires <= Date.now() || stagedKey.binding !== keyBinding())) {
+    clearDraftKey();
+    invalidate();
+  }
   return stagedKey?.value || '';
 }
 
@@ -352,9 +355,10 @@ function draft() {
 async function inspect() {
   const tab = engine;
   if (tab === 'api') {
+    const missingKey = requiresKey() && (forgetCredential || keyWasEdited) && !draftKey();
     const version = epoch;
     let result = 'localReady';
-    if (requiresKey() && (forgetCredential || keyWasEdited) && !draftKey()) result = 'CREDENTIAL_REQUIRED';
+    if (missingKey) result = 'CREDENTIAL_REQUIRED';
     else {
       const data = draft();
       hideKeyInput();
@@ -362,7 +366,7 @@ async function inspect() {
       try { await rpc({ op: 'validate', draft: data }); }
       catch (error) { result = error.message; }
     }
-    if (version === epoch) { apiHealth = result; renderHealth(); }
+    if (version === epoch) { apiHealth = result; renderDraft(); }
     return;
   }
   try { local.set(tab, await rpc({ op: 'inspect', engine: tab })); }
@@ -496,6 +500,7 @@ $('edit').addEventListener('submit', async (event) => {
   if (saving || pending) return;
   if (requiresKey() && keyWasEdited && !draftKey() && !forgetCredential) {
     feedback('CREDENTIAL_REQUIRED');
+    renderDraft();
     return;
   }
   const data = draft();

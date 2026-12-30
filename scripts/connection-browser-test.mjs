@@ -270,11 +270,14 @@ export async function testConnectionBrowser(dir, options) {
       await click('save');
       await untilText('feedback', 'Bind a key');
       await click('discard');
-      await enterKey(secret);
+      await enterKey(rotatedApiKey);
+      await click('probe');
+      await untilText('result', 'Probe succeeded');
       await evaluate('globalThis.fixtureOriginalNow = Date.now; Date.now = () => fixtureOriginalNow() + 11*60*1000');
       try {
         await click('save');
         await untilText('feedback', 'Bind a key');
+        await untilText('result', 'Not tested');
         assert.ok(await keyInputEmpty());
       } finally { await evaluate('Date.now = fixtureOriginalNow; delete globalThis.fixtureOriginalNow'); }
       await click('discard');
