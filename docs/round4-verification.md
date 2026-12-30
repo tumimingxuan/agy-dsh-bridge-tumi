@@ -1,5 +1,7 @@
 # 第四轮独立复核与 1.2.0 验证
 
+此页保留首次 1.2.0 复核证据。CLI 专用直连测通与下方截图的更新见[连接测通补验](round4-cli-verification.md)。
+
 ## 评审基线
 
 - 本地 `main` 与 `origin/main` 起点均为 `75b9e39`，本地 `origin/review/follow-up` 为 `8582d9c`。两者差异仅为评审的 `docs/round4.md`、`docs/connection-settings.md`。读取两份全文后，在 main 独立实现。保留此前的 [Windows 复核](windows-review.md)。
