@@ -176,9 +176,9 @@ export async function testConnectionBrowser(dir, options) {
     await untilText('result', 'Probe succeeded');
 
     const screenshots = [
-      ['connections-wide-en.png', 1280, 1130, 'en', 'api'],
-      ['connections-wide-zh.png', 1280, 1130, 'zh', 'dsh'],
-      ['connections-narrow-zh.png', 430, 1440, 'zh', 'api'],
+      ['connections-wide-en.png', 1280, 1200, 'en', 'api'],
+      ['connections-wide-zh.png', 1280, 1200, 'zh', 'dsh'],
+      ['connections-narrow-zh.png', 430, 1580, 'zh', 'api'],
       ['connections-narrow-en.png', 430, 980, 'en', 'codex'],
     ];
     let lang = 'en';
