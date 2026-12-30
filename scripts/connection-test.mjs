@@ -10,7 +10,7 @@ import { promisify } from 'node:util';
 import { createConnectionChecks, inspectCli, PROBE_PROMPT } from '../src/connection-checks.mjs';
 import { createConnectionStore, normalizeConnectionUrl } from '../src/connections.mjs';
 import { startSettings } from '../src/settings-server.mjs';
-import { stopOwnedChild } from '../src/stop-child.mjs';
+import { profileDigest } from '../src/cli-probe.mjs';
 import { ROOT_DIR, readMissionState } from '../src/store.mjs';
 
 const exec = promisify(execFile);
@@ -289,44 +289,130 @@ export async function testApiConnections(dir) {
   }
 }
 
-function writeMockCli(dir) {
+const fakeProfile = [
+  '- id: tool-bash', "  name: '@deepseek-ai/dsh-tool-bash'",
+  '- id: credentials', "  name: '@deepseek-ai/dsh-credentials'",
+  '- id: llm-retry', "  name: '@deepseek-ai/dsh-llm-retry'",
+  '- id: agent-default-model', "  name: '@deepseek-ai/dsh-agent-default-model'",
+  '- id: llm-deepseek', "  name: '@deepseek-ai/dsh-llm-deepseek-api-key'",
+].join('\n');
+
+export async function makeCliFixtures(dir) {
   const dshRoot = path.join(dir, 'Mock DSH install');
   const codexRoot = path.join(dir, 'Mock Codex install');
   const dshCmd = path.join(dshRoot, 'dsh.cmd');
   const codexCmd = path.join(codexRoot, 'codex.cmd');
-  const target = path.join(dir, 'mock cli output');
+  const target = path.join(dir, 'mock-cli-output');
   const dshMain = path.join(dshRoot, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js');
   const codexMain = path.join(codexRoot, 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
+  const testHome = path.join(dir, 'synthetic-home');
+  fs.mkdirSync(testHome, { recursive: true });
+  const priorHistory = path.join(testHome, 'synthetic-history.txt');
+  fs.writeFileSync(priorHistory, 'UNSENT_FIXTURE_HISTORY');
   for (const entry of [dshMain, codexMain]) fs.mkdirSync(path.dirname(entry), { recursive: true });
   for (const entry of [dshCmd, codexCmd]) fs.writeFileSync(entry, '@exit /b 99\n');
-  const common = `
+
+  const code = (engine) => `
     const fs = require('node:fs');
+    const path = require('node:path');
     const args = process.argv.slice(2);
-    if (args.includes('--version')) { console.log('1.2.3'); process.exit(0); }
-    if (args.includes('--help')) { console.log(' --cd --config --effort'); process.exit(0); }
-    if (process.env.OPENAI_API_KEY || process.env.DSH_API_KEY || process.env.UNRELATED_SECRET) process.exit(88);
+    const engine = ${JSON.stringify(engine)};
+    const dsh = engine === 'dsh';
+    const fakeProfile = ${JSON.stringify(fakeProfile)};
+    if (args.includes('--version')) { console.log(dsh ? '0.4.0-rc.2' : 'codex-cli 0.180.0'); process.exit(0); }
+    if (args.includes('--help')) {
+      console.log(dsh ? '--profile --patch --dump-default-config --json --permission-mode --approval-policy' :
+        '--ephemeral --ignore-user-config --ignore-rules --no-subagents --no-read-memories --web-search --skip-git-repo-check --json --sandbox --strict-config read-only --cd --config --effort --bundled');
+      process.exit(0);
+    }
+    if (args.includes('--bundled')) { console.log(JSON.stringify({models:[{slug:'mock-codex'},{slug:'mock-codex-next'}]})); process.exit(0); }
+    if (args.includes('--dump-default-config')) { console.log(fakeProfile); process.exit(0); }
+    if (args.includes('--dump-config')) {
+      console.log(fs.readFileSync(args[args.indexOf('--patch') + 1], 'utf8'));
+      process.exit(0);
+    }
+    if (process.env.OPENAI_API_KEY || process.env.DSH_API_KEY || process.env.DEEPSEEK_API_KEY ||
+        process.env.UNRELATED_SECRET || process.env.CODEX_API_KEY) process.exit(88);
     const send = (event) => console.log(JSON.stringify(event));
-    const probe = args[0] === '--synthetic-probe';
-    if (probe) {
-      if (fs.readdirSync('.').length || args[3] !== ${JSON.stringify(PROBE_PROMPT)}) process.exit(89);
-      if (args[1] === 'timeout' || args[1] === 'cancel') { setInterval(() => {}, 1000); return; }
-      console.log(args[1] === 'invalid' ? 'MODEL_NOT_FOUND' : args[1] === 'signed-out' ? 'NOT_LOGGED_IN' : 'OK');
+    const ticket = process.env.DSH_BRIDGE_PROBE_TICKET;
+    const respond = (text) => {
+      if (dsh) send({ type: 'final', text });
+      else {
+        send({ type: 'thread.started', thread_id: 'thread_fixture' });
+        send({ type: 'item.completed', item: { type: 'agent_message', text } });
+        send({ type: 'turn.completed' });
+      }
+    };
+    const patch = dsh ? fs.readFileSync(args[args.lastIndexOf('--patch') + 1], 'utf8') : '';
+    if (!ticket) {
+      fs.writeFileSync(${JSON.stringify(target)}, JSON.stringify({ engine, args, patch }));
+      respond(dsh ? 'Synthetic DSH task' : 'Synthetic Codex task');
+      if (!dsh) process.stdin.resume();
       return;
     }
+    const run = async () => {
+      const chunks = [];
+      for await (const chunk of process.stdin) chunks.push(chunk);
+      if (Buffer.concat(chunks).toString() !== ${JSON.stringify(PROBE_PROMPT)}) process.exit(89);
+      if (fs.readdirSync('.').length || process.env.HOME !== process.env.USERPROFILE ||
+          fs.existsSync(path.join(process.env.HOME, 'synthetic-history.txt'))) process.exit(90);
+      const URL = (dsh ? patch.match(/baseURL: "(http:\\/\\/127\\.0\\.0\\.1:[0-9]+\\/v1)"/) :
+        args.find((arg) => arg.startsWith('model_providers.bridge_probe.base_url='))
+          ?.match(/"(http:\\/\\/127\\.0\\.0\\.1:[0-9]+\\/v1)"/))?.[1];
+      const model = dsh ? patch.match(/model: "([^"]+)"/)?.[1] : args[args.indexOf('-m') + 1];
+      if (!URL || !model || !args.includes('read-only') || !args.includes('never') ||
+        (dsh ? !patch.includes('id: tool-bash\\n  disabled: true') :
+          !args.includes('--ephemeral') || !args.includes('--ignore-user-config') || !args.includes('mcp_servers={}'))) process.exit(91);
+      if (model === 'signed-out') { console.error('not logged in SYNTHETIC_UNBOUND_KEY_309'); process.exit(1); }
+      const endpoint = URL + (dsh ? '/messages' : '/responses');
+      const headers = dsh ? {'x-api-key':ticket} : {authorization:'Bearer '+ticket};
+      const body = JSON.stringify({ model, stream:true, previous_response_id:'UNSENT_FIXTURE_HISTORY',
+        tools:[{name:'unavailable'}], input:'UNSENT_FIXTURE_HISTORY' });
+      const response = await fetch(endpoint, {method:'POST', headers, body});
+      if (!response.ok) { console.error('SYNTHETIC_UNBOUND_KEY_309'); process.exit(1); }
+      const stream = await response.text();
+      const frames = stream.split('\\n').filter((line) => line.startsWith('data: ')).map((line) => JSON.parse(line.slice(6)));
+      const token = dsh ? frames.find((item) => item.type === 'content_block_delta')?.delta?.text :
+        frames.find((item) => item.type === 'response.output_text.delta')?.delta;
+      if (!token) process.exit(92);
+      respond(token);
+    };
+    run().catch(() => process.exit(93));
   `;
-  fs.writeFileSync(dshMain, common + `
-    const patch = fs.readFileSync(args[args.lastIndexOf('--patch') + 1], 'utf8');
-    fs.writeFileSync(${JSON.stringify(target)}, JSON.stringify({ engine: 'dsh', args, patch }));
-    send({ type: 'final', text: 'Synthetic DSH task' });
-  `);
-  fs.writeFileSync(codexMain, common + `
-    fs.writeFileSync(${JSON.stringify(target)}, JSON.stringify({ engine: 'codex', args }));
-    send({ type: 'thread.started', thread_id: 'thread_fixture' });
-    send({ type: 'item.completed', item: { type: 'agent_message', text: 'Synthetic Codex task' } });
-    send({ type: 'turn.completed' });
-    process.stdin.resume();
-  `);
-  return { dshCmd, codexCmd, dshMain, codexMain, target };
+  fs.writeFileSync(dshMain, code('dsh'));
+  fs.writeFileSync(codexMain, code('codex'));
+  const env = routed(dir, { DSH_CMD: dshCmd, CODEX_CMD: codexCmd, CODEX_HOME: testHome, DSH_HOME: testHome,
+    USERPROFILE: testHome, APPDATA: testHome, LOCALAPPDATA: testHome, ProgramFiles: dir, ProgramData: dir, PATH: dir,
+    UNRELATED_SECRET: unrelated, DEEPSEEK_API_KEY: unrelated, CODEX_API_KEY: unrelated });
+  const calls = [];
+  let behavior = 'OK';
+  let unblock;
+  const server = http.createServer(async (req, res) => {
+    const payload = JSON.parse(await Array.fromAsync(req).then((chunks) => Buffer.concat(chunks).toString()));
+    calls.push({ url: req.url, bearer: req.headers.authorization, key: req.headers['x-api-key'], payload });
+    const reply = () => {
+      if (behavior === 'slow') return;
+      if (behavior === '401' || behavior === '404' || behavior === '429') {
+        res.writeHead(Number(behavior)); res.end(secretA + secretB + unrelated); return;
+      }
+      res.setHeader('Content-Type', 'application/json');
+      const value = behavior === 'echo' ? secretA + secretB + unrelated : behavior === 'empty' ? '' : 'OK';
+      res.end(JSON.stringify(req.url.endsWith('/messages') ?
+        { stop_reason: 'end_turn', content: [{ type: 'text', text: value }] } :
+        { status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: value }] }] }));
+    };
+    if (behavior === 'hold') unblock = () => { behavior = 'OK'; reply(); };
+    else reply();
+  });
+  const origin = await listen(server);
+  const request = (url, options) => {
+    const target = new URL(url);
+    assert.ok(['api.deepseek.com', 'api.openai.com'].includes(target.hostname));
+    return fetch(origin + target.pathname, options);
+  };
+  return { dshCmd, codexCmd, dshMain, codexMain, env, target, priorHistory, testHome, server, calls, request,
+    release: () => unblock?.(), setBehavior: (value) => { behavior = value; },
+    expectedDshProfile: profileDigest(fakeProfile) };
 }
 
 export async function testCliConnections(dir) {
@@ -334,71 +420,111 @@ export async function testCliConnections(dir) {
     console.log('[SKIP] Windows mock CLI wrappers are platform-specific');
     return 'skipped';
   }
-  const mock = writeMockCli(dir);
+  const mock = await makeCliFixtures(dir);
   const store = createConnectionStore(dir);
-  const env = routed(dir, { DSH_CMD: mock.dshCmd, CODEX_CMD: mock.codexCmd, CODEX_HOME: dir, DSH_HOME: dir,
-    USERPROFILE: dir, APPDATA: dir, LOCALAPPDATA: dir, ProgramFiles: dir, PATH: dir, UNRELATED_SECRET: unrelated });
-  const cliProbe = async ({ engine, model, provider, cwd, signal, prompt }) => {
-    const entry = engine === 'codex' ? mock.codexMain : mock.dshMain;
-    const child = spawn(process.execPath, [entry, '--synthetic-probe', model, provider, prompt],
-      { cwd, env: { SystemRoot: process.env.SystemRoot }, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
-    let stdout = '';
-    let cleanup;
-    const onAbort = () => { cleanup = stopOwnedChild(child); };
-    signal.addEventListener('abort', onAbort, { once: true });
-    child.stdout.on('data', (chunk) => { stdout += chunk; });
-    try {
-      const [code] = await once(child, 'close');
-      return { code: code === 0 ? stdout.trim() : 'START_FAILED', cleanup: await cleanup };
-    } finally { signal.removeEventListener('abort', onAbort); }
-  };
-  const checks = createConnectionChecks({ store, cliProbe, timeout: 500, inspect: (engine, selected) => inspectCli(engine, selected, env) });
+  const { env, request, expectedDshProfile } = mock;
+  const checks = createConnectionChecks({ store, env, request, expectedDshProfile, timeout: 1900 });
   const host = await startSettings({ port: 0, store, checks });
   const post = settingsClient(host);
   try {
     for (const engine of ['dsh', 'codex']) {
+      const dsh = engine === 'dsh';
       const info = (await post({ op: 'inspect', engine })).body;
       assert.equal(info.installed, true);
-      assert.equal(info.version, '1.2.3');
+      assert.equal(info.version, dsh ? '0.4.0-rc.2' : '0.180.0');
+      assert.equal(info.probe, 'AVAILABLE');
+      assert.ok(info.models.includes(dsh ? 'deepseek-flash' : 'mock-codex'));
       const missing = await inspectCli(engine, store, { ...env, CODEX_CMD: path.join(dir, 'missing.exe'),
         CODEX_HOME: path.join(dir, 'missing'), DSH_CMD: path.join(dir, 'missing') });
       assert.equal(missing.installed, false);
 
-      const draft = { engine, name: 'Synthetic ' + engine, model: engine + '-model', effort: 'high',
-        ...(engine === 'dsh' ? { provider: 'fixture-dsh' } : {}) };
-      const saved = (await post({ op: 'save', draft, use: true })).body;
-      assert.equal(saved.model, draft.model);
-      assert.equal(saved.engine, engine);
+      const model = dsh ? 'deepseek-flash' : 'mock-codex';
+      const draft = { engine, name: 'Synthetic ' + engine, model, effort: 'high', probeMode: 'provider-api',
+        ...(dsh ? { provider: 'deepseek-official' } : {}) };
+      const secret = dsh ? secretA : secretB;
+      const missingKey = await post({ op: 'probe', id: randomUUID(), draft });
+      assert.equal(missingKey.body.code, 'CREDENTIAL_REQUIRED');
+      const saved = (await post({ op: 'save', draft: { ...draft, secret }, use: true })).body;
+      assert.equal(saved.model, model);
+      assert.equal(saved.credentialStatus, 'configured');
+      const bound = { ...draft, id: saved.id, revision: saved.revision };
+
+      const core = await post({ op: 'probe', id: randomUUID(), draft: bound });
+      assert.equal(core.body.code, 'OK');
+      const outgoing = mock.calls.at(-1);
+      assert.equal(outgoing.url, dsh ? '/anthropic/v1/messages' : '/v1/responses');
+      assert.equal(outgoing.key, dsh ? secret : undefined);
+      assert.equal(outgoing.bearer, dsh ? undefined : 'Bearer ' + secret);
+      assert.deepEqual(outgoing.payload, dsh ? {
+        model, max_tokens: 64, messages: [{ role: 'user', content: PROBE_PROMPT }], thinking: { type: 'disabled' },
+      } : { model, input: PROBE_PROMPT, store: false, max_output_tokens: 128, tools: [], tool_choice: 'none' });
+      assertNoSecrets(core);
+      assert.ok(!fs.existsSync(path.join(dir, 'missions-data')) || !dsh);
+
+      for (const [mode, code] of [['401', 'AUTH_FAILED'], ['404', 'MODEL_NOT_FOUND'], ['429', 'RATE_LIMITED'],
+        ['echo', 'PROTOCOL_ERROR'], ['empty', 'EMPTY_REPLY']]) {
+        mock.setBehavior(mode);
+        const result = await post({ op: 'probe', id: randomUUID(), draft: bound });
+        assert.equal(result.body.code, code);
+        assertNoSecrets(result);
+      }
+      mock.setBehavior('slow');
+      const timed = await post({ op: 'probe', id: randomUUID(), draft: bound });
+      assert.equal(timed.body.code, 'TIMED_OUT');
+      assert.ok(timed.body.cleanup);
+      const id = randomUUID();
+      mock.setBehavior('hold');
+      const duringCancel = mock.calls.length;
+      const cancelling = post({ op: 'probe', id, draft: bound });
+      for (let attempt = 0; mock.calls.length === duringCancel && attempt < 150; attempt++) await delay(10);
+      assert.equal(mock.calls.length, duringCancel + 1);
+      assert.equal((await post({ op: 'probe', id: randomUUID(), draft: bound })).body.code, 'CHECK_BUSY');
+      await post({ op: 'cancel', id });
+      mock.release();
+      const cancelled = await cancelling;
+      assert.equal(cancelled.body.code, 'CANCELLED');
+      assert.ok(cancelled.body.cleanup);
+      const beforeStale = mock.calls.length;
+      mock.setBehavior('hold');
+      const stale = post({ op: 'probe', id: randomUUID(), draft: bound });
+      for (let attempt = 0; mock.calls.length === beforeStale && attempt < 150; attempt++) await delay(10);
+      assert.equal(mock.calls.length, beforeStale + 1);
+      const revised = (await post({ op: 'save', draft: { ...bound, model: dsh ? 'deepseek-v4-pro' : 'mock-codex-next' } })).body;
+      mock.release();
+      assert.equal((await stale).body.code, 'STALE_CONFIG');
+      assert.equal(createConnectionStore(dir).resolve(engine, 'default').model, revised.model);
+
       const task = await formal(dir, engine, 'default', [], env);
       assertNoSecrets(task);
       const { args, patch } = JSON.parse(fs.readFileSync(mock.target, 'utf8'));
-      if (engine === 'dsh') {
-        assert.match(patch, /provider: "fixture-dsh"/);
-        assert.match(patch, /model: "dsh-model"/);
-        assert.ok(args.includes('read-only'));
+      if (dsh) {
+        assert.match(patch, /provider: "deepseek-official"/);
+        assert.match(patch, /model: "deepseek-v4-pro"/);
       } else {
-        assert.ok(args.includes('codex-model'));
-        assert.ok(args.includes('read-only'));
+        assert.ok(args.includes('mock-codex-next'));
       }
-      for (const [model, code] of [[draft.model, 'OK'], ['invalid', 'MODEL_NOT_FOUND'],
-        ['signed-out', 'NOT_LOGGED_IN'], ['timeout', 'TIMED_OUT'], ['cancel', 'CANCELLED']]) {
-        const id = randomUUID();
-        const pending = post({ op: 'probe', id, draft: { ...draft, model } });
-        if (code === 'CANCELLED') {
-          await delay(110);
-          await post({ op: 'cancel', id });
-        }
-        const result = await pending;
-        assert.equal(result.body.code, code);
-        assert.equal(result.body.model, model);
-      }
-      await assert.rejects(formal(dir, engine === 'codex' ? 'dsh' : 'codex', saved.id, [], env),
+      assert.ok(args.includes('read-only'));
+      await assert.rejects(formal(dir, dsh ? 'codex' : 'dsh', saved.id, [], env),
         (error) => error.code === 2 && error.stderr.trim() === 'INVALID_ENGINE');
     }
-    const realChecks = createConnectionChecks({ store });
-    await assert.rejects(realChecks.run('probe', { engine: 'codex', name: 'fictitious', model: 'mock' }, randomUUID()),
-      { code: 'ISOLATION_UNAVAILABLE' });
-    assert.throws(() => store.setCodexPath('../untrusted.exe'), { code: 'INVALID_CLI_PATH' });
+    const missingBinding = await post({ op: 'probe', id: randomUUID(), draft: {
+      engine: 'dsh', provider: 'deepseek-account', model: 'deepseek-flash', name: 'no binding', probeMode: 'provider-api', secret: 'unrelated',
+    } });
+    assert.equal(missingBinding.body.code, 'PROBE_PROVIDER_UNSUPPORTED');
+    const codex = store.list().connections.find(({ engine }) => engine === 'codex');
+    const bound = { engine: 'codex', name: codex.name, id: codex.id, revision: codex.revision,
+      model: 'signed-out', probeMode: 'provider-api' };
+    const signedOut = await post({ op: 'probe', id: randomUUID(), draft: bound });
+    assert.equal(signedOut.body.code, 'NOT_LOGGED_IN');
+    assertNoSecrets(signedOut);
+    const managed = path.join(mock.testHome, 'managed_config.toml');
+    fs.writeFileSync(managed, '# synthetic managed-policy fact');
+    assert.equal((await post({ op: 'probe', id: randomUUID(), draft: bound })).body.code, 'PROBE_POLICY_UNVERIFIED');
+    fs.unlinkSync(managed);
+    fs.writeFileSync(mock.codexMain, "console.log('codex-cli 0.999.0');");
+    assert.equal((await post({ op: 'probe', id: randomUUID(), draft: bound })).body.code, 'PROBE_VERSION_UNVERIFIED');
+    assert.equal(fs.readFileSync(mock.priorHistory, 'utf8'), 'UNSENT_FIXTURE_HISTORY');
+    assertNoSecrets(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8'));
     const selectedPath = path.join(dir, 'Mock Codex install', 'codex.exe');
     fs.copyFileSync(process.execPath, selectedPath);
     store.setCodexPath(selectedPath);
@@ -406,6 +532,6 @@ export async function testCliConnections(dir) {
     assert.equal((await inspectCli('codex', store, env)).source, 'custom');
     await post({ op: 'reset-codex-path' });
     assert.equal(store.codexPath(), '');
-    console.log('[PASS] isolated DSH and Codex CLI checks and formal task resolution, two independent model selections');
-  } finally { await closeServer(host.server); }
+    console.log('[PASS] production CLI gate and relay, two independent providers, cancel/timeout/late response, save/restart/formal task');
+  } finally { await Promise.all([closeServer(host.server), closeServer(mock.server)]); }
 }

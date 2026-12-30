@@ -9,7 +9,7 @@ import { createConnectionChecks } from '../src/connection-checks.mjs';
 import { createConnectionStore } from '../src/connections.mjs';
 import { startSettings } from '../src/settings-server.mjs';
 import { ROOT_DIR } from '../src/store.mjs';
-import { apiFixture, closeServer, settingsClient } from './connection-test.mjs';
+import { apiFixture, closeServer, makeCliFixtures, settingsClient } from './connection-test.mjs';
 
 const exec = promisify(execFile);
 
@@ -96,14 +96,13 @@ export async function testConnectionBrowser(dir, options) {
   const origin = await mock.listen();
   const dirSettings = path.join(dir, 'settings fixture');
   const store = createConnectionStore(dirSettings);
-  const mockChecks = createConnectionChecks({
-    store,
-    inspect: async (engine) => ({
-      version: engine === 'codex' ? '1.2.3' : '4.5.6',
-      installed: engine !== 'codex', login: 'UNKNOWN', source: 'path', probe: 'ISOLATION_UNAVAILABLE',
-    }),
+  const cli = await makeCliFixtures(dir);
+  const cliKeys = { dsh: 'SYNTHETIC_BROWSER_DSH_KEY', codex: 'SYNTHETIC_BROWSER_CODEX_KEY' };
+  const cliModels = { dsh: 'deepseek-flash', codex: 'mock-codex' };
+  const checksFor = (currentStore) => createConnectionChecks({
+    store: currentStore, env: cli.env, request: cli.request, expectedDshProfile: cli.expectedDshProfile,
   });
-  let service = await startSettings({ port: 0, store, checks: mockChecks });
+  let service = await startSettings({ port: 0, store, checks: checksFor(store) });
   let browser;
   const shotDir = process.env.DSH_BRIDGE_TEST_SCREENSHOTS;
   try {
@@ -131,18 +130,31 @@ export async function testConnectionBrowser(dir, options) {
 
     await layout(1280, 950);
     await open('en');
-    await click('dshTab');
-    await untilText('healthText', '4.5.6');
-    await fill('name', 'Fictional DSH');
-    await fill('provider', 'fictional-dsh');
-    await fill('model', 'synthetic-dsh-model');
-    await click('save');
-    await untilText('feedback', 'Connection saved');
-    await click('codexTab');
-    await untilText('healthText', 'Not installed');
-    await fill('name', 'Fictional Codex');
-    await click('save');
-    await untilText('feedback', 'Connection saved');
+    for (const engine of ['dsh', 'codex']) {
+      await click(engine + 'Tab');
+      await untilText('healthText', engine === 'dsh' ? '0.4.0-rc.2' : '0.180.0');
+      await fill('name', engine === 'dsh' ? 'Fictional DSH' : 'Fictional Codex');
+      if (engine === 'dsh') await fill('provider', 'deepseek-official');
+      const options = await evaluate('Array.from(document.querySelectorAll("#models option"), e => e.value)');
+      assert.ok(options.includes(cliModels[engine]));
+      await fill('model', cliModels[engine]);
+      if (process.platform === 'win32') {
+        await click('cliProbeRoute');
+        await click('editSecret');
+        await fill('secret', cliKeys[engine]);
+      }
+      const before = cli.calls.length;
+      await click('saveUse');
+      await untilText('feedback', 'Default connection updated');
+      assert.equal(cli.calls.length, before);
+      if (process.platform === 'win32') {
+        await click('probe');
+        await untilText('result', 'Probe succeeded');
+        assert.equal(cli.calls.length, before + 1);
+        assert.equal(engine === 'dsh' ? cli.calls.at(-1).key : cli.calls.at(-1).bearer,
+          engine === 'dsh' ? cliKeys[engine] : 'Bearer ' + cliKeys[engine]);
+      }
+    }
     await click('apiTab');
     await fill('name', 'Fictional API');
     await fill('provider', 'fictional-browser');
@@ -175,11 +187,39 @@ export async function testConnectionBrowser(dir, options) {
     await click('probe');
     await untilText('result', 'Probe succeeded');
 
+    // Change the provider, address and model while the old endpoint is
+    // pending, then release its late response after cancellation.
+    await click('new');
+    await fill('name', 'Fictional pending API');
+    await fill('provider', 'fictional-before');
+    await fill('baseUrl', origin + '/hold/v1');
+    await click('loopback');
+    await fill('model', 'fixture-before');
+    if (process.platform === 'win32') {
+      await click('editSecret');
+      await fill('secret', secret);
+    } else await fill('mode', 'anonymous');
+    await click('save');
+    await untilText('feedback', 'Connection saved');
+    const beforeLate = mock.calls.length;
+    await click('probe');
+    await waitFor(() => mock.calls.length === beforeLate + 1, 'old API draft did not connect');
+    await fill('provider', 'fictional-after');
+    await fill('baseUrl', origin + '/anonymous/v1');
+    await fill('model', 'fixture-after');
+    mock.release();
+    await untilText('result', 'Not tested');
+    assert.ok((await text('target')).includes('fixture-after'));
+    await click('discard');
+    await evaluate('Array.from(document.querySelectorAll("#list button")).find(e => e.textContent.startsWith("Fictional API")).click()');
+    await click('probe');
+    await untilText('result', 'Probe succeeded');
+
     const screenshots = [
       ['connections-wide-en.png', 1280, 1200, 'en', 'api'],
       ['connections-wide-zh.png', 1280, 1200, 'zh', 'dsh'],
       ['connections-narrow-zh.png', 430, 1580, 'zh', 'api'],
-      ['connections-narrow-en.png', 430, 980, 'en', 'codex'],
+      ['connections-narrow-en.png', 430, 1400, 'en', 'codex'],
     ];
     let lang = 'en';
     for (const [name, width, height, nextLang, tab] of screenshots) {
@@ -190,6 +230,12 @@ export async function testConnectionBrowser(dir, options) {
       assert.equal(await evaluate('document.getElementById(' + JSON.stringify(tab + 'Tab') + ').getAttribute("aria-selected")'), 'true');
       assert.ok(await evaluate('document.documentElement.scrollWidth <= innerWidth'), 'settings overflows viewport');
       assert.ok(!(await evaluate('document.documentElement.innerHTML')).includes(secret));
+      if (tab !== 'api' && process.platform === 'win32') {
+        await waitFor(() => evaluate('!document.getElementById("probe").disabled'), 'CLI probe unavailable');
+        await click('probe');
+        await untilText('result', lang === 'en' ? 'Probe succeeded' : '测通成功');
+      }
+      for (const key of Object.values(cliKeys)) assert.ok(!(await evaluate('document.documentElement.innerHTML')).includes(key));
       if (shotDir) {
         fs.mkdirSync(shotDir, { recursive: true });
         const { data } = await page('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
@@ -198,7 +244,8 @@ export async function testConnectionBrowser(dir, options) {
     }
 
     await closeServer(service.server);
-    service = await startSettings({ port: 0, store: createConnectionStore(dirSettings), checks: mockChecks });
+    const restarted = createConnectionStore(dirSettings);
+    service = await startSettings({ port: 0, store: restarted, checks: checksFor(restarted) });
     await open('en');
     assert.equal(await evaluate('document.querySelector("#model").value'), 'browser-fixture-model');
     assert.equal(await evaluate('document.querySelector("#secret").value'), '');
@@ -213,8 +260,23 @@ export async function testConnectionBrowser(dir, options) {
     assert.equal(mock.calls.at(-1).payload.model, 'browser-fixture-model');
     assert.equal(mock.calls.at(-1).auth, process.platform === 'win32' ? 'Bearer ' + secret : undefined);
     assert.ok(!(stdout + stderr).includes(secret));
+    if (process.platform === 'win32') {
+      for (const engine of ['dsh', 'codex']) {
+        await click(engine + 'Tab');
+        assert.equal(await evaluate('document.querySelector("#model").value'), cliModels[engine]);
+        assert.equal(await evaluate('document.querySelector("#secret").value'), '');
+        const { stdout: formalOutput } = await exec(process.execPath, [path.join(ROOT_DIR, 'src', 'runner.mjs'),
+          '--engine', engine, '--connection', 'default', '--data-dir', path.join(dir, 'missions'),
+          '--mission', 'browser-' + engine, '--prompt', 'Synthetic AGY dispatch', '--json'],
+        { env: { ...cli.env, DSH_BRIDGE_CONNECTIONS_DIR: dirSettings }, windowsHide: true, cwd: dir, timeout: 8000 });
+        assert.match(JSON.parse(formalOutput).text, /Synthetic (DSH|Codex) task/);
+        const launch = JSON.parse(fs.readFileSync(cli.target, 'utf8'));
+        assert.ok(engine === 'dsh' ? launch.patch.includes('model: "' + cliModels[engine] + '"') :
+          launch.args.includes(cliModels[engine]));
+      }
+    }
     console.log('[PASS] Chromium completed DSH/Codex/API tabs, UI save, abandon, model selection, probe, restart and AGY runner');
   } finally {
-    await Promise.all([browser?.close(), closeServer(service.server), closeServer(mock.server)]);
+    await Promise.all([browser?.close(), closeServer(service.server), closeServer(mock.server), closeServer(cli.server)]);
   }
 }

@@ -60,14 +60,18 @@
                   <label><span data-text="credential"></span><select id="mode">
                     <option value="vault" data-text="vault"></option><option value="anonymous" data-text="anonymous"></option>
                   </select></label>
-                  <div><span data-text="credentialStatus"></span><p id="credentialStatus" class="value"></p></div>
-                  <div class="wide" id="credentialControls">
-                    <button type="button" id="editSecret" data-text="editSecret"></button>
-                    <button type="button" id="forgetSecret" data-text="forgetSecret" hidden></button>
-                    <label id="secretRow" hidden><span>API Key</span>
-                      <input id="secret" name="bridge-api-secret" type="password" autocomplete="new-password" maxlength="2048" spellcheck="false">
-                    </label>
-                  </div>
+                </div>
+                <label id="cliProbeRouteRow" class="check wide" hidden>
+                  <input id="cliProbeRoute" type="checkbox"><span data-text="cliProbeRoute"></span>
+                </label>
+                <p id="cliProbeAddress" class="hint wide" hidden></p>
+                <div class="wide" id="credentialState"><span data-text="credentialStatus"></span><p id="credentialStatus" class="value"></p></div>
+                <div class="wide" id="credentialControls">
+                  <button type="button" id="editSecret" data-text="editSecret"></button>
+                  <button type="button" id="forgetSecret" data-text="forgetSecret" hidden></button>
+                  <label id="secretRow" hidden><span>API Key</span>
+                    <input id="secret" name="bridge-api-secret" type="password" autocomplete="new-password" maxlength="2048" spellcheck="false">
+                  </label>
                 </div>
                 <label><span data-text="model"></span><input id="model" list="models" maxlength="160"><datalist id="models"></datalist></label>
                 <label><span data-text="effort"></span><select id="effort">

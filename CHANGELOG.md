@@ -5,11 +5,12 @@
 ### Connections
 
 - Added a bilingual Connections drawer and a protected loopback settings window. The window separates DSH, Codex CLI and API. Add, edit, select and remove saved connections without changing task or permission state.
-- DSH and Codex local scans report installation and version where available. Codex supports a trusted interactive path selector and autodetection reset. CLI inference checks remain unavailable where existing tools and history cannot be isolated.
+- DSH and Codex local scans report installation and version where available. Codex supports a trusted interactive path selector and autodetection reset. Reviewed direct routes have a separate one-click CLI probe. DSH `0.4.0-rc.2` uses the reviewed headless bundle and the direct DeepSeek Messages API. Codex CLI `0.180.0` uses an ephemeral scratch session and the OpenAI Responses API. The local relay blocks tool instructions and history from the external probe and accepts one request. Ordinary CLI account sign-ins, DSH plugin routes, and unverified installations keep local checks.
+- The CLI settings show model choices from the DSH direct catalog and the locally bundled Codex catalog. Dedicated probe credentials are bound separately from API and task credentials.
 - API settings support presets, a manual model ID, on-demand model listing, one-shot API probes and explicit selection at dispatch. Probe results are scoped to the request and draft, with cancellation, a 20-second deadline, output limits and sanitized errors.
 - Windows CurrentUser DPAPI protects API keys bound to a connection, a provider and an endpoint. Host/origin/session checks gate the loopback settings channel. Explicit anonymous loopback omits authorization, remote endpoints require HTTPS, and redirects are rejected.
 - To migrate legacy authenticated API calls, add a connection in the local window and replace `--api-key` / `--api-key-env` with `--connection`. Implicit global keys and addresses are retired. Legacy explicit anonymous loopback remains supported. API history follows the selected connection revision and model.
-- Added isolated, selectable selftest suites with strict results by default, explicit restricted mode and Windows fault injection. The suite reports remaining checks after failures. See the [round-four verification record](./docs/round4-verification.md) for reruns and screenshots.
+- Added isolated, selectable selftest suites with strict results by default, explicit restricted mode and Windows fault injection. The suite reports remaining checks after failures. See the [CLI probe follow-up](./docs/round4-cli-verification.md) and the [round-four verification record](./docs/round4-verification.md) for reruns and screenshots.
 
 ### Windows cancellation and clean builds
 

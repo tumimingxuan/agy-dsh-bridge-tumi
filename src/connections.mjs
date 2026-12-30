@@ -93,7 +93,16 @@ function secretField(value) {
 }
 
 function bindingOf(connection) {
+  if (connection.engine !== 'api') {
+    return JSON.stringify([connection.id, connection.engine, connection.provider, cliProbeTarget(connection)]);
+  }
   return JSON.stringify([connection.id, connection.provider, connection.baseUrl]);
+}
+
+export function cliProbeTarget(connection) {
+  if (connection.engine === 'dsh' && connection.provider === 'deepseek-official') return 'https://api.deepseek.com/anthropic/v1';
+  if (connection.engine === 'codex' && connection.provider === 'codex-cli') return 'https://api.openai.com/v1';
+  return '';
 }
 
 const empty = () => ({ schema: 1, connections: [], defaults: {}, cli: {}, credentials: {} });
@@ -113,7 +122,8 @@ function readFile(file) {
 function describe(connection, snapshot) {
   const { credentialRef, ...publicFields } = connection;
   const bound = Boolean(credentialRef && snapshot.credentials[credentialRef]?.binding === bindingOf(connection));
-  return { ...publicFields, credentialStatus: connection.mode === 'anonymous' ? 'anonymous' : bound ? 'configured' : 'missing' };
+  return { ...publicFields, credentialStatus: connection.mode === 'anonymous' ? 'anonymous' : bound ? 'configured' : 'missing',
+    ...(connection.engine !== 'api' ? { probeTarget: cliProbeTarget(connection) } : {}) };
 }
 
 function select(snapshot, id) {
@@ -123,7 +133,7 @@ function select(snapshot, id) {
 }
 
 function parseDraft(snapshot, input, requireModel = true) {
-  assertFields(input, ['id', 'revision', 'engine', 'name', 'provider', 'baseUrl', 'loopback', 'mode', 'model', 'effort', 'secret']);
+  assertFields(input, ['id', 'revision', 'engine', 'name', 'provider', 'baseUrl', 'loopback', 'mode', 'model', 'effort', 'secret', 'probeMode']);
   if (!ENGINES.includes(input.engine)) fail('INVALID_ENGINE');
   const current = input.id ? select(snapshot, field(input.id, ID, 'INVALID_INPUT')) : null;
   if (current && (current.engine !== input.engine || current.revision !== input.revision)) fail('STALE_CONFIG');
@@ -139,9 +149,21 @@ function parseDraft(snapshot, input, requireModel = true) {
     engine: input.engine, name, provider, model, effort, updatedAt: new Date().toISOString(),
   };
   if (input.engine !== 'api') {
-    if (input.secret || input.baseUrl || input.mode || input.loopback) fail('INVALID_INPUT');
-    return { current, connection };
+    if (input.baseUrl || input.mode || input.loopback || (input.probeMode && input.probeMode !== 'provider-api')) fail('INVALID_INPUT');
+    if (!input.probeMode) {
+      if (input.secret) fail('INVALID_INPUT');
+      return { current, connection };
+    }
+    if (!cliProbeTarget(connection)) fail('PROBE_PROVIDER_UNSUPPORTED');
+    connection.probeMode = input.probeMode;
+    if (current?.probeMode === input.probeMode && current.credentialRef && bindingOf(current) === bindingOf(connection)) {
+      connection.credentialRef = current.credentialRef;
+    }
+    const secret = input.secret ? secretField(input.secret) : '';
+    if (secret && [name, provider, model].some((value) => value.includes(secret))) fail('INVALID_CREDENTIAL');
+    return { current, connection, secret };
   }
+  if (input.probeMode) fail('INVALID_INPUT');
   const address = normalizeConnectionUrl(input.baseUrl, input.loopback === true);
   if (!['vault', 'anonymous'].includes(input.mode) || (input.mode === 'anonymous' && !address.loopback)) fail('INVALID_CREDENTIAL_MODE');
   Object.assign(connection, address, { protocol: 'chat-completions', mode: input.mode });
@@ -154,19 +176,24 @@ function parseDraft(snapshot, input, requireModel = true) {
   return { current, connection, secret };
 }
 
+function readBoundKey(snapshot, connection, vault, draftKey = '') {
+  const binding = bindingOf(connection);
+  if (draftKey) return draftKey;
+  if (!connection.credentialRef || !Object.hasOwn(snapshot.credentials, connection.credentialRef)) fail('CREDENTIAL_REQUIRED');
+  const record = snapshot.credentials[connection.credentialRef];
+  if (!record || record.binding !== binding || !record.blob) fail('CREDENTIAL_REQUIRED');
+  const apiKey = secretField(vault.open(record.blob, binding));
+  if ([connection.name, connection.provider, connection.model, connection.baseUrl || cliProbeTarget(connection)]
+    .some((value) => value.includes(apiKey))) fail('INVALID_CREDENTIAL');
+  return apiKey;
+}
+
 function resolveApi(snapshot, connection, vault, draftKey = '') {
   if (connection.protocol !== 'chat-completions') fail('INVALID_PROTOCOL');
   const { baseUrl, loopback } = normalizeConnectionUrl(connection.baseUrl, connection.loopback === true);
   if (connection.mode === 'anonymous' && loopback) return { ...connection, baseUrl, apiKey: '' };
   if (connection.mode !== 'vault') fail('INVALID_CREDENTIAL_MODE');
-  const binding = bindingOf(connection);
-  if (draftKey) return { ...connection, baseUrl, apiKey: draftKey };
-  if (!connection.credentialRef || !Object.hasOwn(snapshot.credentials, connection.credentialRef)) fail('CREDENTIAL_REQUIRED');
-  const record = snapshot.credentials[connection.credentialRef];
-  if (!record || record.binding !== binding || !record.blob) fail('CREDENTIAL_REQUIRED');
-  const apiKey = secretField(vault.open(record.blob, binding));
-  if ([connection.name, connection.provider, connection.model, baseUrl].some((value) => value.includes(apiKey))) fail('INVALID_CREDENTIAL');
-  return { ...connection, baseUrl, apiKey };
+  return { ...connection, baseUrl, apiKey: readBoundKey(snapshot, connection, vault, draftKey) };
 }
 
 export function createConnectionStore(dir = connectionDirectory(), { vault = systemVault } = {}) {
@@ -203,7 +230,7 @@ export function createConnectionStore(dir = connectionDirectory(), { vault = sys
           data.credentials[ref] = { binding, blob: vault.seal(secret, binding) };
           connection.credentialRef = ref;
         } else if (connection.credentialRef) {
-          resolveApi(data, connection, vault);
+          readBoundKey(data, connection, vault);
         }
         if (use && connection.engine === 'api') resolveApi(data, connection, vault);
         data.connections = [...data.connections.filter((item) => item.id !== current?.id), connection];
@@ -243,6 +270,15 @@ export function createConnectionStore(dir = connectionDirectory(), { vault = sys
       const data = read();
       const { connection, secret } = parseDraft(data, input, requireModel);
       return connection.engine === 'api' ? resolveApi(data, connection, vault, secret) : connection;
+    },
+    resolveCliProbe(input) {
+      const data = read();
+      const { connection, secret } = parseDraft(data, input);
+      if (connection.engine === 'api' || connection.probeMode !== 'provider-api' || !cliProbeTarget(connection)) {
+        fail('PROBE_PROVIDER_UNSUPPORTED');
+      }
+      if (!connection.model) fail('PROBE_MODEL_REQUIRED');
+      return { ...connection, probeTarget: cliProbeTarget(connection), apiKey: readBoundKey(data, connection, vault, secret) };
     },
     isCurrent(id, revision) {
       return !id || read().connections.some((item) => item.id === id && item.revision === revision);
