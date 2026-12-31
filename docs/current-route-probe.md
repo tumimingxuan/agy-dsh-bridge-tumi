@@ -1,31 +1,25 @@
-# P0 · 直接测试正在使用的 WorkBuddy 与 Codex 订阅
+# 当前路由设置 / Current route settings
 
-**验收目标：已在 DSH 配好 WorkBuddy、已在 Codex CLI 登录订阅的用户，打开 Bridge 选定现有路由后即可测通。两条路径均不需要再申请、填写、保存或绑定任何独立 API Key。** 本要求优先于第四轮设计中的独立密钥测通。当前版本尚未满足。
+从看板打开本机连接设置，输入运行 `npm run connections` 的终端显示的会话码。选择连接后点击 **测试当前路由**，阅读额度和客户端行为，再点击 **确认测试当前路由**。重扫、保存、切换页签和重启均不运行推理。
 
-## 用户入口
-
-| 页签 | 默认操作 | 必须测试的路径 |
+| 页签 | 操作 | 额度和结果 |
 |---|---|---|
-| DSH | 使用当前配置 → 选择 WorkBuddy 提供商和模型 → 测试当前路由 | AGY 正式派单用的 DSH CLI → 已配置的 WorkBuddy 插件 → 已选模型，沿用已有账号和积分 |
-| Codex | 使用已登录订阅 → 默认或指定模型 → 测试当前路由 | 正式派单使用的 Codex CLI 与现有 ChatGPT 订阅登录，由官方 CLI 自行鉴权 |
-| API | 独立管理、保存、拉取模型和测试 | 仅测试明确选中的 API 配置。保留既有功能，不能作为其他两者的前置条件或兜底 |
+| DSH | 选择 DSH 已启用的 WorkBuddy 中国或国际提供商，选用或填入模型 ID | 可能消耗 WorkBuddy 积分。插件可能续写、在所选地区内换渠道或账号、刷新凭据后重发、执行启动定时任务。单账号也可能重发。 |
+| Codex CLI | 使用已登录的 ChatGPT 订阅，选择隔离 CLI 默认模型或指定模型及推理强度 | 可能消耗订阅额度。CLI 仍可声明内建工具，只读沙箱允许读取，客户端可能在传输失败后重发。 |
+| API | 选择独立 API 连接，按需拉取模型或点击 **测试当前配置** | 仅测试页面显示的 API，可能产生 API 调用费用。 |
 
-本地检查、当前路由实测、独立 API 测试分别显示。入口放在连接设置的对应页签，保留可信本机确认步骤，不能要求先到 API 页配置密钥。原有独立官方直连可收进高级选项，结果单列。中英文文案说明可能使用 WorkBuddy 积分或 Codex 订阅额度。仅本机用户点击触发，不在启动、切换或保存时自动推理。
+账号路线无需独立 API Key。**高级：独立官方密钥测试（可选）** 单独测试已复核的官方直连。安装检查、模型列表、官方密钥与 API 页均单独显示。连接或模型改变后旧结果失效，保存后的条目不包含测通记录。
 
-## 实现要求
+WorkBuddy 可在草稿中选择地区并填写精确模型 ID。已有主目录补丁时，确认后先进行本地等价检查，只有安全的生效配置才会派发。 [WorkBuddy 主目录补丁说明](./workbuddy-home-patch.md)
 
-1. 核对 src/runner.mjs、src/engines.mjs 正式派单的路由解析，复用已验证的可执行文件、配置档、提供商、模型、推理强度和登录方式。由 src/connection-checks.mjs 与 src/cli-probe.mjs 处理隔离探测，保持 AGY 唯一主控，无需创建正式 mission。专用密钥门控不能阻塞现有账号模式。
-2. 使用供应商支持的登录与插件机制，不读取、复制或导出登录文件、Cookie、令牌或插件凭据。不要要求把订阅转换成 API。明确排除 API Key、第三方代理和付费直连回退。未登录、插件不可用、积分耗尽、限流或模型无权限时给出针对性提示，不能自动切号、重试或换模型。
-3. 不改真实配置，不继承工作上下文。使用独立临时空目录和新会话，仅发送固定无业务内容短提示。禁用文件操作、命令工具、无关插件和历史恢复，只允许必需模型通道。不能靠复制认证资料、放开沙箱或开放整个用户目录实现。若官方 CLI 无法兼顾隔离和已有登录，明确报告阻塞与兼容范围，本项仍未通过，不要求用户另配 Key。
-4. 每次确认至多一条推理请求，约 20 秒超时，可取消。不要回显原始输出、内部路径或账号信息。成功需当前路由身份、有效终态和短回复相符。查版本、登录、模型列表或另一服务商成功均不合格。若仅确认命令成功，显示“调用成功，路由未核实”。结果绑定配置、模型及请求版本。取消后展示清理证据，不承诺零扣费。
-5. 更新 README 中英文、设置页说明和技能文档，标明实测 CLI 版本及限制。已有可用路由应直接复用，不应仅因旧版白名单限制就提示开通独立 API。
+Bridge 每次确认只派发一轮，账号路线始终和付费直连分离。**模拟通过** 来自虚构 CLI 和回环。**调用成功，路由未核实** 表示 CLI 完成有效短回复，缺少可信路由证据。真实 WorkBuddy 或真实 Codex 订阅需要同时核实身份、终态和短回复。兼容性、鉴权或配置预检无法通过时，显示原因和 **受阻 · 未发出请求**。取消时单列进程树和临时资源清理证据，供应商可能已接受或计费。
 
-## 必过用例
+Open the loopback Connections window and enter the session code from `npm run connections`. Click **Test current route**, review the client and quota notice, then select **Confirm current route test**. Rescanning, saving, switching tabs, and restarting never start inference.
 
-- A：没有独立 API 配置。选择已登录 WorkBuddy 模型，验证插件实际收到一次固定请求。换模型后旧结果失效。
-- B：没有独立 API 配置。Codex 现有订阅默认模型与明确模型均可经官方 CLI 测试，执行端与正常派单一致。
-- C：模拟同时存在通用密钥、专用密钥和订阅。用虚构标记与本机计数器验证前两条路径未访问独立 API，子进程不接收无关密钥。匿名 API 与原独立 API 的隔离测试仍通过。
-- D：未登录、插件禁用、积分不足、模型无权限、认证过期、命令退出但无终态、取消、超时、切换路由、晚到结果逐项覆盖。禁止自动改选服务。
-- E：在设置页实际操作两条路径，确认不弹 API Key 必填框。保存或重启后不把历史测通误认为本次成功。普通模型工具不得触发实测或写配置。
+- Select the existing WorkBuddy China or international provider and model in **DSH**. WorkBuddy can consume credits, continue an interrupted stream, resubmit after auth refresh or channel rejection, switch accounts within the same region, and run startup timers. Even a single account can resubmit.
+- You can test a WorkBuddy draft without saving it. With a home patch present, confirmation runs a local equivalence check before any dispatch. [WorkBuddy home patches](./workbuddy-home-patch.md)
+- In **Codex CLI**, use the existing ChatGPT sign-in with the isolated CLI default or an explicit model and effort. Codex can use subscription allowance, declare built-in tools and retry internally. The read-only sandbox permits reads. Bridge starts one short turn per confirmation.
+- **API** tests only the selected API connection. **Advanced: dedicated official key (optional)** is a separate CLI test for reviewed official endpoints. Account routes require no independent key. Each test has its own result.
+- **Simulation passed** uses fictional CLI data. **Call succeeded, route unverified** means the short reply reached a valid terminal state without verified route identity. Live verification requires trusted route evidence, a terminal state and the short reply. Incompatible sign-in, unsupported configuration or unconfirmed isolation can give **Blocked · No request sent**. Editing the tested selection clears the result. Cancelling may occur after the provider has accepted or billed the request.
 
-先用临时夹具，真实测通只由本机用户明确点击确认。回执区分模拟通过、真实 WorkBuddy、真实 Codex 订阅、未验证。每条列出脱敏路由、模型、耗时、终态和是否回退，无证据写未知。两条真实路线未通过前，不把这项标为已完成。
+版本、证据和复跑命令 / Versions, evidence and replay commands. [Round-five production launchers](./round5-plan-a.md)

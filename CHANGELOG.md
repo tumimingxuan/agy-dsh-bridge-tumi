@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Added production WorkBuddy and ChatGPT subscription launchers behind a separate confirmation in protected settings. Bridge dispatches one turn and discloses native client retries, tool limits and possible quota consumption. Preflight can refuse an unsupported environment or incompatible login without starting inference. Account probes, simulations, optional official key probes and the API tab have separate results. Both launchers passed offline fixture checks. The authorized live check recorded one completed Codex attempt with route identity unverified and no WorkBuddy dispatch because a saved DSH default was unavailable. [Round-five route verification](./docs/round5-plan-a.md)
+- Allow an explicitly confirmed Windows WorkBuddy probe when the home patch has the same complete effective configuration as the isolated baseline and the plugin matches the reviewed release. Use a bounded local verifier, keep unsafe configurations at zero dispatches, and reuse a unique existing WorkBuddy row. [WorkBuddy isolation verification](./docs/workbuddy-home-patch.md)
+- Reuse the verified WorkBuddy module through a Windows home junction while preserving exact comparison of all other effective configuration. Reject unapproved file URIs and a junction that changes target before launch. [Windows junction verification](./docs/workbuddy-home-patch.md)
+- Include a redacted source reason in WorkBuddy preflight failures while preserving the outer error code. The settings page distinguishes an outside-home dependency junction, missing or unsupported packages, entry and release checks, and unsupported or unverifiable CLI installations. [WorkBuddy source diagnosis](./docs/workbuddy-home-patch.md)
+- Restricted Windows selftests use structured spawn-denial evidence and bounded English or Chinese taskkill diagnostics when the utility supplies only localized text. Strict mode requires the original cleanup proof.
+- Headless browser regression reports its first failing stage and elapsed time, alongside independently bounded cleanup failures. The scenarios cover fixtures, draft and route invalidation, case-specific cleanup failures, and the bilingual three-tab layout. [Round-five verification](./docs/round5-verification.md)
+
 ## 1.2.0
 
 ### Draft credentials and Windows test paths

@@ -280,6 +280,15 @@ export function createConnectionStore(dir = connectionDirectory(), { vault = sys
       if (!connection.model) fail('PROBE_MODEL_REQUIRED');
       return { ...connection, probeTarget: cliProbeTarget(connection), apiKey: readBoundKey(data, connection, vault, secret) };
     },
+    resolveCurrentRoute(input) {
+      assertFields(input, ['id', 'revision', 'engine', 'provider', 'model', 'effort']);
+      const { connection } = parseDraft(read(), { ...input, name: 'Current route' });
+      if (connection.engine === 'api') fail('INVALID_ENGINE');
+      if (connection.engine === 'dsh' && !/^@huai_xin\/dsh-workbuddy\/(?:cn|intl)$/.test(connection.provider)) {
+        fail('WORKBUDDY_ROUTE_REQUIRED');
+      }
+      return connection;
+    },
     isCurrent(id, revision) {
       return !id || read().connections.some((item) => item.id === id && item.revision === revision);
     },

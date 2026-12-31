@@ -1,0 +1,56 @@
+2026-12-30, Windows x64, Node v24.22.0, Edge 159.0.4402.78
+Fixture-only runs. Excerpts omit paths and unexpected stderr.
+
+Strict forward (exit 0)
+[PASS] suite cleanup-evidence
+[PASS] suite mcp
+[PASS] suite connections-api
+[PASS] physical and junction paths preserve the same canonical Codex executable
+[PASS] suite connections-cli
+[PASS] suite connections-current-route
+[PASS] suite connections-browser-cleanup
+[PASS] suite connections-browser
+SELFTEST strict: 29 passed, 0 failed, 0 unverified, 0 skipped
+
+Strict reverse (exit 0)
+[PASS] suite connections-browser
+[PASS] suite connections-browser-cleanup
+[PASS] suite connections-current-route
+[PASS] physical and junction paths preserve the same canonical Codex executable
+[PASS] suite connections-cli
+[PASS] suite connections-api
+[PASS] suite mcp
+[PASS] suite cleanup-evidence
+SELFTEST strict: 29 passed, 0 failed, 0 unverified, 0 skipped
+
+Restricted mode on ordinary Windows (exit 0)
+[PASS] suite cleanup-evidence
+[PASS] suite mcp
+[PASS] suite connections-api
+[PASS] physical and junction paths preserve the same canonical Codex executable
+[PASS] suite connections-cli
+[PASS] suite connections-current-route
+[PASS] suite connections-browser-cleanup
+[PASS] suite connections-browser
+SELFTEST restricted: 29 passed, 0 failed, 0 unverified, 0 skipped
+
+Focused route, cleanup and encoding checks (exit 0)
+[PASS] suite connections-current-route
+[PASS] suite connections-browser-cleanup
+[PASS] suite cleanup-evidence
+SELFTEST strict: 3 passed, 0 failed, 0 unverified, 0 skipped
+
+English denial injection (exit 0)
+[UNVERIFIED] stop-cancel: exit 130, failed/tree_stop_rejected, direct exited, descendant alive, bystander alive, one terminal, 88ms (Windows permission denied; tree success unverified)
+SELFTEST restricted: 0 passed, 0 failed, 1 unverified, 0 skipped
+
+GBK denial injection (exit 0)
+[UNVERIFIED] stop-cancel: exit 130, failed/tree_stop_rejected, direct exited, descendant alive, bystander alive, one terminal, 90ms (Windows permission denied; tree success unverified)
+[UNVERIFIED] stop-timeout: exit 124, failed/tree_stop_rejected, direct exited, descendant alive, bystander alive, one terminal, 207ms (Windows permission denied; tree success unverified)
+SELFTEST restricted: 0 passed, 0 failed, 2 unverified, 0 skipped
+
+Unknown denial injection (exit 1)
+SELFTEST restricted: 0 passed, 2 failed, 0 unverified, 0 skipped
+
+Explicit denial injection in strict mode (exit 1)
+SELFTEST strict: 0 passed, 1 failed, 0 unverified, 0 skipped

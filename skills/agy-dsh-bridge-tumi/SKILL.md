@@ -48,6 +48,10 @@ node "$HOME/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs" \
 
 For an API task, ask which existing connection ID to dispatch with, or use `default` when the user selects the saved API default. The local Connections window shows safe dispatch arguments. The user manages credentials and one-time probes there. Keep secrets out of conversation, MCP arguments, environment fallbacks and runner commands.
 
+For WorkBuddy, select the existing DSH provider and model. For Codex, use the isolated CLI default or an explicit model and effort with the signed-in ChatGPT account. In protected local settings, select **Test current route**, review quota and client behavior, and explicitly confirm once. Bridge dispatches one short turn using the existing CLI sign-in. Check the result, Bridge dispatch count and cleanup evidence before reporting. Only trusted provider identity, a valid terminal and the short reply can prove a live route. Keep simulation, unverified identity, and dedicated official key results separate. [Current route settings](../../docs/current-route-probe.md)
+
+在受保护的本机设置页选择已启用的 WorkBuddy 地区与模型，或 Codex 的默认或指定模型与推理强度。阅读额度、插件重发和 CLI 内建行为提示后明确确认一次。预检受阻时显示「未发出请求」。账号路线无需独立密钥。模拟、身份未核实、独立官方密钥和 API 分开报告。没有可信路由证据时不要报告真实路线已核实，也不要补发。
+
 `runner.mjs` automatically:
 - Records Antigravity's prompt and switches avatars to `waiting` ↔ `booting`;
 - Parses `dsh --json` stream events (`session`, `status`, `thinking`, `tool_call`, `tool_result`, `text`, `final`, `error`) line-by-line to update dual-state pixel animations, live task metrics, and split-pane transcripts;

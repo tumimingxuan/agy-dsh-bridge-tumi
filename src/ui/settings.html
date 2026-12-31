@@ -61,9 +61,10 @@
                     <option value="vault" data-text="vault"></option><option value="anonymous" data-text="anonymous"></option>
                   </select></label>
                 </div>
-                <label id="cliProbeRouteRow" class="check wide" hidden>
-                  <input id="cliProbeRoute" type="checkbox"><span data-text="cliProbeRoute"></span>
-                </label>
+                <details id="cliProbeRouteRow" class="wide" hidden>
+                  <summary id="advancedToggle" data-text="advanced"></summary>
+                  <label class="check"><input id="cliProbeRoute" type="checkbox"><span data-text="cliProbeRoute"></span></label>
+                </details>
                 <p id="cliProbeAddress" class="hint wide" hidden></p>
                 <div class="wide" id="credentialState"><span data-text="credentialStatus"></span><p id="credentialStatus" class="value"></p></div>
                 <div class="wide" id="credentialControls">
@@ -92,15 +93,30 @@
           </section>
         </div>
         <section class="card probe">
-          <h2 data-text="test"></h2>
-          <p id="target" class="value"></p>
-          <p id="probeHint" class="hint"></p>
-          <div class="actions">
+          <div id="currentRoutePanel" hidden>
+            <h2 data-text="currentRoute"></h2>
+            <p id="currentTarget" class="value"></p>
+            <p id="currentHint" class="hint"></p>
+            <div class="actions"><button id="currentProbe" type="button" data-text="currentProbe" aria-describedby="currentHint" disabled></button></div>
+            <div id="currentConfirm" class="actions" hidden>
+              <button id="confirmCurrentProbe" type="button" data-text="confirmCurrentProbe" aria-describedby="currentHint"></button>
+              <button id="dismissCurrentProbe" type="button" data-text="dismissCurrentProbe"></button>
+            </div>
+            <p id="currentResult" role="status"></p>
+          </div>
+          <div id="apiProbePanel">
+            <h2 id="testHeading" data-text="test"></h2>
+            <p id="target" class="value"></p>
+            <p id="probeHint" class="hint"></p>
+            <div class="actions">
             <button id="modelsBtn" type="button" data-text="models"></button>
             <button id="probe" type="button" data-text="probe"></button>
+            </div>
+            <p id="result" role="status"></p>
+          </div>
+          <div class="actions">
             <button id="cancel" type="button" data-text="cancel" disabled></button>
           </div>
-          <p id="result" role="status"></p>
         </section>
       </div>
     </section>

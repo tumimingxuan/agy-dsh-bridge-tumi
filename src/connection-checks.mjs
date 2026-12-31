@@ -1,22 +1,29 @@
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { ConnectionError } from './connections.mjs';
-import { apiHttpCode, cliEnvironment, detectCodexCli, readBoundedApiJson, redactSecret, runOpenAiApiEngine } from './engines.mjs';
-import { findNpmDshBinScript, resolveDshRuntime } from './runner.mjs';
+import { apiHttpCode, cliEnvironment, detectCodexCli, readBoundedApiJson, redactSecret, resolveCodexCommand, resolveCodexModel, runOpenAiApiEngine } from './engines.mjs';
+import { resolveDshCommand, resolveDshRoute, workBuddyEntry } from './runner.mjs';
 
 const execute = promisify(execFile);
 const safeId = /^[\p{L}\p{N}._@:/+-]{1,160}$/u;
-import { cliVersionPattern, officialDshModels, probeVersions, PROBE_PROMPT, runCliProbe, supportsProbeHelp } from './cli-probe.mjs';
+import { checkWorkBuddyHome, cliVersionPattern, officialDshModels, probeVersions, PROBE_PROMPT, runCliProbe, runCurrentRoute, supportsProbeHelp } from './cli-probe.mjs';
 export { PROBE_PROMPT } from './cli-probe.mjs';
 
-export async function withEmptyDirectory(action) {
+export async function withEmptyDirectory(action, onRemoval) {
   const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'bridge connection check '));
   try { return await action(folder); }
-  finally { await fs.rm(folder, { recursive: true, force: true, maxRetries: 4 }); }
+  finally {
+    try {
+      await fs.rm(folder, { recursive: true, force: true, maxRetries: 4 });
+      onRemoval?.('confirmed');
+    } catch (error) {
+      onRemoval?.('unconfirmed');
+      throw error;
+    }
+  }
 }
 
 function cliEntry(engine, store, env) {
@@ -24,30 +31,17 @@ function cliEntry(engine, store, env) {
     const override = store.codexPath();
     const cli = detectCodexCli({ customPath: override, env, inspectDesktopConfig: false });
     if (!cli.installed || (override && cli.source !== 'custom')) return null;
-    if (!/\.(cmd|bat)$/i.test(cli.binPath)) return { cmd: cli.binPath, args: [], source: cli.source };
-    const entry = path.join(path.dirname(cli.binPath), 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
-    return { cmd: process.execPath, args: [entry], source: cli.source, entry };
+    return { ...resolveCodexCommand(cli.binPath), source: cli.source };
   }
+  return resolveDshCommand({ env });
+}
 
-  const dsh = resolveDshRuntime({ env });
-  if (dsh.mode === 'node-script') return { cmd: process.execPath, args: [dsh.script], source: 'npm', entry: dsh.script };
-  if (dsh.mode === 'electron-node') {
-    return { cmd: dsh.exe, args: ['--expose-internals', dsh.cliJs], source: 'desktop-app', electron: true };
-  }
-  if (/\.(cmd|bat)$/i.test(dsh.cmd)) {
-    const binDir = path.dirname(dsh.cmd);
-    const desktop = path.resolve(binDir, '../../../..');
-    const exe = path.join(desktop, 'DeepSeek Harness.exe');
-    const archive = path.join(desktop, 'resources', 'app.asar');
-    if (existsSync(exe) && existsSync(archive)) {
-      const script = path.join(archive, 'dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js');
-      return { cmd: exe, args: ['--expose-internals', script], electron: true, source: 'desktop-app' };
-    }
-    const entry = findNpmDshBinScript(binDir, env);
-    return entry ? { cmd: process.execPath, args: [entry], source: 'npm', entry } :
-      { cmd: '', args: [], source: 'wrapper' };
-  }
-  return { cmd: dsh.cmd, args: [], source: dsh.cmd === 'dsh' ? 'path' : 'configured' };
+function accountHome(engine, env) {
+  const userHome = env.USERPROFILE || env.HOME || os.homedir();
+  const home = engine === 'codex' ? env.CODEX_HOME || path.join(userHome, '.codex') :
+    env.DSH_HOME || path.join(userHome, '.dsh');
+  if (!path.isAbsolute(home) || /^[/\\]{2}/.test(home)) throw new ConnectionError('ISOLATION_UNAVAILABLE');
+  return home;
 }
 
 async function makeCliSandbox(engine, entry, root, env = process.env) {
@@ -83,8 +77,9 @@ async function codexPolicyKnown(env) {
   const powershell = path.join(env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   // Use the registry API's result rather than locale-dependent reg.exe errors.
   const command = "try { $ErrorActionPreference = 'Stop'; " +
-    "$key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\\Policies\\OpenAI\\Codex'); " +
-    "if ($null -ne $key) { $key.Dispose(); exit 4 }; exit 0 } catch { exit 5 }";
+    "foreach ($root in @([Microsoft.Win32.Registry]::LocalMachine,[Microsoft.Win32.Registry]::CurrentUser)) { " +
+    "$key = $root.OpenSubKey('SOFTWARE\\Policies\\OpenAI\\Codex'); " +
+    "if ($null -ne $key) { $key.Dispose(); exit 4 } }; exit 0 } catch { exit 5 }";
   try {
     await execute(powershell, ['-NoProfile', '-NonInteractive', '-Command', command], {
       timeout: 2500, windowsHide: true, maxBuffer: 8192, env: cliEnvironment('codex', env),
@@ -135,12 +130,12 @@ async function inspectEntry(engine, entry, sandbox, { catalog = true, signal } =
   }
 }
 
-export async function inspectCli(engine, store, env = process.env) {
+export async function inspectCli(engine, store, env = process.env, policyKnown = codexPolicyKnown) {
   if (!['codex', 'dsh'].includes(engine)) throw new ConnectionError('INVALID_ENGINE');
   const entry = cliEntry(engine, store, env);
   return withEmptyDirectory(async (root) => {
     const result = await inspectEntry(engine, entry, entry ? await makeCliSandbox(engine, entry, root, env) : undefined);
-    if (engine === 'codex' && result.probe === 'AVAILABLE' && !await codexPolicyKnown(env)) {
+    if (engine === 'codex' && result.probe === 'AVAILABLE' && !await policyKnown(env)) {
       result.probe = 'PROBE_POLICY_UNVERIFIED';
     }
     return result;
@@ -175,32 +170,85 @@ async function testApi(connection, signal) {
 
 // This gate is per local settings process. A superseded draft cannot claim
 // another request's result or send a second request while the first is stopping.
-export function createConnectionChecks({ store, timeout = 20_000, env = process.env, request, expectedDshProfile } = {}) {
+export function createConnectionChecks({ store, timeout = 20_000, env = process.env, request, expectedDshProfile, expectedWorkBuddy,
+  simulation = false, policyKnown = codexPolicyKnown } = {}) {
   let active;
+  const usedCurrentIds = new Set();
+  const currentCapability = (status) => {
+    if (!status.installed) return 'NOT_INSTALLED';
+    if (status.probe === 'AVAILABLE') return simulation ? 'SIMULATION_AVAILABLE' : 'AVAILABLE';
+    return status.probe;
+  };
   return {
-    inspect: (engine) => inspectCli(engine, store, env),
+    async inspect(engine) {
+      const status = await inspectCli(engine, store, env, policyKnown);
+      let currentRoute = currentCapability(status);
+      if (engine === 'dsh' && status.probe === 'AVAILABLE') {
+        try {
+          if (await checkWorkBuddyHome(accountHome(engine, env))) currentRoute = 'WORKBUDDY_LOCAL_CHECK_REQUIRED';
+        }
+        catch (error) { currentRoute = error instanceof ConnectionError ? error.code : 'ISOLATION_UNAVAILABLE'; }
+      }
+      return { ...status, currentRoute };
+    },
     cancel(id) {
       if (active && active.id === id) active.abort.abort(new ConnectionError('CANCELLED'));
     },
     cancelAll() { active?.abort.abort(new ConnectionError('CANCELLED')); },
     async run(kind, input, id) {
       if (active) throw new ConnectionError('CHECK_BUSY');
-      if (!['models', 'probe'].includes(kind) || typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id)) {
+      if (!['models', 'probe', 'current-route'].includes(kind) || typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id)) {
         throw new ConnectionError('INVALID_INPUT');
       }
       if (kind === 'models' && input?.engine !== 'api') throw new ConnectionError('INVALID_ENGINE');
-      const connection = input?.engine === 'api' ? store.resolveDraft(input, kind === 'probe') : store.resolveCliProbe(input);
+      const isCurrentRoute = kind === 'current-route';
+      if (isCurrentRoute && usedCurrentIds.has(id)) throw new ConnectionError('CHECK_REPLAYED');
+      const connection = isCurrentRoute ? store.resolveCurrentRoute(input) : input?.engine === 'api' ?
+        store.resolveDraft(input, kind === 'probe') : store.resolveCliProbe(input);
+      if (isCurrentRoute) usedCurrentIds.add(id);
+      const initialCodexPath = isCurrentRoute && connection.engine === 'codex' ? store.codexPath() : undefined;
       const abort = new AbortController();
       const started = Date.now();
       active = { id, abort };
       const timer = setTimeout(() => abort.abort(new ConnectionError('TIMED_OUT')), timeout);
       let code;
+      let sourceReason;
       let models;
       let cleanup;
+      let terminal = 'not_observed';
+      let observedModel;
+      let directoryCleanup;
+      let profileCleanup;
+      let requestStatus = isCurrentRoute ? 'not_sent' : undefined;
+      const selectionCurrent = () => store.isCurrent(input.id, input.revision) &&
+        (initialCodexPath === undefined || initialCodexPath === store.codexPath());
       try {
         if (kind === 'models') {
           models = await fetchModels(connection, abort.signal);
           code = models.length ? 'OK' : 'MODELS_UNAVAILABLE';
+        } else if (isCurrentRoute) {
+          const route = connection.engine === 'dsh' ? resolveDshRoute(connection) :
+            { ...resolveCodexModel(connection.model, connection.effort), provider: 'codex-cli', profile: 'codex' };
+          route.engine = connection.engine;
+          if (route.engine === 'codex' && connection.model && connection.model !== 'default' && !route.model) {
+            throw new ConnectionError('INVALID_MODEL');
+          }
+          const home = accountHome(route.engine, env);
+          ({ code, sourceReason, cleanup, terminal, observedModel, profileCleanup,
+            request: requestStatus } = await withEmptyDirectory(async (root) => {
+            const entry = cliEntry(route.engine, store, env);
+            if (!entry?.cmd) throw new ConnectionError(entry ? 'ISOLATION_UNAVAILABLE' : 'NOT_INSTALLED');
+            const discovery = await makeCliSandbox(route.engine, entry, path.join(root, 'inspect'), env);
+            const status = await inspectEntry(route.engine, entry, discovery, { catalog: false, signal: abort.signal });
+            const capability = currentCapability(status);
+            if (capability !== 'AVAILABLE' && capability !== 'SIMULATION_AVAILABLE') throw new ConnectionError(capability);
+            const assets = await makeCliSandbox(route.engine, entry, path.join(root, 'run'), env);
+            return runCurrentRoute({
+              entry, assets, route, home, plugin: route.engine === 'dsh' ? workBuddyEntry(home) : '',
+              signal: abort.signal, selectionCurrent, expectedDshProfile, expectedWorkBuddy, simulation,
+              policyKnown: () => policyKnown(env),
+            });
+          }, (status) => { directoryCleanup = status; }));
         } else if (connection.engine === 'api') {
           code = await withEmptyDirectory(() => testApi(connection, abort.signal));
         } else {
@@ -211,27 +259,37 @@ export function createConnectionChecks({ store, timeout = 20_000, env = process.
             const status = await inspectEntry(connection.engine, entry, discovery, { catalog: false, signal: abort.signal });
             if (!status.installed) throw new ConnectionError('NOT_INSTALLED');
             if (status.probe !== 'AVAILABLE') throw new ConnectionError(status.probe);
-            if (connection.engine === 'codex' && !await codexPolicyKnown(env)) throw new ConnectionError('PROBE_POLICY_UNVERIFIED');
+            if (connection.engine === 'codex' && !await policyKnown(env)) throw new ConnectionError('PROBE_POLICY_UNVERIFIED');
             const assets = await makeCliSandbox(connection.engine, entry, path.join(root, 'run'), env);
             return runCliProbe({ entry, assets, connection, signal: abort.signal, request, expectedDshProfile });
           }));
         }
       } catch (error) {
-        code = error instanceof ConnectionError ? error.code : 'NETWORK_ERROR';
+        code = directoryCleanup === 'unconfirmed' ? 'WORKSPACE_CLEANUP_UNVERIFIED' :
+          error instanceof ConnectionError ? error.code : 'NETWORK_ERROR';
       } finally {
         clearTimeout(timer);
         active = undefined;
       }
       if (abort.signal.aborted) {
         code = abort.signal.reason.code;
+        if (isCurrentRoute) terminal = 'interrupted';
         if (connection.engine === 'api') cleanup = { status: 'confirmed', reason: 'local_request_aborted' };
         else cleanup ||= { status: 'unknown', reason: 'tree_stop_unavailable' };
-      } else if (!store.isCurrent(input.id, input.revision)) {
+      } else if (!selectionCurrent()) {
         code = 'STALE_CONFIG';
+        terminal = 'superseded';
+        observedModel = undefined;
       }
       return { id, revision: input.revision ?? 0, engine: connection.engine,
         model: redactSecret(connection.model, connection.apiKey), code,
         at: new Date(started).toISOString(), durationMs: Date.now() - started,
+        ...(isCurrentRoute ? { route: connection.provider, terminal, fallback: 'disabled',
+          request: requestStatus, dispatches: requestStatus === 'launched' ? 1 : 0,
+          ...(code === 'WORKBUDDY_SOURCE_UNVERIFIED' && sourceReason ? { sourceReason } : {}),
+          ...(profileCleanup ? { profileCleanup } : {}),
+          ...(safeId.test(observedModel || '') ? { observedModel } : {}),
+          ...(directoryCleanup ? { directoryCleanup } : {}) } : {}),
         ...(models && code === 'OK' ? { models } : {}), ...(cleanup ? { cleanup } : {}) };
     },
   };

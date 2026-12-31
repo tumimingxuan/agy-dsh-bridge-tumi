@@ -30,7 +30,7 @@ const operations = new Map([
   ['list', []], ['save', ['draft', 'use', 'forgetCredential']],
   ['delete', ['id', 'revision']], ['use', ['id', 'revision']],
   ['inspect', ['engine']], ['validate', ['draft']], ['reset-codex-path', []],
-  ['probe', ['draft', 'id']], ['models', ['draft', 'id']], ['cancel', ['id']],
+  ['current-route', ['draft', 'id', 'confirmed']], ['probe', ['draft', 'id']], ['models', ['draft', 'id']], ['cancel', ['id']],
 ]);
 
 async function action(body, store, checks) {
@@ -48,6 +48,9 @@ async function action(body, store, checks) {
       if (config.engine !== 'api') throw new ConnectionError('INVALID_ENGINE');
       return { ok: true };
     }
+    case 'current-route':
+      if (body.confirmed !== true) throw new ConnectionError('CONFIRMATION_REQUIRED');
+      return checks.run(body.op, body.draft, body.id);
     case 'probe':
     case 'models': return checks.run(body.op, body.draft, body.id);
     case 'cancel': checks.cancel(body.id); return { ok: true };

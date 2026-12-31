@@ -4,9 +4,11 @@ import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ConnectionError } from './connections.mjs';
 import { apiHttpCode, readBoundedApiJson } from './engines.mjs';
 import { stopOwnedChild } from './stop-child.mjs';
+import { regularFileStamp, snapshotDshInstallation, verifyWorkBuddySource, WorkBuddySourceError } from './workbuddy-source.mjs';
 
 export const PROBE_PROMPT = 'Reply only with OK.';
 export const officialDshModels = ['deepseek-flash', 'deepseek-v4-pro'];
@@ -206,13 +208,19 @@ function terminalReply(engine, stdout) {
     if (!line.trim()) continue;
     let event;
     try { event = JSON.parse(line); } catch { return 'PROTOCOL_ERROR'; }
+    if (!event || typeof event.type !== 'string') return 'PROTOCOL_ERROR';
     if (engine === 'codex') {
+      if (completed && (event.type.startsWith('turn.') || event.type.startsWith('item.'))) return 'PROTOCOL_ERROR';
       if (event.type === 'item.completed' && event.item?.type === 'agent_message') text = event.item.text;
       if (event.type === 'turn.completed') completed = true;
       if (event.type === 'turn.failed' || event.type === 'error' ||
           (event.item && !['agent_message', 'reasoning'].includes(event.item.type))) return 'PROTOCOL_ERROR';
     } else {
-      if (event.type === 'final') { text = event.text; completed = true; }
+      if (event.type === 'final') {
+        if (completed) return 'PROTOCOL_ERROR';
+        text = event.text;
+        completed = true;
+      }
       if (['tool_call', 'tool_result', 'error'].includes(event.type)) return 'PROTOCOL_ERROR';
     }
   }
@@ -226,8 +234,15 @@ async function runOwned(entry, args, config, signal, input) {
   });
   let stdout = '';
   let stderr = '';
-  child.stdout.setEncoding('utf8').on('data', (chunk) => { if (stdout.length < outputLimit) stdout += chunk; });
-  child.stderr.setEncoding('utf8').on('data', (chunk) => { if (stderr.length < 8192) stderr += chunk; });
+  let truncated = false;
+  child.stdout.setEncoding('utf8').on('data', (chunk) => {
+    if (stdout.length + chunk.length > outputLimit) truncated = true;
+    if (!truncated) stdout += chunk;
+  });
+  child.stderr.setEncoding('utf8').on('data', (chunk) => {
+    if (stderr.length + chunk.length > 8192) truncated = true;
+    stderr += chunk.slice(0, 8192 - stderr.length);
+  });
   child.stdin.on('error', () => {});
   const completion = new Promise((resolve) => {
     child.once('error', () => resolve({ exit: -1 }));
@@ -247,8 +262,268 @@ async function runOwned(entry, args, config, signal, input) {
     const result = await Promise.race([completion, stopped]);
     // A killed direct child can close its pipes before taskkill's exit is seen.
     const final = signal.aborted ? await stopped : result;
-    return { ...final, stdout, stderr };
-  } finally { signal.removeEventListener('abort', abort); }
+    return { ...final, stdout, stderr, truncated };
+  } finally {
+    signal.removeEventListener('abort', abort);
+    if (signal.aborted) {
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+      child.unref();
+    }
+  }
+}
+
+const disabledDshRows = /^(?:tool-.*|web(?:-.*)?|subagent(?:-.*)?|llm-(?:retry|deepseek(?:-account)?|pi-ai)|deepseek-.*|agent-instructions|working-directory-context|skill(?:-filesystem)?|upstream-skills|mcp-resources|remote-access|typert-gateway|auxiliary-model.*|session-title-llm|session-log-deepseek|cli-account|ptc-runtime|plugin-manager|hmr|otel|session-telemetry-otel|attachment-local|spill-local|session-projection-cache)$/;
+
+export async function requireAbsent(file, code) {
+  try { await fs.lstat(file); }
+  catch (error) { if (error.code === 'ENOENT') return; }
+  throw new ConnectionError(code);
+}
+
+export async function checkWorkBuddyHome(home) {
+  await requireAbsent(path.join(home, '.env'), 'WORKBUDDY_ENV_OVERRIDE_PRESENT');
+  try { return await regularFileStamp(path.join(home, 'cordis.patch.yml'), outputLimit); }
+  catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw new ConnectionError('WORKBUDDY_HOME_PATCH_PRESENT');
+  }
+}
+
+function checkedChild(child, code) {
+  if (child.cleanup) return false;
+  if (child.exit !== 0 || child.truncated) throw new ConnectionError(code);
+  return true;
+}
+
+function dshRows(config) {
+  return new Map(config.split(/(?=^- id: )/m).flatMap((row) => {
+    const id = /^- id: ([\w-]+)\r?$/m.exec(row)?.[1];
+    return id ? [[id, row]] : [];
+  }));
+}
+
+async function planWorkBuddy({ entry, assets, route, home, plugin, signal, expectedDshProfile, expectedWorkBuddy, onProfile }) {
+  if (!/^@huai_xin\/dsh-workbuddy\/(?:cn|intl)$/.test(route.provider) || !route.model) {
+    throw new ConnectionError('WORKBUDDY_ROUTE_REQUIRED');
+  }
+  const patchStamp = await checkWorkBuddyHome(home);
+  const realHome = await fs.realpath(home);
+  const moduleEntry = await verifyWorkBuddySource(plugin, home, expectedWorkBuddy);
+  const installation = patchStamp ? JSON.stringify(await snapshotDshInstallation(entry)) : null;
+  const bundled = await runOwned(entry, ['--profile', 'headless', '--dump-default-config'], assets, signal);
+  if (!checkedChild(bundled, 'PROBE_PROFILE_UNVERIFIED')) return bundled;
+  if (profileDigest(bundled.stdout) !== expectedDshProfile) throw new ConnectionError('PROBE_PROFILE_UNVERIFIED');
+  const rows = dshRows(bundled.stdout);
+  const disabled = [...rows.keys()].filter((id) => disabledDshRows.test(id) && id !== 'tool-registry-native');
+  // The agent loop needs a dispatcher, so retain the registry with an empty allowlist.
+  const patch = disabled.map((id) => ({ id, disabled: true }));
+  patch.push(
+    { id: 'credentials', disabled: false, config: { path: path.join(assets.root, 'empty-credentials.yml'), watch: false } },
+    { id: 'tool-registry-native', config: { allow: [] } },
+    { id: 'session-persistence-jsonl', config: { root: path.join(assets.root, 'sessions') } },
+    { id: 'storage-json', config: { root: path.join(assets.root, 'storage') } },
+    { id: 'agent-default-model', config: { provider: route.provider, model: route.model, reasoningEffort: route.effort } },
+  );
+  const mount = { insert: [{ id: 'dsh-workbuddy', name: pathToFileURL(moduleEntry).href }] };
+  const overlay = path.join(assets.root, 'account-patch.yml');
+  await fs.writeFile(overlay, JSON.stringify([...patch, mount]), { flag: 'wx', mode: 0o600 });
+  const dir = await fs.mkdtemp(path.join(await fs.realpath(path.join(home, 'profiles')), 'bridge-headless-'));
+  onProfile(dir);
+  const manifest = JSON.stringify({
+    name: 'dsh-profile-bridge-headless', private: true, dependencies: {},
+    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-headless'], patchReload: 'startup' } },
+  });
+  const manifestFile = path.join(dir, 'package.json');
+  await fs.writeFile(manifestFile, manifest, { flag: 'wx', mode: 0o600 });
+  const profile = path.basename(dir);
+  const config = { cwd: assets.cwd, env: { ...assets.env, DSH_HOME: home } };
+  const finish = (selected, verify) => ({
+    args: ['--profile', profile, '--patch', selected,
+      '--permission-mode', 'read-only', '--approval-policy', 'never', '--json', '-'],
+    config, verify,
+  });
+  const checkStableHome = async () => {
+    if (await fs.realpath(home) !== realHome || await checkWorkBuddyHome(home) !== patchStamp) {
+      throw new ConnectionError('WORKBUDDY_CONFIG_CHANGED');
+    }
+    await requireAbsent(path.join(dir, 'cordis.patch.yml'), 'WORKBUDDY_CONFIG_CHANGED');
+    await requireAbsent(path.join(dir, 'compatibility.json'), 'WORKBUDDY_CONFIG_CHANGED');
+  };
+  await checkStableHome();
+  if (patchStamp) {
+    const baselineHome = assets.env.DSH_HOME;
+    const baselineProfile = path.join(baselineHome, 'profiles', profile);
+    await fs.mkdir(baselineProfile, { recursive: true, mode: 0o700 });
+    const baselineManifest = path.join(baselineProfile, 'package.json');
+    const existingOverlay = path.join(assets.root, 'existing-account-patch.yml');
+    await fs.writeFile(baselineManifest, manifest, { flag: 'wx', mode: 0o600 });
+    await fs.writeFile(existingOverlay, JSON.stringify(patch), { flag: 'wx', mode: 0o600 });
+    const guarded = [manifestFile, baselineManifest, overlay, existingOverlay];
+    const readStamps = () => Promise.all(guarded.map((file) => regularFileStamp(file)));
+    const stamps = await readStamps();
+    const verify = async () => {
+      await checkStableHome();
+      await requireAbsent(path.join(baselineProfile, 'cordis.patch.yml'), 'WORKBUDDY_CONFIG_CHANGED');
+      await requireAbsent(path.join(baselineProfile, 'compatibility.json'), 'WORKBUDDY_CONFIG_CHANGED');
+      await requireAbsent(path.join(baselineHome, 'cordis.patch.yml'), 'WORKBUDDY_CONFIG_CHANGED');
+      await requireAbsent(path.join(baselineHome, '.env'), 'WORKBUDDY_CONFIG_CHANGED');
+      if (JSON.stringify(await snapshotDshInstallation(entry)) !== installation ||
+          (await readStamps()).some((stamp, index) => stamp !== stamps[index]) ||
+          await verifyWorkBuddySource(plugin, home, expectedWorkBuddy) !== moduleEntry) {
+        throw new ConnectionError('WORKBUDDY_CONFIG_CHANGED');
+      }
+    };
+    await verify();
+    const verifier = fileURLToPath(new URL('./workbuddy-verify.mjs', import.meta.url));
+    const result = await runOwned({ cmd: process.execPath, args: [verifier] }, [], assets, signal, JSON.stringify({
+      entry, profile, cwd: assets.cwd, overlay, existingOverlay, baselineHome, home, realHome, plugin, moduleEntry,
+      homePatch: path.join(home, 'cordis.patch.yml'),
+    }));
+    if (!checkedChild(result, 'WORKBUDDY_CONFIG_UNVERIFIED')) return result;
+    await verify();
+    if (result.stderr || !['INSERTED', 'EXISTING'].includes(result.stdout)) {
+      throw new ConnectionError(result.stdout === 'MISMATCH' ? 'WORKBUDDY_CONFIG_MISMATCH' : 'WORKBUDDY_CONFIG_UNVERIFIED');
+    }
+    return finish(result.stdout === 'EXISTING' ? existingOverlay : overlay, verify);
+  }
+  const args = ['--profile', profile, '--patch', overlay];
+  const composed = await runOwned(entry, [...args, '--dump-config'], config, signal);
+  if (!checkedChild(composed, 'PROBE_PROFILE_UNVERIFIED')) return composed;
+  const actual = dshRows(composed.stdout);
+  if (actual.size !== rows.size + 1 || disabled.some((id) => !/^  disabled: true\s*$/m.test(actual.get(id) || '')) ||
+      !actual.get('dsh-workbuddy')?.includes(pathToFileURL(moduleEntry).href) ||
+      !actual.get('credentials')?.includes('empty-credentials.yml') ||
+      !/\ballow["']?:\s*\[\]/.test(actual.get('tool-registry-native') || '') ||
+      ![route.provider, route.model, route.effort].every((value) => actual.get('agent-default-model')?.includes(value))) {
+    throw new ConnectionError('PROBE_PROFILE_UNVERIFIED');
+  }
+  return finish(overlay, async () => {
+    await checkStableHome();
+    if (await verifyWorkBuddySource(plugin, home, expectedWorkBuddy) !== moduleEntry) {
+      throw new ConnectionError('WORKBUDDY_CONFIG_CHANGED');
+    }
+  });
+}
+
+const codexEndpoint = 'https://chatgpt.com/backend-api/codex';
+function accountConfigs(assets) {
+  return [
+    'model_provider="openai"', 'openai_base_url=' + JSON.stringify(codexEndpoint),
+    'chatgpt_base_url="https://chatgpt.com/backend-api/"',
+    'features.respect_system_proxy=false',
+    'mcp_servers={}', 'notify=[]', 'history.persistence="none"', 'project_doc_max_bytes=0',
+    'analytics.enabled=false', 'feedback.enabled=false', 'check_for_update_on_startup=false',
+    'log_dir=' + JSON.stringify(path.join(assets.root, 'logs')),
+    'sqlite_home=' + JSON.stringify(assets.root),
+  ].flatMap((value) => ['--config', value]);
+}
+
+async function planSubscription({ entry, assets, route, home, signal, policyKnown }) {
+  const dotenv = path.join(home, '.env');
+  // 0.180.0 imports .env even with --ignore-user-config. Do not open it.
+  await requireAbsent(dotenv, 'CODEX_ENV_OVERRIDE_PRESENT');
+  if (!await policyKnown()) throw new ConnectionError('PROBE_POLICY_UNVERIFIED');
+  const config = { cwd: assets.cwd, env: { ...assets.env, CODEX_HOME: home } };
+  const options = accountConfigs(assets);
+  const storeOption = (store) => ['--config', 'cli_auth_credentials_store=' + JSON.stringify(store)];
+  const statusCheck = async (overrides = []) => {
+    await requireAbsent(dotenv, 'CODEX_ENV_OVERRIDE_PRESENT');
+    const result = await runOwned(entry, [...options, ...overrides, 'login', 'status'], config, signal);
+    if (result.cleanup || result.truncated) return result;
+    const message = result.stderr.trim();
+    if (/^Not logged in$/m.test(message)) return { mode: 'NOT_LOGGED_IN' };
+    if (/^(?:API key configured|Logged in using (?:access token|personal access token|Amazon Bedrock|workload identity))/m.test(message)) {
+      return { mode: 'AUTH_MODE_MISMATCH' };
+    }
+    if (result.exit === 0 && /^Logged in using ChatGPT$/m.test(message)) return { mode: 'chatgpt' };
+    return { mode: 'SUBSCRIPTION_AUTH_UNVERIFIED' };
+  };
+  const active = await statusCheck();
+  if (active.cleanup) return active;
+  if (active.mode !== 'chatgpt') throw new ConnectionError(active.mode || 'SUBSCRIPTION_AUTH_UNVERIFIED');
+  // --ignore-user-config also ignores the configured auth storage backend. Pin
+  // only a unique ChatGPT storage source, so isolation cannot select another login.
+  const stores = [];
+  for (const candidate of ['file', 'keyring']) {
+    const status = await statusCheck(storeOption(candidate));
+    if (status.cleanup) return status;
+    if (!status.mode || status.mode === 'SUBSCRIPTION_AUTH_UNVERIFIED') {
+      throw new ConnectionError('SUBSCRIPTION_AUTH_STORE_UNVERIFIED');
+    }
+    if (status.mode === 'chatgpt') stores.push(candidate);
+  }
+  if (stores.length !== 1) throw new ConnectionError('SUBSCRIPTION_AUTH_STORE_UNVERIFIED');
+  await requireAbsent(dotenv, 'CODEX_ENV_OVERRIDE_PRESENT');
+  if (!await policyKnown()) throw new ConnectionError('PROBE_POLICY_UNVERIFIED');
+  const flags = ['-a', 'never', 'exec', '--ephemeral', '--ignore-user-config', '--ignore-rules', '--strict-config',
+    '--skip-git-repo-check', '--sandbox', 'read-only', '--no-read-memories', '--no-subagents',
+    '--web-search', 'disabled', '--json', ...options, ...storeOption(stores[0]),
+    ...['apps', 'plugins', 'hooks', 'multi_agent', 'multi_agent_v2', 'shell_tool'].flatMap((feature) => ['--disable', feature])];
+  if (route.model) flags.push('--model', route.model);
+  if (route.effort) flags.push('--config', 'model_reasoning_effort=' + JSON.stringify(route.effort));
+  return { args: [...flags, '-'], config };
+}
+
+function currentFailure(child) {
+  const text = (child.stderr + '\n' + child.stdout.split(/\r?\n/).flatMap((line) => {
+    try {
+      const event = JSON.parse(line);
+      return event.type === 'error' || event.type === 'turn.failed' ? [event.code, event.error?.code, event.message, event.error?.message] : [];
+    } catch { return []; }
+  }).filter((value) => typeof value === 'string').join('\n')).toLowerCase();
+  const reasons = [
+    ['NOT_LOGGED_IN', /not logged in|not_logged_in|missing_credential|account_sign_in_required|未登录/],
+    ['PLUGIN_DISABLED', /plugin_disabled|plugin unavailable|unknown provider|no adapter/],
+    ['AUTH_EXPIRED', /auth_expired|token_expired|refresh_token_(?:expired|invalidated)|凭据.*失效/],
+    ['CREDITS_EXHAUSTED', /credits_exhausted|insufficient_quota|usage_limit_reached|credits exhausted|积分.*(不足|用尽)/],
+    ['RATE_LIMITED', /rate_limited|rate_limit|rate limit|限流/],
+    ['MODEL_FORBIDDEN', /model_forbidden|model_access_denied|access to model|model.*not permitted/],
+    ['MODEL_NOT_FOUND', /model_not_found|unknown model|model unavailable|模型.*不可用/],
+  ];
+  return reasons.find(([, pattern]) => pattern.test(text))?.[0];
+}
+
+export async function runCurrentRoute({ entry, assets, route, home, plugin, signal, selectionCurrent,
+  policyKnown, simulation, expectedDshProfile = dshProfileDigest, expectedWorkBuddy }) {
+  let dir;
+  let launched = false;
+  let profileCleanup;
+  let result;
+  try {
+    const inputs = { entry, assets, route, home, plugin, signal, policyKnown, expectedDshProfile, expectedWorkBuddy,
+      onProfile: (value) => { dir = value; } };
+    const plan = await (route.engine === 'dsh' ? planWorkBuddy(inputs) : planSubscription(inputs));
+    if (plan.cleanup) {
+      result = { code: 'CANCELLED', terminal: 'interrupted', cleanup: plan.cleanup, request: 'not_sent' };
+    } else {
+      await plan.verify?.();
+      signal.throwIfAborted();
+      if (!selectionCurrent()) throw new ConnectionError('STALE_CONFIG');
+      launched = true;
+      const child = await runOwned(entry, plan.args, plan.config, signal, PROBE_PROMPT);
+      const failure = currentFailure(child);
+      const complete = !child.truncated && terminalReply(route.engine, child.stdout) === 'OK';
+      if (child.cleanup) result = { code: 'CANCELLED', terminal: 'interrupted', cleanup: child.cleanup };
+      else if (child.exit === -1) result = { code: 'START_FAILED', terminal: 'not_observed', request: 'not_sent' };
+      else if (failure) result = { code: failure, terminal: 'failed' };
+      else if (child.exit !== 0) result = { code: 'CLI_FAILED', terminal: 'failed' };
+      else if (!complete) result = { code: 'PROTOCOL_ERROR', terminal: 'invalid' };
+      else result = { code: simulation ? 'SIMULATED_OK' : 'ROUTE_UNVERIFIED', terminal: 'completed' };
+      result.request ??= child.exit === -1 || child.cleanup?.reason === 'child_not_started' ? 'not_sent' : 'launched';
+    }
+  } catch (error) {
+    result = { code: error instanceof ConnectionError ? error.code : 'ISOLATION_UNAVAILABLE',
+      ...(error instanceof WorkBuddySourceError ? { sourceReason: error.sourceReason } : {}),
+      terminal: 'not_observed', request: launched && !signal.aborted ? 'launched' : 'not_sent' };
+  } finally {
+    if (dir) {
+      try { await fs.rm(dir, { recursive: true, force: true, maxRetries: 3 }); profileCleanup = 'confirmed'; }
+      catch { profileCleanup = 'unconfirmed'; }
+    }
+  }
+  return { ...result, ...(profileCleanup ? { profileCleanup } : {}) };
 }
 
 export async function runCliProbe({ entry, assets, connection, signal, request = fetch, expectedDshProfile = dshProfileDigest }) {
@@ -296,7 +571,8 @@ export async function runCliProbe({ entry, assets, connection, signal, request =
       return { code: signedOut ? 'NOT_LOGGED_IN' : 'CLI_FAILED' };
     }
     const bareWorkspace = (await fs.readdir(cwd)).length === 0;
-    return { code: upstream === 'OK' && bareWorkspace ? terminalReply(connection.engine, child.stdout) : 'PROTOCOL_ERROR' };
+    return { code: upstream === 'OK' && bareWorkspace && !child.truncated ?
+      terminalReply(connection.engine, child.stdout) : 'PROTOCOL_ERROR' };
   } finally {
     relay.server.closeAllConnections();
     await new Promise((resolve) => relay.server.close(resolve));

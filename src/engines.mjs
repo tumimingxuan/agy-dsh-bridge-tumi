@@ -9,6 +9,15 @@ import { ConnectionError } from './connections.mjs';
 
 const REASONING_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 
+export function resolveCodexModel(model, effort) {
+  const cleanModel = String(model || '').trim();
+  const cleanEffort = String(effort || '').trim().toLowerCase();
+  return {
+    model: cleanModel !== 'default' && /^[a-zA-Z0-9._:/-]{1,96}$/.test(cleanModel) ? cleanModel : '',
+    effort: REASONING_EFFORTS.has(cleanEffort) ? cleanEffort : '',
+  };
+}
+
 export function cliEnvironment(engine, env = process.env) {
   const common = /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|SYSTEMDRIVE|TEMP|TMP|TMPDIR|USERPROFILE|HOME|APPDATA|LOCALAPPDATA|PROGRAMDATA|PROGRAMFILES(?:\(X86\))?|LANG|LC_ALL|TERM|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_CACHE_HOME)$/i;
   const profile = engine === 'codex' ? /^(CODEX_HOME)$/i : /^(DSH_HOME)$/i;
@@ -272,10 +281,7 @@ export function buildCodexSpawnSpec({
   const safeApproval = ['never', 'on-request'].includes(String(approvalPolicy || '').trim())
     ? String(approvalPolicy).trim()
     : 'never';
-  const cleanModel = String(model || '').trim();
-  const useModel = cleanModel && cleanModel !== 'default' && /^[a-zA-Z0-9._:/-]{1,96}$/.test(cleanModel) ? cleanModel : '';
-  const cleanEffort = String(reasoningEffort || '').trim().toLowerCase();
-  const useEffort = cleanEffort && cleanEffort !== 'default' && REASONING_EFFORTS.has(cleanEffort) ? cleanEffort : '';
+  const { model: useModel, effort: useEffort } = resolveCodexModel(model, reasoningEffort);
   const cleanSid = String(sessionId || '').trim();
   const isResume = Boolean(cleanSid && /^[a-zA-Z0-9._-]{4,120}$/.test(cleanSid));
   const cleanCwd = String(cwd || '').trim();
@@ -315,16 +321,20 @@ export function buildCodexSpawnSpec({
   }
 
   const bin = detected.binPath;
+  const { cmd, args: prefix } = resolveCodexCommand(bin);
+  if (cmd) return { command: cmd, args: [...prefix, ...args], env, shell: false, windowsHide: true };
+  throw new Error('Refusing to invoke an unrecognized Codex batch wrapper via shell. Install @openai/codex via npm or set CODEX_CMD to codex.exe.');
+}
+
+export function resolveCodexCommand(bin) {
   if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin)) {
     const npmEntry = path.join(path.dirname(bin), 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
     if (fs.existsSync(npmEntry)) {
-      return { command: process.execPath, args: [npmEntry, ...args], env, shell: false, windowsHide: true };
+      return { cmd: process.execPath, args: [npmEntry], entry: npmEntry };
     }
-    throw new Error(
-      `Refusing to invoke Windows batch wrapper (${bin}) via shell. Install @openai/codex via npm or set CODEX_CMD to codex.exe.`
-    );
+    return { cmd: '', args: [] };
   }
-  return { command: bin, args, env, shell: false, windowsHide: true };
+  return { cmd: bin, args: [] };
 }
 
 /**

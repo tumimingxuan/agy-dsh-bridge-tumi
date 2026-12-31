@@ -1,0 +1,30 @@
+[PASS] suite mission-lock
+[PASS] suite windows-lock-release-race
+[PASS] suite runner-entry
+[PASS] suite runner-stream
+[PASS] suite parallel-workers
+[PASS] suite state-worker
+[PASS] suite stream-error
+[PASS] suite codex-events
+[PASS] suite codex-incomplete
+[PASS] suite api-stream
+[PASS] suite linked-recovery
+[FAIL] suite stop-cancel
+[FAIL] suite stop-timeout
+[PASS] suite stop-denied
+[PASS] suite stop-denied-timeout
+[PASS] suite stop-tool-timeout
+[PASS] suite stop-missing-exit
+[PASS] suite stop-launch-denied
+[PASS] suite cleanup-evidence
+[PASS] suite api-cancel
+[PASS] suite api-termination
+[PASS] suite ui-polling
+[PASS] suite mcp
+[PASS] suite v111-regressions
+[PASS] suite connections-api
+[PASS] suite connections-cli
+[PASS] suite connections-current-route
+[PASS] suite connections-browser-cleanup
+[SKIP] Connection browser requires DSH_BRIDGE_TEST_CHROME
+SELFTEST restricted: 26 passed, 2 failed, 0 unverified, 1 skipped
