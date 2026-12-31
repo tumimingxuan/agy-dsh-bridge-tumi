@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.5
+
+### Legacy Stale-UI Upgrade Warning & Permission Documentation Parity
+
+- **Fixed legacy unstamped `dist/app.html` upgrade detection**: `src/server.mjs` now injects the bilingual rebuild warning banner whenever `dist/app.html` is missing the version stamp (e.g. upgrading from `v1.3.3` or older without rebuilding), has a mismatched version stamp, or lacks the `__DSH_APP_TOKEN__` injection slot.
+- **Aligned `README.md` & `README.zh-CN.md` with actual permission inheritance**: Clearly documented that `--connection default` inherits `read-only` / `workspace-write`, `Full Access` safely falls back to `read-only` unless `--permission-mode danger-full-access` is passed explicitly on CLI, and named connections always default to `read-only`.
+
 ## 1.3.4
 
 ### Server-Side App Token Authorization, Target-Bound Confirmation, Permission Cap & Effort Fix

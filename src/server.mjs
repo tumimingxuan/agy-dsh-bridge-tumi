@@ -75,7 +75,7 @@ function getConnectionRuntime() {
   return { store: connectionStoreInstance, checks: connectionChecksInstance };
 }
 
-const SERVER_VERSION = '1.3.4';
+const SERVER_VERSION = '1.3.5';
 const APP_SESSION_TOKEN = randomBytes(24).toString('hex');
 const pendingConfirmations = new Map();
 const CONFIRM_TTL_MS = 60_000;
@@ -451,8 +451,11 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
   } else {
     html = fs.readFileSync(APP_HTML_PATH, 'utf8');
     const verMatch = /<!--\s*dsh-bridge-ui-version:\s*([0-9A-Za-z._-]+)\s*-->/.exec(html);
-    if (verMatch && verMatch[1] !== SERVER_VERSION) {
-      const banner = `<div style="background:#7c2d12;color:#fef3c7;padding:8px 14px;font:600 12px/1.5 system-ui,sans-serif;border-bottom:1px solid #f59e0b">⚠️ 检测到前端构建包版本 (${verMatch[1]}) 与服务端 (${SERVER_VERSION}) 不一致，请在插件目录运行 <code>npm run build:ui</code> 更新界面。 / Stale UI bundle (${verMatch[1]} vs ${SERVER_VERSION}); run <code>npm run build:ui</code>.</div>`;
+    const builtVer = verMatch?.[1] || '';
+    const missingTokenSlot = !html.includes('"__DSH_APP_TOKEN__"');
+    if (builtVer !== SERVER_VERSION || missingTokenSlot) {
+      const label = builtVer ? `${builtVer} vs ${SERVER_VERSION}` : `legacy/unstamped vs ${SERVER_VERSION}`;
+      const banner = `<div data-dsh-stale-ui="1" style="background:#7c2d12;color:#fef3c7;padding:8px 14px;font:600 12px/1.5 system-ui,sans-serif;border-bottom:1px solid #f59e0b">⚠️ 检测到前端构建包版本 (${label}) 落后或缺少新版授权令牌，请在插件目录运行 <code>npm run build:ui</code> 并重开面板。 / Stale or legacy UI bundle (${label}); run <code>npm run build:ui</code> and reload.</div>`;
       html = html.replace(/<body([^>]*)>/i, `<body$1>${banner}`);
     }
     html = html.replace('"__DSH_APP_TOKEN__"', () => JSON.stringify(APP_SESSION_TOKEN));
