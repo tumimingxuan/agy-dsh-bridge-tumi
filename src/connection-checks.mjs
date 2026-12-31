@@ -1,11 +1,14 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { ConnectionError } from './connections.mjs';
 import { apiHttpCode, cliEnvironment, detectCodexCli, readBoundedApiJson, redactSecret, resolveCodexCommand, resolveCodexModel, runOpenAiApiEngine } from './engines.mjs';
 import { resolveDshCommand, resolveDshRoute, workBuddyEntry } from './runner.mjs';
+import { stopOwnedChild } from './stop-child.mjs';
 
 const execute = promisify(execFile);
 const safeId = /^[\p{L}\p{N}._@:/+-]{1,160}$/u;
@@ -191,6 +194,189 @@ async function testApi(connection, signal) {
   return result.exitCode === 0 ? 'OK' : failure;
 }
 
+function classifyLiveCliError(text) {
+  const s = String(text || '');
+  if (/(?:401|unauthorized|unauthenticated|not\s+logged\s+in|sign\s*in|invalid.*api.?key|auth.*fail|expired.*token)/i.test(s)) return 'AUTH_FAILED';
+  if (/(?:429|rate.?limit|quota|too\s+many\s+requests|insufficient.*credit)/i.test(s)) return 'RATE_LIMITED';
+  if (/(?:404|model.?not.?found|unknown\s+model|no\s+such\s+model|invalid.*model|provider.*not.*found)/i.test(s)) return 'MODEL_NOT_FOUND';
+  return 'CLI_FAILED';
+}
+
+function sanitizeLiveDetail(raw) {
+  return String(raw || '')
+    .replace(/(?:sk-|ghp_|gho_|AIza|Bearer\s+)[A-Za-z0-9._-]{6,}/gi, '[REDACTED]')
+    .replace(/[\r\n\t]+/g, ' ')
+    .trim()
+    .slice(0, 160);
+}
+
+function buildDshLiveOverlay(provider, model, effort, env) {
+  const dshHome = env.DSH_HOME || path.join(env.USERPROFILE || env.HOME || os.homedir(), '.dsh');
+  const effEffort = effort || 'high';
+  if (provider.startsWith('@huai_xin/dsh-workbuddy/')) {
+    const wbSrc = workBuddyEntry(dshHome);
+    if (!fsSync.existsSync(wbSrc)) throw new ConnectionError('WORKBUDDY_SOURCE_UNVERIFIED');
+    const wbUrl = pathToFileURL(wbSrc).href;
+    return [
+      '- id: authorization',
+      '  disabled: false',
+      '- id: credentials',
+      '  disabled: false',
+      '- insert:',
+      '    - id: dsh-workbuddy',
+      `      name: ${JSON.stringify(wbUrl)}`,
+      '      disabled: false',
+      '- id: agent-default-model',
+      '  config:',
+      `    provider: ${JSON.stringify(provider)}`,
+      `    model: ${JSON.stringify(model)}`,
+      `    reasoningEffort: ${JSON.stringify(effEffort)}`,
+      '',
+    ].join('\n');
+  }
+  if (provider === 'deepseek-account') {
+    const deskPlat = process.platform === 'win32' ? 'win32' : process.platform === 'darwin' ? 'darwin' : 'null';
+    return [
+      '- id: authorization',
+      '  disabled: false',
+      '- id: credentials',
+      '  disabled: false',
+      '- id: deepseek-account',
+      '  disabled: false',
+      '  config:',
+      `    desktopPlatform: ${deskPlat}`,
+      '- id: agent-default-model',
+      '  config:',
+      `    provider: ${JSON.stringify(provider)}`,
+      `    model: ${JSON.stringify(model)}`,
+      `    reasoningEffort: ${JSON.stringify(effEffort)}`,
+      '',
+    ].join('\n');
+  }
+  if (provider && !['deepseek-official', 'chatgpt-siwc'].includes(provider)) {
+    const desktopPatch = path.join(dshHome, 'profiles', 'desktop', 'cordis.patch.yml');
+    try {
+      if (fsSync.existsSync(desktopPatch)) {
+        const patchTxt = fsSync.readFileSync(desktopPatch, 'utf8');
+        const piBlock = patchTxt.split(/(?=^- id: )/m).find((b) => /^- id:\s*llm-pi-ai\b/.test(b));
+        const escaped = provider.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (piBlock && new RegExp(`^      ${escaped}:\\s*$`, 'm').test(piBlock)) {
+          return [
+            '- id: authorization',
+            '  disabled: false',
+            '- id: credentials',
+            '  disabled: false',
+            piBlock.trimEnd(),
+            '- id: agent-default-model',
+            '  config:',
+            `    provider: ${JSON.stringify(provider)}`,
+            `    model: ${JSON.stringify(model)}`,
+            `    reasoningEffort: ${JSON.stringify(effEffort)}`,
+            '',
+          ].join('\n');
+        }
+      }
+    } catch {}
+  }
+  return [
+    '- id: authorization',
+    '  disabled: false',
+    '- id: credentials',
+    '  disabled: false',
+    '- id: agent-default-model',
+    '  config:',
+    `    provider: ${JSON.stringify(provider)}`,
+    `    model: ${JSON.stringify(model)}`,
+    `    reasoningEffort: ${JSON.stringify(effEffort)}`,
+    '',
+  ].join('\n');
+}
+
+function parseLiveCliOutput(engine, stdout, stderr, exitCode) {
+  let reply = '';
+  let lastError = '';
+  for (const line of String(stdout || '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) continue;
+    let ev;
+    try { ev = JSON.parse(trimmed); } catch { continue; }
+    if (!ev || typeof ev !== 'object') continue;
+    if (engine === 'codex') {
+      if (ev.type === 'item.completed' && ev.item?.type === 'agent_message' && typeof ev.item.text === 'string') {
+        reply = ev.item.text;
+      } else if (ev.type === 'error' || ev.type === 'turn.failed') {
+        lastError = ev.message || ev.error?.message || lastError;
+      }
+    } else {
+      if (ev.type === 'final' && typeof ev.text === 'string') {
+        reply = ev.text;
+      } else if (ev.type === 'assistant_message' && typeof ev.text === 'string' && !reply) {
+        reply = ev.text;
+      } else if (ev.type === 'error') {
+        lastError = ev.message || ev.error?.message || ev.code || lastError;
+      }
+    }
+  }
+  const cleanReply = String(reply || '').trim();
+  if (cleanReply) {
+    return { code: 'OK', replyPreview: sanitizeLiveDetail(cleanReply).slice(0, 60), detail: '' };
+  }
+  const errSource = lastError || String(stderr || '').trim() || (exitCode !== 0 ? `exit ${exitCode}` : '');
+  return {
+    code: errSource ? classifyLiveCliError(errSource) : 'EMPTY_REPLY',
+    replyPreview: '',
+    detail: sanitizeLiveDetail(errSource),
+  };
+}
+
+async function spawnLiveChild(entry, args, cwd, childEnv, signal) {
+  signal.throwIfAborted();
+  const child = spawn(entry.cmd, [...entry.args, ...args], {
+    cwd,
+    env: childEnv,
+    shell: false,
+    windowsHide: true,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  const maxOut = 256 * 1024;
+  child.stdout.setEncoding('utf8').on('data', (c) => {
+    if (stdout.length < maxOut) stdout += c.slice(0, maxOut - stdout.length);
+  });
+  child.stderr.setEncoding('utf8').on('data', (c) => {
+    if (stderr.length < 16384) stderr += c.slice(0, 16384 - stderr.length);
+  });
+  child.stdin.on('error', () => {});
+  const done = new Promise((resolve) => {
+    child.once('error', (err) => resolve({ exitCode: -1, spawnError: err }));
+    child.once('close', (code) => resolve({ exitCode: code ?? -1 }));
+  });
+  let onAbort;
+  const aborted = new Promise((resolve) => {
+    onAbort = async () => {
+      await stopOwnedChild(child).catch(() => {});
+      resolve({ aborted: true });
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) void onAbort();
+  });
+  child.stdin.end(PROBE_PROMPT + '\n');
+  try {
+    const res = await Promise.race([done, aborted]);
+    if (signal.aborted) return { exitCode: -1, stdout, stderr, aborted: true };
+    return { ...res, stdout, stderr, aborted: false };
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+    if (signal.aborted) {
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+      child.unref();
+    }
+  }
+}
+
 // This gate is per local settings process. A superseded draft cannot claim
 // another request's result or send a second request while the first is stopping.
 export function createConnectionChecks({ store, timeout = 20_000, env = process.env, request, expectedDshProfile, expectedWorkBuddy,
@@ -324,6 +510,97 @@ export function createConnectionChecks({ store, timeout = 20_000, env = process.
           ...(profileCleanup ? { profileCleanup } : {}),
           ...(directoryCleanup ? { directoryCleanup } : {}) } : {}),
         ...(models && code === 'OK' ? { models } : {}), ...(cleanup ? { cleanup } : {}) };
+    },
+    async runLiveCliProbe(input, id) {
+      if (active) throw new ConnectionError('CHECK_BUSY');
+      if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id)) throw new ConnectionError('INVALID_INPUT');
+      const engine = input?.engine;
+      if (engine !== 'dsh' && engine !== 'codex') throw new ConnectionError('INVALID_ENGINE');
+      const provider = typeof input?.provider === 'string' ? input.provider.trim() : '';
+      const model = typeof input?.model === 'string' ? input.model.trim() : '';
+      const effort = typeof input?.effort === 'string' ? input.effort.trim() : '';
+      if (provider && !safeId.test(provider)) throw new ConnectionError('INVALID_PROVIDER');
+      if (model && !safeId.test(model)) throw new ConnectionError('INVALID_MODEL');
+      if (effort && !['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) {
+        throw new ConnectionError('INVALID_EFFORT');
+      }
+      if (engine === 'dsh' && (!provider || !model)) throw new ConnectionError('INVALID_MODEL');
+
+      const abort = new AbortController();
+      const started = Date.now();
+      active = { id, abort };
+      const liveTimeout = Math.max(timeout, 40_000);
+      const timer = setTimeout(() => abort.abort(new ConnectionError('TIMED_OUT')), liveTimeout);
+
+      let code = 'CLI_FAILED';
+      let replyPreview = '';
+      let detail = '';
+      try {
+        await withEmptyDirectory(async (root) => {
+          const entry = cliEntry(engine, store, env);
+          if (!entry?.cmd) throw new ConnectionError('NOT_INSTALLED');
+          const childEnv = cliEnvironment(engine, env);
+          if (entry.electron) childEnv.ELECTRON_RUN_AS_NODE = '1';
+
+          if (engine === 'dsh') {
+            const route = resolveDshRoute({ provider, model, effort, profile: 'headless' });
+            const overlayPath = path.join(root, 'live-probe-overlay.yml');
+            const yaml = buildDshLiveOverlay(route.provider, route.model, effort, env);
+            await fs.writeFile(overlayPath, yaml, { encoding: 'utf8', mode: 0o600 });
+            const args = [
+              '--profile', 'headless',
+              '--patch', overlayPath,
+              '--permission-mode', 'read-only',
+              '--approval-policy', 'never',
+              '--json', '-',
+            ];
+            const res = await spawnLiveChild(entry, args, root, childEnv, abort.signal);
+            if (res.spawnError) throw new ConnectionError('START_FAILED');
+            if (!res.aborted) {
+              ({ code, replyPreview, detail } = parseLiveCliOutput('dsh', res.stdout, res.stderr, res.exitCode));
+            }
+          } else {
+            const args = [
+              '-a', 'never',
+              'exec',
+              '--ephemeral',
+              '--skip-git-repo-check',
+              '--sandbox', 'read-only',
+              '--json',
+            ];
+            if (model && model !== 'default') args.push('-m', model);
+            if (effort) args.push('-c', `model_reasoning_effort=${JSON.stringify(effort)}`);
+            args.push('-');
+            const res = await spawnLiveChild(entry, args, root, childEnv, abort.signal);
+            if (res.spawnError) throw new ConnectionError('START_FAILED');
+            if (!res.aborted) {
+              ({ code, replyPreview, detail } = parseLiveCliOutput('codex', res.stdout, res.stderr, res.exitCode));
+            }
+          }
+        });
+      } catch (error) {
+        code = error instanceof ConnectionError ? error.code : 'CLI_FAILED';
+        if (!detail && !(error instanceof ConnectionError)) detail = sanitizeLiveDetail(error?.message);
+      } finally {
+        clearTimeout(timer);
+        active = undefined;
+      }
+
+      if (abort.signal.aborted) {
+        code = abort.signal.reason?.code || 'CANCELLED';
+      }
+      return {
+        id,
+        engine,
+        provider: engine === 'codex' ? 'codex-cli' : provider,
+        model,
+        code,
+        replyPreview,
+        detail,
+        at: new Date(started).toISOString(),
+        durationMs: Date.now() - started,
+        mode: 'live-read-only',
+      };
     },
   };
 }

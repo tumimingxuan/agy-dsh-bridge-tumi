@@ -14,6 +14,7 @@ import {
   assertFields,
   ConnectionError,
   createConnectionStore,
+  discoverCodexCatalog,
   discoverDshCatalog,
   discoverWorkBuddyModels,
 } from './connections.mjs';
@@ -83,6 +84,7 @@ const APP_CONNECTION_OPS = new Map([
   ['set-preferences', ['activeEngine', 'permissionMode']],
   ['reset-codex-path', []],
   ['current-route', ['draft', 'id', 'confirmed']],
+  ['live-probe', ['draft', 'id', 'confirmed']],
   ['probe', ['draft', 'id']],
   ['models', ['draft', 'id']],
   ['cancel', ['id']],
@@ -97,11 +99,13 @@ async function handleAppConnectionAction(body) {
   const { store, checks } = getConnectionRuntime();
   const buildListPayload = () => {
     const dshCatalog = discoverDshCatalog();
+    const codexCatalog = discoverCodexCatalog();
     return {
       ...store.list(),
       preferences: store.preferences(),
       workbuddyCatalog: dshCatalog.workbuddy,
       dshCatalog,
+      codexCatalog,
     };
   };
   switch (op) {
@@ -125,6 +129,11 @@ async function handleAppConnectionAction(body) {
         const dshCatalog = discoverDshCatalog();
         return { ...inspected, workbuddyCatalog: dshCatalog.workbuddy, dshCatalog };
       }
+      if (body.engine === 'codex') {
+        const codexCatalog = discoverCodexCatalog();
+        const merged = [...new Set([...(inspected.models || []), ...(codexCatalog.models || [])])];
+        return { ...inspected, models: merged, codexCatalog };
+      }
       return inspected;
     }
     case 'validate': {
@@ -135,6 +144,9 @@ async function handleAppConnectionAction(body) {
     case 'current-route':
       if (body.confirmed !== true) throw new ConnectionError('CONFIRMATION_REQUIRED');
       return checks.run(op, body.draft, body.id);
+    case 'live-probe':
+      if (body.confirmed !== true) throw new ConnectionError('CONFIRMATION_REQUIRED');
+      return checks.runLiveCliProbe(body.draft, body.id);
     case 'probe':
     case 'models':
       return checks.run(op, body.draft, body.id);
@@ -342,7 +354,7 @@ function buildStatePayload(missionId, sinceLine = 0, transcriptCursor = '') {
 const server = new Server(
   {
     name: 'dsh-bridge-monitor',
-    version: '1.3.1',
+    version: '1.3.2',
   },
   {
     capabilities: {

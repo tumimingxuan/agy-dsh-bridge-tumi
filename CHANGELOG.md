@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.2
+
+### Real-World Live Read-Only CLI Probe (DSH All Providers & Codex CLI) + Codex Model Catalog
+
+- **Unlocked one-click read-only live probe (`live-probe`) for ALL DSH & Codex models**: Previously, strict v1.2.0 hash/version pinning rejected WorkBuddy `0.9.0` (pinned to `0.8.8`), Codex Desktop `0.180.0-alpha.5.1` (pinned to exact `0.180.0`), and non-WorkBuddy DSH providers (`deepseek-account`, desktop `llm-pi-ai`). Added a dedicated app-only `live-probe` handler (`confirmed: true`, empty temp cwd, strict `--permission-mode read-only` / `--sandbox read-only` and `--approval-policy never` / `-a never`, cancellable via `stopOwnedChild`, zero secret exposure) while preserving all existing v1.2.0 formal security checks unchanged.
+- **Auto-discovered local Codex model catalog (`discoverCodexCatalog`)**: Safely reads non-secret model slugs from `~/.codex/models_cache.json` and default model name from `~/.codex/config.toml` so the Codex tab displays all local models and quick-pick chips even on prerelease desktop versions.
+- **Disambiguated duplicate model chip names**: Models sharing the same display name (e.g., `hy4.1-flash` vs `hy4.1-flash-paid`) now show their distinguishing ID suffix on quick-pick chips.
+
 ## 1.3.1
 
 ### Full Local DSH Model Auto-Discovery & Drawer Visibility Fix

@@ -254,6 +254,7 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
       preferences: { activeEngine: 'dsh', permissionMode: 'read-only' },
       workbuddyCatalog: [],
       dshCatalog: null,
+      codexCatalog: { defaultModel: '', models: [] },
     },
     inspectCache: { dsh: null, codex: null },
     selectedId: { dsh: '', codex: '', api: '' },
@@ -701,6 +702,12 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
     }
   }
 
+  function getCodexModelList() {
+    const inspected = pState.inspectCache.codex?.models || [];
+    const discovered = pState.snapshot.codexCatalog?.models || [];
+    return [...new Set([...discovered, ...inspected])];
+  }
+
   function updateCliProbeAvailability() {
     const probeBtn = $('connProbeBtn');
     const hint = $('connCliProbeHint');
@@ -710,22 +717,12 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
     }
     if (pState.engine === 'dsh') {
       const provider = ($('connProviderInput')?.value || '').trim();
-      const canProbe = isWorkBuddyRoute(provider);
-      probeBtn.disabled = pState.busy || !canProbe;
-      if (hint) {
-        if (!canProbe && provider) {
-          hint.textContent = en()
-            ? 'One-click probe currently supports WorkBuddy CN/Intl routes; other DSH models can be saved & used directly for dispatch.'
-            : '提示：一键测通目前仅支持 WorkBuddy CN/Intl 路由；当前所选 DSH 模型可直接点击「保存连接并选用」用于正式派单。';
-          hint.classList.remove('hidden');
-        } else {
-          hint.classList.add('hidden');
-        }
-      }
+      const model = ($('connModelInput')?.value || '').trim();
+      probeBtn.disabled = pState.busy || !provider || !model;
     } else {
       probeBtn.disabled = pState.busy;
-      if (hint) hint.classList.add('hidden');
     }
+    if (hint) hint.classList.add('hidden');
   }
 
   function renderCliQuickChips(dshOpts = []) {
@@ -750,12 +747,19 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
         return;
       }
       wrap.classList.remove('hidden');
+      // Disambiguate duplicate display names (e.g. hy4.1-flash vs hy4.1-flash-paid)
+      const nameCounts = new Map();
+      for (const it of quickItems) {
+        const nm = it.name || it.model;
+        nameCounts.set(nm, (nameCounts.get(nm) || 0) + 1);
+      }
       for (const item of quickItems) {
         const chip = document.createElement('button');
         chip.type = 'button';
         const isActive = curProv === item.provider && curMod === item.model;
         chip.className = 'conn-model-chip' + (isActive ? ' active' : '');
-        chip.textContent = item.name || item.model;
+        const baseName = item.name || item.model;
+        chip.textContent = (nameCounts.get(baseName) || 0) > 1 ? `${baseName} (${item.model})` : baseName;
         if (item.isDefault) {
           const tag = document.createElement('span');
           tag.className = 'conn-dsh-chip-tag';
@@ -779,7 +783,8 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
         listEl.appendChild(chip);
       }
     } else if (pState.engine === 'codex') {
-      const bundled = pState.inspectCache.codex?.models || [];
+      const bundled = getCodexModelList();
+      const defCodex = pState.snapshot.codexCatalog?.defaultModel || '';
       if (countEl) {
         countEl.textContent = bundled.length > 0
           ? (en() ? `${bundled.length} Codex models` : `已读取 ${bundled.length} 个 Codex 模型`)
@@ -791,13 +796,21 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
         return;
       }
       wrap.classList.remove('hidden');
-      for (const m of bundled.slice(0, 10)) {
+      for (const m of bundled.slice(0, 12)) {
         const chip = document.createElement('button');
         chip.type = 'button';
         chip.className = 'conn-model-chip' + (curMod === m ? ' active' : '');
         chip.textContent = m;
+        if (defCodex && m === defCodex) {
+          const tag = document.createElement('span');
+          tag.className = 'conn-dsh-chip-tag';
+          tag.textContent = en() ? 'Default' : '默认';
+          chip.appendChild(tag);
+        }
         chip.addEventListener('click', () => {
           $('connModelInput').value = m;
+          $('connConfirmRouteBox').classList.add('hidden');
+          setProbeStatus('');
           syncCliSelectFromInputs();
           renderCliQuickChips();
           updateCommandPreview();
@@ -843,7 +856,7 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
       defOpt.value = 'codex-cli:::';
       defOpt.textContent = en() ? 'default (Follow local Codex CLI config)' : '默认（跟随本机 Codex CLI 配置）';
       sel.appendChild(defOpt);
-      const bundled = pState.inspectCache.codex?.models || [];
+      const bundled = getCodexModelList();
       for (const m of bundled) {
         const opt = document.createElement('option');
         opt.value = `codex-cli:::${m}`;
@@ -1063,6 +1076,7 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
         preferences: data.preferences || { activeEngine: 'dsh', permissionMode: 'read-only' },
         workbuddyCatalog: data.workbuddyCatalog || [],
         dshCatalog: data.dshCatalog || null,
+        codexCatalog: data.codexCatalog || pState.snapshot.codexCatalog,
       };
       renderSavedPills();
       populateFormFromSelection();
@@ -1086,6 +1100,8 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
       if (eng === 'dsh') {
         if (Array.isArray(res.workbuddyCatalog)) pState.snapshot.workbuddyCatalog = res.workbuddyCatalog;
         if (res.dshCatalog) pState.snapshot.dshCatalog = res.dshCatalog;
+      } else if (eng === 'codex' && res.codexCatalog) {
+        pState.snapshot.codexCatalog = res.codexCatalog;
       }
       if (pState.engine === eng) {
         renderCliModelPicker();
@@ -1231,48 +1247,47 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
       return;
     }
 
-    // DSH / Codex current-route probe requires explicit user confirmation (may use WorkBuddy credits or Codex quota)
+    // DSH / Codex live read-only probe requires explicit user confirmation
     if (!confirmed) {
       pState.confirmRoutePending = true;
+      const prov = pState.engine === 'codex' ? 'codex-cli' : ($('connProviderInput').value || '').trim();
+      const mod = ($('connModelInput').value || '').trim() || 'default';
       $('connConfirmRouteText').textContent = pState.engine === 'codex'
         ? (en()
-            ? 'Sends one minimal prompt via your local Codex CLI (may use a small amount of Codex quota). Confirm?'
-            : '将通过本机 Codex CLI 发送一条极短探活提示（可能消耗极少量订阅额度），确认继续？')
+            ? `Sends one minimal read-only prompt ("Reply only with OK.") via local Codex CLI (${mod}) in an empty temp directory. Confirm?`
+            : `将在空临时目录以严格只读模式通过本机 Codex CLI（${mod}）发送极短探活提示（Reply only with OK.），可能消耗极少量额度，确认继续？`)
         : (en()
-            ? 'Sends one minimal prompt via your DSH WorkBuddy route (may use a small amount of credits). Confirm?'
-            : '将通过本机 DSH WorkBuddy 路由发送一条极短探活提示（可能消耗少量免费积分），确认继续？');
+            ? `Sends one minimal read-only prompt ("Reply only with OK.") via local DSH (${prov} · ${mod}) in an empty temp directory. Confirm?`
+            : `将在空临时目录以严格只读模式通过本机 DSH（${prov} · ${mod}）发送极短探活提示（Reply only with OK.），可能消耗极少量积分/额度，确认继续？`);
       $('connConfirmRouteBox').classList.remove('hidden');
       return;
     }
 
     $('connConfirmRouteBox').classList.add('hidden');
     pState.confirmRoutePending = false;
-    const cur = currentConnection();
     const draft = {
       engine: pState.engine,
       provider: pState.engine === 'codex' ? 'codex-cli' : ($('connProviderInput').value || '').trim(),
       model: ($('connModelInput').value || '').trim(),
       effort: $('connEffortSelect').value || '',
     };
-    if (cur) {
-      draft.id = cur.id;
-      draft.revision = cur.revision;
-    }
 
-    setProbeStatus(en() ? 'Probing current CLI route…' : '正在测通当前本机路由…', 'info');
+    setProbeStatus(en() ? 'Running live read-only CLI probe…' : '正在空目录只读实测当前模型连通性…', 'info');
     setBusy(true, checkId);
     try {
-      const res = await callConn({ op: 'current-route', draft, id: checkId, confirmed: true });
+      const res = await callConn({ op: 'live-probe', draft, id: checkId, confirmed: true });
       const sec = ((res.durationMs || 0) / 1000).toFixed(1);
-      if (res.code === 'OK' || res.code === 'ROUTE_UNVERIFIED') {
+      if (res.code === 'OK') {
+        const preview = res.replyPreview ? (en() ? ` · Reply: ${res.replyPreview}` : ` · 回复: ${res.replyPreview}`) : '';
         setProbeStatus(
           en()
-            ? `✓ Route responded (${sec}s · ${res.code})`
-            : `✓ 路由测通成功（耗时 ${sec}s）`,
+            ? `✓ Probe succeeded (${sec}s${preview})`
+            : `✓ 实测连通成功（耗时 ${sec}s${preview}）`,
           'ok'
         );
       } else {
-        setProbeStatus(`✕ ${errMsg(res.code)}`, 'warn');
+        const extra = res.detail ? ` — ${res.detail}` : '';
+        setProbeStatus(`✕ ${errMsg(res.code)}${extra}`, 'warn');
       }
     } catch (err) {
       setProbeStatus(`✕ ${errMsg(err.code)}`, 'error');

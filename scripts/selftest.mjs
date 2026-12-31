@@ -1581,8 +1581,19 @@ async function testInPanelConnections(tmpDir) {
     'utf8'
   );
 
+  // Plant a fake CODEX_HOME with models_cache.json + decoy auth.json to verify discoverCodexCatalog zero-leak
+  const codexHome = path.join(tmpDir, 'fake-codex-home');
+  fs.mkdirSync(codexHome, { recursive: true });
+  fs.writeFileSync(path.join(codexHome, 'config.toml'), 'model = "gpt-6.2-sol"\n', 'utf8');
+  fs.writeFileSync(
+    path.join(codexHome, 'models_cache.json'),
+    JSON.stringify({ models: [{ slug: 'gpt-6.3-astra' }, { slug: 'gpt-6.2-sol' }] }),
+    'utf8'
+  );
+  fs.writeFileSync(path.join(codexHome, 'auth.json'), JSON.stringify({ access_token: 'CODEX_SECRET_DO_NOT_LEAK_888' }), 'utf8');
+
   const srv = spawn(process.execPath, [path.join(rootDir, 'src', 'server.mjs'), `--data_dir=${tmpDir}`], {
-    env: { ...process.env, DSH_BRIDGE_CONNECTIONS_DIR: connDir, DSH_HOME: dshHome },
+    env: { ...process.env, DSH_BRIDGE_CONNECTIONS_DIR: connDir, DSH_HOME: dshHome, CODEX_HOME: codexHome },
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
@@ -1626,6 +1637,7 @@ async function testInPanelConnections(tmpDir) {
     const listStr = JSON.stringify(listed);
     assert.ok(!listStr.includes('SHOULD_NEVER_APPEAR_999'), 'must never read or leak credentials.json');
     assert.ok(!listStr.includes('sk-DECOY_PI_AI_SECRET_777'), 'must never read or leak llm-pi-ai apiKey');
+    assert.ok(!listStr.includes('CODEX_SECRET_DO_NOT_LEAK_888'), 'must never read or leak codex auth.json');
     assert.equal(listed.result.structuredContent.preferences.permissionMode, 'read-only');
     assert.equal(listed.result.structuredContent.workbuddyCatalog.length, 1);
     assert.equal(listed.result.structuredContent.workbuddyCatalog[0].models[0].id, 'deepseek-v4.1-flash');
@@ -1635,6 +1647,9 @@ async function testInPanelConnections(tmpDir) {
     assert.equal(dshCat.customProviders.length, 1);
     assert.equal(dshCat.customProviders[0].provider, 'zai');
     assert.equal(dshCat.customProviders[0].models[0].id, 'glm-5.3-flash');
+    const codexCat = listed.result.structuredContent.codexCatalog;
+    assert.equal(codexCat.defaultModel, 'gpt-6.2-sol');
+    assert.ok(codexCat.models.includes('gpt-6.3-astra'));
 
     // 2. Save work mode preference & verify persistence
     const prefRes = await rpc('tools/call', {
@@ -1695,6 +1710,19 @@ async function testInPanelConnections(tmpDir) {
     });
     assert.equal(unconfirmed.result.isError, true);
     assert.equal(unconfirmed.result.structuredContent.code, 'CONFIRMATION_REQUIRED');
+
+    // 5. Reject unconfirmed live-probe call
+    const unconfirmedLive = await rpc('tools/call', {
+      name: 'bridge_connections_action',
+      arguments: {
+        op: 'live-probe',
+        id: '22222222-2222-4222-8222-222222222222',
+        confirmed: false,
+        draft: { engine: 'dsh', provider: 'deepseek-account', model: 'deepseek-flash', effort: '' },
+      },
+    });
+    assert.equal(unconfirmedLive.result.isError, true);
+    assert.equal(unconfirmedLive.result.structuredContent.code, 'CONFIRMATION_REQUIRED');
 
     console.log('[PASS] v1.3.0 in-panel app-only connections, WorkBuddy catalog discovery, preferences & security boundaries');
   } finally {

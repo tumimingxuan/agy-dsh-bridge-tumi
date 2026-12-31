@@ -554,3 +554,49 @@ export function discoverDshCatalog(env = process.env) {
     totalModels: wbCount + customCount + officialModels.length * 2,
   };
 }
+
+/**
+ * Safely read non-secret Codex CLI model slugs from ~/.codex/models_cache.json
+ * and configured default model name from ~/.codex/config.toml.
+ * Never reads auth.json, tokens, or API keys.
+ */
+export function discoverCodexCatalog(env = process.env) {
+  const userHome = env.USERPROFILE || env.HOME || os.homedir();
+  const codexHome = env.CODEX_HOME || path.join(userHome, '.codex');
+  const models = [];
+  const seen = new Set();
+  let defaultModel = '';
+
+  try {
+    const cfgPath = path.join(codexHome, 'config.toml');
+    const stat = fs.statSync(cfgPath);
+    if (stat.isFile() && stat.size <= 256 * 1024) {
+      const txt = fs.readFileSync(cfgPath, 'utf8');
+      const m = /^\s*model\s*=\s*["']([^"'\r\n]+)["']/m.exec(txt);
+      if (m && IDENTIFIER.test(m[1])) defaultModel = m[1];
+    }
+  } catch {}
+
+  try {
+    const cachePath = path.join(codexHome, 'models_cache.json');
+    const stat = fs.statSync(cachePath);
+    if (stat.isFile() && stat.size <= 4 * 1024 * 1024) {
+      const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+      const list = Array.isArray(parsed) ? parsed : (parsed?.models || []);
+      if (Array.isArray(list)) {
+        for (const item of list) {
+          const slug = typeof item === 'string' ? item : (item?.slug || item?.id);
+          if (typeof slug === 'string' && IDENTIFIER.test(slug) && !seen.has(slug)) {
+            seen.add(slug);
+            models.push(slug);
+          }
+        }
+      }
+    }
+  } catch {}
+
+  if (defaultModel && !seen.has(defaultModel)) {
+    models.unshift(defaultModel);
+  }
+  return { defaultModel, models: models.slice(0, 60) };
+}
