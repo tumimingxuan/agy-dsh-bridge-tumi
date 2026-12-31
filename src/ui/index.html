@@ -232,12 +232,18 @@
     <!-- DSH / Codex Quick Model Picker + Probe -->
     <section id="connCliRow" class="conn-section">
       <div class="conn-section-head">
-        <span id="connCliModelLabel" class="conn-section-title">2. 选择默认模型并一键测通</span>
+        <span id="connCliModelLabel" class="conn-section-title">2. 选择本机已配置模型并一键测通</span>
+        <span id="connCliCatalogCount" class="conn-status-pill hidden" data-state="ready"></span>
       </div>
       <div class="conn-cli-picker-row">
         <select id="connCliModelSelect" class="conn-select"></select>
         <button id="connProbeBtn" class="conn-probe-btn" type="button">⚡ 测通</button>
         <button id="connCancelProbeBtn" class="pill-btn hidden" type="button">取消</button>
+      </div>
+      <p id="connCliProbeHint" class="conn-hint-text hidden" style="margin-top:6px;"></p>
+      <div id="connCliQuickChipsWrap" class="conn-quick-chips-wrap hidden">
+        <span id="connCliQuickChipsLabel" class="conn-quick-chips-label">本机已启用 / 桌面默认模型（一键切换）</span>
+        <div id="connCliQuickChips" class="conn-model-chips"></div>
       </div>
     </section>
 

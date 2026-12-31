@@ -154,7 +154,10 @@ export function resolveDshRoute({ provider, model, effort, profile = 'web' }) {
   const separator = model.indexOf('::');
   const composite = separator !== -1;
   const selectedProvider = composite ? model.slice(0, separator) : (provider || 'chatgpt-siwc');
-  const headless = composite || selectedProvider.startsWith('@huai_xin/dsh-workbuddy/');
+  const headless =
+    composite ||
+    selectedProvider.startsWith('@huai_xin/dsh-workbuddy/') ||
+    selectedProvider === 'deepseek-account';
   return { provider: selectedProvider, model: composite ? model.slice(separator + 2) : model,
     effort: effort || 'high', profile: headless ? 'headless' : profile, composite, headless };
 }
@@ -435,6 +438,51 @@ async function main() {
         ].join('\n');
       }
     }
+    if (!yaml && parsedProvider === 'deepseek-account') {
+      const deskPlat = process.platform === 'win32' ? 'win32' : process.platform === 'darwin' ? 'darwin' : 'null';
+      yaml = [
+        '- id: authorization',
+        '  disabled: false',
+        '- id: credentials',
+        '  disabled: false',
+        '- id: deepseek-account',
+        '  disabled: false',
+        '  config:',
+        `    desktopPlatform: ${deskPlat}`,
+        '- id: agent-default-model',
+        '  config:',
+        `    provider: ${JSON.stringify(parsedProvider)}`,
+        `    model: ${JSON.stringify(parsedModel)}`,
+        `    reasoningEffort: ${JSON.stringify(effReasoningEffort || 'high')}`,
+        '',
+      ].join('\n');
+    }
+    if (!yaml && parsedProvider && !['deepseek-official', 'chatgpt-siwc'].includes(parsedProvider)) {
+      const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+      const desktopPatch = path.join(dshHome, 'profiles', 'desktop', 'cordis.patch.yml');
+      try {
+        if (fs.existsSync(desktopPatch)) {
+          const patchTxt = fs.readFileSync(desktopPatch, 'utf8');
+          const piBlock = patchTxt.split(/(?=^- id: )/m).find((b) => /^- id:\s*llm-pi-ai\b/.test(b));
+          const escapedProv = parsedProvider.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          if (piBlock && new RegExp(`^      ${escapedProv}:\\s*$`, 'm').test(piBlock)) {
+            yaml = [
+              '- id: authorization',
+              '  disabled: false',
+              '- id: credentials',
+              '  disabled: false',
+              piBlock.trimEnd(),
+              '- id: agent-default-model',
+              '  config:',
+              `    provider: ${JSON.stringify(parsedProvider)}`,
+              `    model: ${JSON.stringify(parsedModel)}`,
+              `    reasoningEffort: ${JSON.stringify(effReasoningEffort || 'high')}`,
+              '',
+            ].join('\n');
+          }
+        }
+      } catch {}
+    }
     if (!yaml) {
       yaml = [
         '- id: agent-default-model',
@@ -446,7 +494,7 @@ async function main() {
         '',
       ].join('\n');
     }
-    fs.writeFileSync(overridePatchPath, yaml, 'utf8');
+    fs.writeFileSync(overridePatchPath, yaml, { encoding: 'utf8', mode: 0o600 });
   }
 
   // 1) Initial state transition: isolated per-worker file + mission phase link

@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.3.1
+
+### Full Local DSH Model Auto-Discovery & Drawer Visibility Fix
+
+- **Fixed CSS `.hidden` scoping bug in `#connectionsDialog`**: `.hidden` was previously scoped to `.app-shell .hidden`, causing API-only fields (presets, Base URL, API Key, `/models`, confirmation prompt) to leak onto the DSH and Codex tabs inside `<dialog id="connectionsDialog">`. Promoted `.hidden, [hidden]` to global `display: none !important`.
+- **Full local DSH model catalog auto-discovery (`discoverDshCatalog`)**: Automatically reads ALL non-secret models configured across local DeepSeek Harness (`~/.dsh`), including Desktop active default (`agent-default-model`), WorkBuddy CN/Intl enabled & full catalog models, custom desktop providers under `llm-pi-ai` (strictly ignoring keys/tokens/baseURL), legacy `dsh-connect-workbuddy`, and DeepSeek official account/API models (`deepseek-account`, `deepseek-official`).
+- **One-click enabled DSH model chips & smarter probe button**: Displays discovered local model count and quick-pick chips for enabled/default DSH models right under the picker; automatically updates connection name when switching DSH providers; clearly guides non-WorkBuddy DSH providers instead of allowing an unsupported route probe.
+- **Runner support for `deepseek-account` & custom desktop `llm-pi-ai` providers**: Headless overlay generation now cleanly supports local `deepseek-account` and desktop `llm-pi-ai` routes (mode `0600`, zero credential logging).
+
 ## 1.3.0
 
 ### In-Panel Subagent & Connections Workbench (Zero-Terminal Setup)

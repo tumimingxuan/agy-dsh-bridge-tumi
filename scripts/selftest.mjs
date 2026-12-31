@@ -1551,6 +1551,36 @@ async function testInPanelConnections(tmpDir) {
   // Plant a decoy credentials file to ensure discoverWorkBuddyModels never leaks it
   fs.writeFileSync(path.join(wbDir, 'credentials.json'), JSON.stringify({ secret: 'SHOULD_NEVER_APPEAR_999' }), 'utf8');
 
+  // Plant a desktop cordis.patch.yml with default model + custom llm-pi-ai provider + decoy apiKey
+  const desktopDir = path.join(dshHome, 'profiles', 'desktop');
+  fs.mkdirSync(desktopDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(desktopDir, 'cordis.patch.yml'),
+    [
+      '- id: agent-default-model',
+      '  config:',
+      '    provider: "@huai_xin/dsh-workbuddy/cn"',
+      '    model: deepseek-v4.1-flash',
+      '- id: llm-pi-ai',
+      '  config:',
+      '    providers:',
+      '      zai:',
+      '        displayName: 智谱 GLM',
+      '        apiKey: sk-DECOY_PI_AI_SECRET_777',
+      '        baseURL: https://open.bigmodel.cn/api/paas/v4',
+      '        models:',
+      '          - id: glm-5.3-flash',
+      '            name: GLM-5.3-Flash',
+      '- id: llm-deepseek',
+      '  config:',
+      '    models:',
+      '      - id: deepseek-flash',
+      '        name: DeepSeek-V4.1-Flash',
+      '',
+    ].join('\n'),
+    'utf8'
+  );
+
   const srv = spawn(process.execPath, [path.join(rootDir, 'src', 'server.mjs'), `--data_dir=${tmpDir}`], {
     env: { ...process.env, DSH_BRIDGE_CONNECTIONS_DIR: connDir, DSH_HOME: dshHome },
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -1591,13 +1621,20 @@ async function testInPanelConnections(tmpDir) {
       clientInfo: { name: 'selftest-v130', version: '1.3.0' },
     });
 
-    // 1. List initial connections, default preferences, and WorkBuddy catalog (zero credential leak)
+    // 1. List initial connections, default preferences, and full DSH catalog (zero credential leak)
     const listed = await rpc('tools/call', { name: 'bridge_connections_action', arguments: { op: 'list' } });
     const listStr = JSON.stringify(listed);
     assert.ok(!listStr.includes('SHOULD_NEVER_APPEAR_999'), 'must never read or leak credentials.json');
+    assert.ok(!listStr.includes('sk-DECOY_PI_AI_SECRET_777'), 'must never read or leak llm-pi-ai apiKey');
     assert.equal(listed.result.structuredContent.preferences.permissionMode, 'read-only');
     assert.equal(listed.result.structuredContent.workbuddyCatalog.length, 1);
     assert.equal(listed.result.structuredContent.workbuddyCatalog[0].models[0].id, 'deepseek-v4.1-flash');
+    const dshCat = listed.result.structuredContent.dshCatalog;
+    assert.equal(dshCat.desktopDefault.provider, '@huai_xin/dsh-workbuddy/cn');
+    assert.equal(dshCat.desktopDefault.model, 'deepseek-v4.1-flash');
+    assert.equal(dshCat.customProviders.length, 1);
+    assert.equal(dshCat.customProviders[0].provider, 'zai');
+    assert.equal(dshCat.customProviders[0].models[0].id, 'glm-5.3-flash');
 
     // 2. Save work mode preference & verify persistence
     const prefRes = await rpc('tools/call', {

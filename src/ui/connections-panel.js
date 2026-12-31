@@ -253,6 +253,7 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
       codexOverride: false,
       preferences: { activeEngine: 'dsh', permissionMode: 'read-only' },
       workbuddyCatalog: [],
+      dshCatalog: null,
     },
     inspectCache: { dsh: null, codex: null },
     selectedId: { dsh: '', codex: '', api: '' },
@@ -334,45 +335,177 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
     return null;
   }
 
+  function isWorkBuddyRoute(provider) {
+    return /^@huai_xin\/dsh-workbuddy\/(?:cn|intl)$/.test(String(provider || '').trim());
+  }
+
+  function suggestDshConnName(provider, displayName = '') {
+    const p = String(provider || '').trim();
+    if (p.includes('workbuddy/cn') || p === 'workbuddy') return 'WorkBuddy CN';
+    if (p.includes('workbuddy/intl') || p === 'workbuddy-global') return 'WorkBuddy Intl';
+    if (p.includes('workbuddy')) return 'WorkBuddy';
+    if (p === 'deepseek-account') return en() ? 'DeepSeek Account' : 'DeepSeek 官方账号';
+    if (p === 'deepseek-official') return en() ? 'DeepSeek Official' : 'DeepSeek 官方 API';
+    return displayName || p || 'DSH';
+  }
+
+  function isAutoConnName(name) {
+    const s = String(name || '').trim();
+    if (!s) return true;
+    return /^(?:WorkBuddy(?: CN| Intl)?|DSH|DeepSeek(?: Account| Official| 官方账号| 官方 API)?|Codex CLI)$/i.test(s);
+  }
+
+  function getNormalizedDshCatalog() {
+    const cat = pState.snapshot.dshCatalog;
+    if (cat && typeof cat === 'object') return cat;
+    const wb = pState.snapshot.workbuddyCatalog || [];
+    return {
+      desktopDefault: { provider: '', model: '' },
+      workbuddy: wb,
+      customProviders: [],
+      officialModels: [
+        { id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash' },
+        { id: 'deepseek-v4-pro', name: 'DeepSeek-V4-Pro' },
+      ],
+      totalModels: wb.reduce((sum, r) => sum + (r.models?.length || 0), 0) + 4,
+    };
+  }
+
   function getDshCatalogOptions() {
     const out = [];
-    const wb = pState.snapshot.workbuddyCatalog || [];
+    const seen = new Set();
+    const cat = getNormalizedDshCatalog();
+    const defProv = cat.desktopDefault?.provider || '';
+    const defMod = cat.desktopDefault?.model || '';
+
+    const pushOpt = (opt) => {
+      const k = `${opt.provider}:::${opt.model}`;
+      if (seen.has(k)) return;
+      seen.add(k);
+      out.push(opt);
+    };
+
+    const isDefault = (prov, mod) => Boolean(defProv && defMod && prov === defProv && mod === defMod);
+    const defBadge = () => (en() ? ' [Desktop Default]' : ' [桌面默认]');
+
+    // 1. Desktop active default first if it's a custom/unlisted provider or highlight inside WorkBuddy
+    const wb = cat.workbuddy || [];
     for (const reg of wb) {
-      const groupLabel = reg.region === 'cn'
-        ? (en() ? 'WorkBuddy CN (Free / Credits)' : 'WorkBuddy 中国区（免费 / 积分）')
-        : (en() ? 'WorkBuddy Intl (Free / Credits)' : 'WorkBuddy 国际区（免费 / 积分）');
+      const enabledGroup = reg.region === 'cn'
+        ? (en() ? 'WorkBuddy CN · Enabled (Free / Credits)' : 'WorkBuddy 中国区 · 已启用（免费 / 积分）')
+        : (en() ? 'WorkBuddy Intl · Enabled (Free / Credits)' : 'WorkBuddy 国际区 · 已启用（免费 / 积分）');
+      const catalogGroup = reg.region === 'cn'
+        ? (en() ? 'WorkBuddy CN · Full Catalog' : 'WorkBuddy 中国区 · 全部目录')
+        : (en() ? 'WorkBuddy Intl · Full Catalog' : 'WorkBuddy 国际区 · 全部目录');
       const enabled = (reg.models || []).filter((m) => m.enabled);
       const others = (reg.models || []).filter((m) => !m.enabled);
       for (const m of enabled) {
-        out.push({
-          group: groupLabel,
+        const isDef = isDefault(reg.provider, m.id);
+        pushOpt({
+          group: enabledGroup,
           provider: reg.provider,
+          providerDisplay: reg.region === 'cn' ? 'WorkBuddy CN' : 'WorkBuddy Intl',
           model: m.id,
-          label: `★ ${m.name} (${m.id})`,
+          name: m.name || m.id,
+          quick: true,
+          isDefault: isDef,
+          label: `★ ${m.name || m.id} (${m.id})${isDef ? defBadge() : ''}`,
         });
       }
-      for (const m of others.slice(0, 20)) {
-        out.push({
-          group: groupLabel,
+      for (const m of others) {
+        const isDef = isDefault(reg.provider, m.id);
+        pushOpt({
+          group: catalogGroup,
           provider: reg.provider,
+          providerDisplay: reg.region === 'cn' ? 'WorkBuddy CN' : 'WorkBuddy Intl',
           model: m.id,
-          label: `${m.name} (${m.id})`,
+          name: m.name || m.id,
+          quick: isDef,
+          isDefault: isDef,
+          label: `${m.name || m.id} (${m.id})${isDef ? defBadge() : ''}`,
         });
       }
     }
-    const inspected = pState.inspectCache.dsh;
-    const officialModels = (inspected?.models && inspected.models.length > 0)
-      ? inspected.models
-      : ['deepseek-flash', 'deepseek-chat', 'deepseek-reasoner'];
-    const officialGroup = en() ? 'DSH Official (deepseek-official)' : 'DSH 官方通道 (deepseek-official)';
-    for (const m of officialModels) {
-      out.push({
-        group: officialGroup,
-        provider: 'deepseek-official',
-        model: m,
-        label: `${m} (deepseek-official)`,
+
+    // 2. Custom providers configured in DSH Desktop (`llm-pi-ai`)
+    for (const cp of (cat.customProviders || [])) {
+      const grp = en()
+        ? `DSH Desktop Custom · ${cp.displayName || cp.provider}`
+        : `DSH 桌面自定义服务商 · ${cp.displayName || cp.provider}`;
+      for (const m of (cp.models || [])) {
+        const isDef = isDefault(cp.provider, m.id);
+        pushOpt({
+          group: grp,
+          provider: cp.provider,
+          providerDisplay: cp.displayName || cp.provider,
+          model: m.id,
+          name: m.name || m.id,
+          quick: true,
+          isDefault: isDef,
+          label: `${m.name || m.id} (${cp.provider})${isDef ? defBadge() : ''}`,
+        });
+      }
+    }
+
+    // 3. If desktopDefault wasn't already covered above, expose it directly
+    if (defProv && defMod && !seen.has(`${defProv}:::${defMod}`)) {
+      pushOpt({
+        group: en() ? 'DSH Desktop Active Default' : 'DSH 桌面当前默认',
+        provider: defProv,
+        providerDisplay: defProv,
+        model: defMod,
+        name: defMod,
+        quick: true,
+        isDefault: true,
+        label: `★ ${defMod} (${defProv})${defBadge()}`,
       });
     }
+
+    // 4. DeepSeek Official Account & API Key channels
+    const inspected = pState.inspectCache.dsh;
+    const officialMap = new Map();
+    for (const m of (cat.officialModels || [])) {
+      if (m?.id) officialMap.set(m.id, m.name || m.id);
+    }
+    for (const id of (inspected?.models || [])) {
+      if (id && !officialMap.has(id)) officialMap.set(id, id);
+    }
+    if (officialMap.size === 0) {
+      officialMap.set('deepseek-flash', 'DeepSeek-V4.1-Flash');
+      officialMap.set('deepseek-v4-pro', 'DeepSeek-V4-Pro');
+    }
+
+    const acctGroup = en() ? 'DSH Official Account (deepseek-account)' : 'DeepSeek 官方账号 (deepseek-account)';
+    const apiGroup = en() ? 'DSH Official API Key (deepseek-official)' : 'DeepSeek 官方 API Key (deepseek-official)';
+    for (const [id, name] of officialMap.entries()) {
+      const isDefA = isDefault('deepseek-account', id);
+      pushOpt({
+        group: acctGroup,
+        provider: 'deepseek-account',
+        providerDisplay: en() ? 'DeepSeek Account' : 'DeepSeek 官方账号',
+        model: id,
+        name,
+        quick: isDefA,
+        isDefault: isDefA,
+        label: `${name} (${id} · deepseek-account)${isDefA ? defBadge() : ''}`,
+      });
+    }
+    for (const [id, name] of officialMap.entries()) {
+      const isDefO = isDefault('deepseek-official', id);
+      pushOpt({
+        group: apiGroup,
+        provider: 'deepseek-official',
+        providerDisplay: en() ? 'DeepSeek Official' : 'DeepSeek 官方 API',
+        model: id,
+        name,
+        quick: isDefO,
+        isDefault: isDefO,
+        label: `${name} (${id} · deepseek-official)${isDefO ? defBadge() : ''}`,
+      });
+    }
+
+    // Ensure desktop default sits at index 0 when picking initial default
+    out.sort((a, b) => (b.isDefault ? 1 : 0) - (a.isDefault ? 1 : 0));
     return out;
   }
 
@@ -568,6 +701,115 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
     }
   }
 
+  function updateCliProbeAvailability() {
+    const probeBtn = $('connProbeBtn');
+    const hint = $('connCliProbeHint');
+    if (!probeBtn || pState.engine === 'api') {
+      if (hint) hint.classList.add('hidden');
+      return;
+    }
+    if (pState.engine === 'dsh') {
+      const provider = ($('connProviderInput')?.value || '').trim();
+      const canProbe = isWorkBuddyRoute(provider);
+      probeBtn.disabled = pState.busy || !canProbe;
+      if (hint) {
+        if (!canProbe && provider) {
+          hint.textContent = en()
+            ? 'One-click probe currently supports WorkBuddy CN/Intl routes; other DSH models can be saved & used directly for dispatch.'
+            : '提示：一键测通目前仅支持 WorkBuddy CN/Intl 路由；当前所选 DSH 模型可直接点击「保存连接并选用」用于正式派单。';
+          hint.classList.remove('hidden');
+        } else {
+          hint.classList.add('hidden');
+        }
+      }
+    } else {
+      probeBtn.disabled = pState.busy;
+      if (hint) hint.classList.add('hidden');
+    }
+  }
+
+  function renderCliQuickChips(dshOpts = []) {
+    const wrap = $('connCliQuickChipsWrap');
+    const listEl = $('connCliQuickChips');
+    const countEl = $('connCliCatalogCount');
+    if (!wrap || !listEl) return;
+    listEl.textContent = '';
+
+    const curProv = ($('connProviderInput')?.value || '').trim();
+    const curMod = ($('connModelInput')?.value || '').trim();
+
+    if (pState.engine === 'dsh') {
+      if (countEl) {
+        const total = dshOpts.length;
+        countEl.textContent = en() ? `${total} local DSH models` : `已读取 ${total} 个本机模型`;
+        countEl.classList.toggle('hidden', total === 0);
+      }
+      const quickItems = dshOpts.filter((o) => o.quick).slice(0, 14);
+      if (quickItems.length === 0) {
+        wrap.classList.add('hidden');
+        return;
+      }
+      wrap.classList.remove('hidden');
+      for (const item of quickItems) {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        const isActive = curProv === item.provider && curMod === item.model;
+        chip.className = 'conn-model-chip' + (isActive ? ' active' : '');
+        chip.textContent = item.name || item.model;
+        if (item.isDefault) {
+          const tag = document.createElement('span');
+          tag.className = 'conn-dsh-chip-tag';
+          tag.textContent = en() ? 'Default' : '默认';
+          chip.appendChild(tag);
+        }
+        chip.title = `${item.provider} · ${item.model}`;
+        chip.addEventListener('click', () => {
+          $('connProviderInput').value = item.provider;
+          $('connModelInput').value = item.model;
+          if (isAutoConnName($('connNameInput').value)) {
+            $('connNameInput').value = suggestDshConnName(item.provider, item.providerDisplay);
+          }
+          $('connConfirmRouteBox').classList.add('hidden');
+          setProbeStatus('');
+          syncCliSelectFromInputs();
+          renderCliQuickChips(dshOpts);
+          updateCliProbeAvailability();
+          updateCommandPreview();
+        });
+        listEl.appendChild(chip);
+      }
+    } else if (pState.engine === 'codex') {
+      const bundled = pState.inspectCache.codex?.models || [];
+      if (countEl) {
+        countEl.textContent = bundled.length > 0
+          ? (en() ? `${bundled.length} Codex models` : `已读取 ${bundled.length} 个 Codex 模型`)
+          : '';
+        countEl.classList.toggle('hidden', bundled.length === 0);
+      }
+      if (bundled.length === 0) {
+        wrap.classList.add('hidden');
+        return;
+      }
+      wrap.classList.remove('hidden');
+      for (const m of bundled.slice(0, 10)) {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'conn-model-chip' + (curMod === m ? ' active' : '');
+        chip.textContent = m;
+        chip.addEventListener('click', () => {
+          $('connModelInput').value = m;
+          syncCliSelectFromInputs();
+          renderCliQuickChips();
+          updateCommandPreview();
+        });
+        listEl.appendChild(chip);
+      }
+    } else {
+      if (countEl) countEl.classList.add('hidden');
+      wrap.classList.add('hidden');
+    }
+  }
+
   function renderCliModelPicker() {
     const sel = $('connCliModelSelect');
     if (!sel) return;
@@ -595,6 +837,7 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
       customOpt.value = '__custom__';
       customOpt.textContent = en() ? '✎ Custom provider & model…' : '✎ 自定义服务商与模型…';
       sel.appendChild(customOpt);
+      renderCliQuickChips(opts);
     } else if (pState.engine === 'codex') {
       const defOpt = document.createElement('option');
       defOpt.value = 'codex-cli:::';
@@ -611,6 +854,7 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
       customOpt.value = '__custom__';
       customOpt.textContent = en() ? '✎ Enter model ID manually…' : '✎ 手动输入模型 ID…';
       sel.appendChild(customOpt);
+      renderCliQuickChips();
     }
   }
 
@@ -700,11 +944,8 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
     $('connApiProbeBtn').classList.toggle('hidden', !isApi);
     $('connDeleteBtn').classList.toggle('hidden', !cur);
     $('connConfirmRouteBox').classList.add('hidden');
+    if (!isApi) $('connModelChips')?.classList.add('hidden');
     pState.confirmRoutePending = false;
-
-    if (!isApi) {
-      renderCliModelPicker();
-    }
 
     if (cur) {
       $('connNameInput').value = cur.name || '';
@@ -740,15 +981,18 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
       $('connEffortSelect').value = 'medium';
     } else {
       const opts = getDshCatalogOptions();
-      const first = opts[0] || { provider: 'deepseek-official', model: 'deepseek-flash' };
-      $('connNameInput').value = first.provider.includes('workbuddy') ? 'WorkBuddy' : 'DSH';
+      const first = opts[0] || { provider: 'deepseek-account', model: 'deepseek-flash', providerDisplay: 'DeepSeek' };
+      $('connNameInput').value = suggestDshConnName(first.provider, first.providerDisplay);
       $('connProviderInput').value = first.provider;
       $('connModelInput').value = first.model;
       $('connEffortSelect').value = '';
     }
 
-    if (!isApi) syncCliSelectFromInputs();
-    if (isApi) {
+    if (!isApi) {
+      renderCliModelPicker();
+      syncCliSelectFromInputs();
+      updateCliProbeAvailability();
+    } else {
       renderApiPresets();
       renderApiModelChips();
       renderCredentialBadge(cur);
@@ -805,6 +1049,7 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
     }
     const cancelBtn = $('connCancelProbeBtn');
     if (cancelBtn) cancelBtn.classList.toggle('hidden', !busy || !checkId);
+    if (!busy) updateCliProbeAvailability();
   }
 
   async function refreshSnapshotAndInspect(forceInspect = false) {
@@ -817,6 +1062,7 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
         codexOverride: Boolean(data.codexOverride),
         preferences: data.preferences || { activeEngine: 'dsh', permissionMode: 'read-only' },
         workbuddyCatalog: data.workbuddyCatalog || [],
+        dshCatalog: data.dshCatalog || null,
       };
       renderSavedPills();
       populateFormFromSelection();
@@ -837,12 +1083,14 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
     try {
       const res = await callConn({ op: 'inspect', engine: eng });
       pState.inspectCache[eng] = res;
-      if (eng === 'dsh' && Array.isArray(res.workbuddyCatalog)) {
-        pState.snapshot.workbuddyCatalog = res.workbuddyCatalog;
+      if (eng === 'dsh') {
+        if (Array.isArray(res.workbuddyCatalog)) pState.snapshot.workbuddyCatalog = res.workbuddyCatalog;
+        if (res.dshCatalog) pState.snapshot.dshCatalog = res.dshCatalog;
       }
       if (pState.engine === eng) {
         renderCliModelPicker();
         syncCliSelectFromInputs();
+        updateCliProbeAvailability();
         renderCliBadge();
       }
     } catch {
@@ -868,6 +1116,7 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
         codexOverride: Boolean(res.codexOverride),
         preferences: res.preferences || pState.snapshot.preferences,
         workbuddyCatalog: res.workbuddyCatalog || pState.snapshot.workbuddyCatalog,
+        dshCatalog: res.dshCatalog || pState.snapshot.dshCatalog,
       };
       if (res.saved?.id) {
         pState.selectedId[pState.engine] = res.saved.id;
@@ -915,6 +1164,7 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
         codexOverride: Boolean(res.codexOverride),
         preferences: res.preferences || pState.snapshot.preferences,
         workbuddyCatalog: res.workbuddyCatalog || pState.snapshot.workbuddyCatalog,
+        dshCatalog: res.dshCatalog || pState.snapshot.dshCatalog,
       };
       pState.selectedId[pState.engine] = '';
       renderSavedPills();
@@ -1052,7 +1302,8 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
     setTxt('connStep1Title', '1. 选择子代理引擎', '1. Select Subagent Engine');
     setTxt('connRescanBtn', '↻ 检测', '↻ Rescan');
     setTxt('connSavedLabel', '已保存方案', 'Saved profiles');
-    setTxt('connCliModelLabel', '2. 选择默认模型并一键测通', '2. Default Model & Quick Probe');
+    setTxt('connCliModelLabel', '2. 选择本机已配置模型并一键测通', '2. Local Configured Models & Quick Probe');
+    setTxt('connCliQuickChipsLabel', '本机已启用 / 桌面默认模型（一键切换）', 'Enabled / Desktop default models (quick switch)');
     setTxt('connApiPresetTitle', '2. 快捷服务商预设（点击自动填入地址）', '2. Provider Presets (Auto-fill Base URL)');
     setTxt('connNameLabel', '连接名称', 'Connection Name');
     setTxt('connProviderLabel', '服务商 ID', 'Provider ID');
@@ -1193,9 +1444,15 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
         const mod = val.slice(sep + 3);
         $('connProviderInput').value = prov;
         $('connModelInput').value = mod;
-        if (pState.engine === 'dsh' && !$('connNameInput').value.trim()) {
-          $('connNameInput').value = prov.includes('workbuddy') ? 'WorkBuddy' : 'DSH';
+        if (pState.engine === 'dsh' && isAutoConnName($('connNameInput').value)) {
+          const hit = getDshCatalogOptions().find((o) => o.provider === prov && o.model === mod);
+          $('connNameInput').value = suggestDshConnName(prov, hit?.providerDisplay || '');
         }
+        $('connConfirmRouteBox').classList.add('hidden');
+        setProbeStatus('');
+        if (pState.engine === 'dsh') renderCliQuickChips(getDshCatalogOptions());
+        else if (pState.engine === 'codex') renderCliQuickChips();
+        updateCliProbeAvailability();
         updateCommandPreview();
       }
     });
@@ -1220,13 +1477,22 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
     });
 
     $('connModelInput')?.addEventListener('input', () => {
-      if (pState.engine !== 'api') syncCliSelectFromInputs();
-      else renderApiModelChips();
+      if (pState.engine !== 'api') {
+        syncCliSelectFromInputs();
+        renderCliQuickChips(pState.engine === 'dsh' ? getDshCatalogOptions() : []);
+        updateCliProbeAvailability();
+      } else {
+        renderApiModelChips();
+      }
       updateCommandPreview();
     });
 
     $('connProviderInput')?.addEventListener('input', () => {
-      if (pState.engine !== 'api') syncCliSelectFromInputs();
+      if (pState.engine !== 'api') {
+        syncCliSelectFromInputs();
+        renderCliQuickChips(pState.engine === 'dsh' ? getDshCatalogOptions() : []);
+        updateCliProbeAvailability();
+      }
       updateCommandPreview();
     });
 

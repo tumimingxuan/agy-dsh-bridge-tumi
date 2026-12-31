@@ -389,3 +389,168 @@ export function discoverWorkBuddyModels(env = process.env) {
   }
   return regions;
 }
+
+function safeDisplayLabel(raw, fallback) {
+  const s = String(raw || '').replace(/[\r\n\t]+/g, ' ').trim();
+  if (!s || /^(?:sk-|ghp_|gho_|xox|AIza|Bearer\s)/i.test(s)) return fallback;
+  return s.slice(0, 80);
+}
+
+/**
+ * Safely read ALL non-secret models configured in local DeepSeek Harness (`~/.dsh`):
+ * - Desktop active default (`agent-default-model` in profiles/desktop/cordis.patch.yml)
+ * - WorkBuddy CN/Intl enabled + catalog models (`~/.dsh/dsh-workbuddy/enabled-*.json`, `catalog-*.json`)
+ * - Legacy `dsh-connect-workbuddy` entries in `cordis.patch.yml`
+ * - Custom providers under `llm-pi-ai` (`providers.<id>.displayName` + `models[].id/name`)
+ * - Official models under `llm-deepseek` + built-in native DeepSeek official models
+ * Strictly ignores apiKey, token, secret, headers, baseURL, credentials.json, .credentials.yaml, and accounts-*.json.
+ */
+export function discoverDshCatalog(env = process.env) {
+  const userHome = env.USERPROFILE || env.HOME || os.homedir();
+  const dshHome = env.DSH_HOME || path.join(userHome, '.dsh');
+  const workbuddy = discoverWorkBuddyModels(env);
+  const desktopDefault = { provider: '', model: '' };
+  const customMap = new Map();
+  const officialMap = new Map([
+    ['deepseek-flash', { id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash' }],
+    ['deepseek-v4-pro', { id: 'deepseek-v4-pro', name: 'DeepSeek-V4-Pro' }],
+  ]);
+
+  const legacyWb = new Map();
+  const profiles = ['desktop', 'headless', 'web'];
+  for (const prof of profiles) {
+    const patchPath = path.join(dshHome, 'profiles', prof, 'cordis.patch.yml');
+    let txt = '';
+    try {
+      const stat = fs.statSync(patchPath);
+      if (!stat.isFile() || stat.size > 4 * 1024 * 1024) continue;
+      txt = fs.readFileSync(patchPath, 'utf8');
+    } catch { continue; }
+
+    let topId = '';
+    let piProvider = '';
+    let piDisplay = '';
+    let curPiModel = null;
+    let wbRegion = '';
+    let curWbModel = null;
+    let curOfficialModel = null;
+
+    for (const ln of txt.split(/\r?\n/)) {
+      if (ln.length > 512) continue;
+      const topM = /^- id:\s*([^\s#]+)/.exec(ln);
+      if (topM) {
+        topId = topM[1].trim();
+        piProvider = '';
+        piDisplay = '';
+        curPiModel = null;
+        wbRegion = '';
+        curWbModel = null;
+        curOfficialModel = null;
+        continue;
+      }
+
+      if (topId === 'agent-default-model' && prof === 'desktop') {
+        const pm = /^\s+provider:\s*["']?([^"'\s#]+)["']?/.exec(ln);
+        if (pm && IDENTIFIER.test(pm[1])) desktopDefault.provider = pm[1];
+        const mm = /^\s+model:\s*["']?([^"'\s#]+)["']?/.exec(ln);
+        if (mm && IDENTIFIER.test(mm[1])) desktopDefault.model = mm[1];
+        continue;
+      }
+
+      if (topId === 'llm-pi-ai') {
+        const provM = /^      ([A-Za-z0-9_@./-]+):\s*$/.exec(ln);
+        if (provM && IDENTIFIER.test(provM[1])) {
+          piProvider = provM[1];
+          piDisplay = piProvider;
+          curPiModel = null;
+          if (!customMap.has(piProvider)) {
+            customMap.set(piProvider, { provider: piProvider, displayName: piProvider, models: [] });
+          }
+          continue;
+        }
+        const dispM = /^        displayName:\s*["']?([^"'\r\n]+?)["']?\s*$/.exec(ln);
+        if (dispM && piProvider && customMap.has(piProvider)) {
+          piDisplay = safeDisplayLabel(dispM[1], piProvider);
+          customMap.get(piProvider).displayName = piDisplay;
+          continue;
+        }
+        const mId = /^          - id:\s*["']?([^"'\s#]+)["']?/.exec(ln);
+        if (mId && piProvider && IDENTIFIER.test(mId[1])) {
+          const entry = customMap.get(piProvider);
+          if (entry && !entry.models.some((x) => x.id === mId[1])) {
+            curPiModel = { id: mId[1], name: mId[1] };
+            entry.models.push(curPiModel);
+          } else {
+            curPiModel = null;
+          }
+          continue;
+        }
+        if (curPiModel) {
+          const mName = /^            name:\s*["']?([^"'\r\n]+?)["']?\s*$/.exec(ln);
+          if (mName) curPiModel.name = safeDisplayLabel(mName[1], curPiModel.id);
+        }
+        continue;
+      }
+
+      if (topId === 'dsh-connect-workbuddy') {
+        if (/^      global:\s*$/.test(ln)) { wbRegion = 'workbuddy-global'; curWbModel = null; continue; }
+        if (/^      cn:\s*$/.test(ln)) { wbRegion = 'workbuddy'; curWbModel = null; continue; }
+        const mId = /^          - id:\s*["']?([^"'\s#]+)["']?/.exec(ln);
+        if (mId && wbRegion && IDENTIFIER.test(mId[1])) {
+          if (!legacyWb.has(wbRegion)) legacyWb.set(wbRegion, []);
+          const arr = legacyWb.get(wbRegion);
+          if (!arr.some((x) => x.id === mId[1])) {
+            curWbModel = { id: mId[1], name: mId[1], credits: '', enabled: true };
+            arr.push(curWbModel);
+          } else {
+            curWbModel = null;
+          }
+          continue;
+        }
+        if (curWbModel) {
+          const mName = /^            name:\s*["']?([^"'\r\n]+?)["']?\s*$/.exec(ln);
+          if (mName) curWbModel.name = safeDisplayLabel(mName[1], curWbModel.id);
+          const cm = /^            creditMultiplier:\s*([0-9.]+)/.exec(ln);
+          if (cm) curWbModel.credits = `${cm[1]}x`;
+        }
+        continue;
+      }
+
+      if (topId === 'llm-deepseek') {
+        const mId = /^      - id:\s*["']?([^"'\s#]+)["']?/.exec(ln);
+        if (mId && IDENTIFIER.test(mId[1])) {
+          const existing = officialMap.get(mId[1]) || { id: mId[1], name: mId[1] };
+          officialMap.set(mId[1], existing);
+          curOfficialModel = existing;
+          continue;
+        }
+        if (curOfficialModel) {
+          const mName = /^        name:\s*["']?([^"'\r\n]+?)["']?\s*$/.exec(ln);
+          if (mName) curOfficialModel.name = safeDisplayLabel(mName[1], curOfficialModel.id);
+        }
+      }
+    }
+  }
+
+  for (const [legacyProv, models] of legacyWb.entries()) {
+    if (models.length === 0) continue;
+    const region = legacyProv === 'workbuddy' ? 'cn' : 'intl';
+    if (!workbuddy.some((w) => w.region === region)) {
+      workbuddy.push({ region, provider: legacyProv, models: models.slice(0, 60) });
+    }
+  }
+
+  const customProviders = [...customMap.values()]
+    .filter((p) => p.models.length > 0)
+    .map((p) => ({ ...p, models: p.models.slice(0, 60) }));
+  const officialModels = [...officialMap.values()].slice(0, 20);
+  const wbCount = workbuddy.reduce((sum, r) => sum + (r.models?.length || 0), 0);
+  const customCount = customProviders.reduce((sum, p) => sum + (p.models?.length || 0), 0);
+  return {
+    desktopDefault,
+    workbuddy,
+    customProviders,
+    officialModels,
+    totalModels: wbCount + customCount + officialModels.length * 2,
+  };
+}

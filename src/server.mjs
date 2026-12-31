@@ -14,6 +14,7 @@ import {
   assertFields,
   ConnectionError,
   createConnectionStore,
+  discoverDshCatalog,
   discoverWorkBuddyModels,
 } from './connections.mjs';
 import { createConnectionChecks } from './connection-checks.mjs';
@@ -94,11 +95,15 @@ async function handleAppConnectionAction(body) {
   const allowedKeys = op === 'set-preferences' ? ['op', 'activeEngine', 'permissionMode'] : ['op', ...requiredFields];
   assertFields(body, allowedKeys);
   const { store, checks } = getConnectionRuntime();
-  const buildListPayload = () => ({
-    ...store.list(),
-    preferences: store.preferences(),
-    workbuddyCatalog: discoverWorkBuddyModels(),
-  });
+  const buildListPayload = () => {
+    const dshCatalog = discoverDshCatalog();
+    return {
+      ...store.list(),
+      preferences: store.preferences(),
+      workbuddyCatalog: dshCatalog.workbuddy,
+      dshCatalog,
+    };
+  };
   switch (op) {
     case 'list':
       return buildListPayload();
@@ -116,9 +121,11 @@ async function handleAppConnectionAction(body) {
       return { preferences: store.setPreferences({ activeEngine: body.activeEngine, permissionMode: body.permissionMode }) };
     case 'inspect': {
       const inspected = await checks.inspect(body.engine);
-      return body.engine === 'dsh'
-        ? { ...inspected, workbuddyCatalog: discoverWorkBuddyModels() }
-        : inspected;
+      if (body.engine === 'dsh') {
+        const dshCatalog = discoverDshCatalog();
+        return { ...inspected, workbuddyCatalog: dshCatalog.workbuddy, dshCatalog };
+      }
+      return inspected;
     }
     case 'validate': {
       const config = store.resolveDraft(body.draft);
@@ -335,7 +342,7 @@ function buildStatePayload(missionId, sinceLine = 0, transcriptCursor = '') {
 const server = new Server(
   {
     name: 'dsh-bridge-monitor',
-    version: '1.3.0',
+    version: '1.3.1',
   },
   {
     capabilities: {

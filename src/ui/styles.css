@@ -942,7 +942,7 @@ a { color: var(--info); text-underline-offset: .16em; }
   border-block-start: 1px solid var(--edge);
   background: var(--surface);
 }
-.app-shell .hidden, .composer-bar[hidden] { display: none; }
+.hidden, [hidden], .app-shell .hidden, .composer-bar[hidden] { display: none !important; }
 .composer-input { inline-size: 100%; min-block-size: 46px; max-block-size: 24vh; padding: 6px 8px; resize: vertical; font-size: .8rem; }
 .composer-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px 8px; }
 .composer-status { flex: 1 1 9ch; min-inline-size: 0; color: var(--status-color, var(--muted)); font-size: .73rem; }
@@ -1333,7 +1333,18 @@ a { color: var(--info); text-underline-offset: .16em; }
   font-weight: 680;
   white-space: nowrap;
 }
-.conn-probe-btn:hover, .conn-primary-btn:hover { filter: brightness(1.08); }
+.conn-probe-btn:hover:not(:disabled), .conn-primary-btn:hover:not(:disabled) { filter: brightness(1.08); }
+.conn-probe-btn:disabled, .conn-primary-btn:disabled { opacity: .48; cursor: not-allowed; filter: none; }
+.conn-quick-chips-wrap { margin-top: 8px; display: grid; gap: 5px; }
+.conn-quick-chips-label { font-size: .72rem; color: var(--muted); }
+.conn-dsh-chip-tag {
+  font-size: .64rem;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--success) 20%, transparent);
+  color: var(--success);
+  margin-left: 4px;
+}
 .conn-danger-btn { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--edge)); }
 .conn-form-card {
   padding: 13px 14px;
