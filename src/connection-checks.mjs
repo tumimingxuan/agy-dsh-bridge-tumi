@@ -30,10 +30,33 @@ function cliEntry(engine, store, env) {
   if (engine === 'codex') {
     const override = store.codexPath();
     const cli = detectCodexCli({ customPath: override, env, inspectDesktopConfig: false });
-    if (!cli.installed || (override && cli.source !== 'custom')) return null;
-    return { ...resolveCodexCommand(cli.binPath), source: cli.source };
+    if (override && cli.source !== 'custom') return { source: 'custom-unavailable' };
+    if (!cli.installed) return null;
+    try { return { ...resolveCodexCommand(cli.binPath), source: cli.source }; }
+    catch { return { source: 'wrapper' }; }
   }
   return resolveDshCommand({ env });
+}
+
+function compareDispatch(engine, status, env) {
+  const { source, version } = status;
+  // Windows desktop discovery for dispatch can also consult the user's Codex
+  // configuration. Settings deliberately does not open that file.
+  const sameLookup = engine === 'dsh' || process.platform !== 'win32' ||
+    !['desktop-app', 'none', 'wrapper'].includes(source);
+  return {
+    dispatch: {
+      source: sameLookup ? source : 'unknown', version: sameLookup ? version : '',
+      profile: engine === 'dsh' ? 'dispatch-dsh' : 'dispatch-codex',
+      loginContext: engine === 'dsh' ? 'dsh-home' : 'codex-home',
+    },
+    settings: {
+      source, version, profile: engine === 'dsh' ? 'isolated-dsh' : 'isolated-codex',
+      loginContext: engine === 'dsh' ? 'workbuddy-environment' : 'chatgpt-preflight',
+      homeSelection: env[engine === 'dsh' ? 'DSH_HOME' : 'CODEX_HOME'] ? 'explicit-home' : 'default-home',
+    },
+    supportedVersion: probeVersions[engine],
+  };
 }
 
 function accountHome(engine, env) {
@@ -189,7 +212,7 @@ export function createConnectionChecks({ store, timeout = 20_000, env = process.
         }
         catch (error) { currentRoute = error instanceof ConnectionError ? error.code : 'ISOLATION_UNAVAILABLE'; }
       }
-      return { ...status, currentRoute };
+      return { ...status, currentRoute, comparison: compareDispatch(engine, status, env) };
     },
     cancel(id) {
       if (active && active.id === id) active.abort.abort(new ConnectionError('CANCELLED'));
@@ -213,10 +236,14 @@ export function createConnectionChecks({ store, timeout = 20_000, env = process.
       const timer = setTimeout(() => abort.abort(new ConnectionError('TIMED_OUT')), timeout);
       let code;
       let sourceReason;
+      let configDifferences;
       let models;
       let cleanup;
       let terminal = 'not_observed';
-      let observedModel;
+      let comparison;
+      let evidence = {
+        login: 'unknown', command: 'not_started', modelResponse: 'unknown', route: 'unknown', billing: 'unknown',
+      };
       let directoryCleanup;
       let profileCleanup;
       let requestStatus = isCurrentRoute ? 'not_sent' : undefined;
@@ -234,21 +261,25 @@ export function createConnectionChecks({ store, timeout = 20_000, env = process.
             throw new ConnectionError('INVALID_MODEL');
           }
           const home = accountHome(route.engine, env);
-          ({ code, sourceReason, cleanup, terminal, observedModel, profileCleanup,
-            request: requestStatus } = await withEmptyDirectory(async (root) => {
+          await withEmptyDirectory(async (root) => {
             const entry = cliEntry(route.engine, store, env);
-            if (!entry?.cmd) throw new ConnectionError(entry ? 'ISOLATION_UNAVAILABLE' : 'NOT_INSTALLED');
-            const discovery = await makeCliSandbox(route.engine, entry, path.join(root, 'inspect'), env);
+            const discovery = entry?.cmd ? await makeCliSandbox(route.engine, entry, path.join(root, 'inspect'), env) : undefined;
             const status = await inspectEntry(route.engine, entry, discovery, { catalog: false, signal: abort.signal });
+            comparison = compareDispatch(route.engine, status, env);
+            comparison.settings.model = route.model ? 'explicit-model' : 'isolated-default-model';
+            comparison.dispatch.model = route.model ? 'explicit-model' : 'dispatch-default-model';
+            if (!entry?.cmd) throw new ConnectionError(entry ? 'ISOLATION_UNAVAILABLE' : 'NOT_INSTALLED');
             const capability = currentCapability(status);
             if (capability !== 'AVAILABLE' && capability !== 'SIMULATION_AVAILABLE') throw new ConnectionError(capability);
             const assets = await makeCliSandbox(route.engine, entry, path.join(root, 'run'), env);
-            return runCurrentRoute({
+            const result = await runCurrentRoute({
               entry, assets, route, home, plugin: route.engine === 'dsh' ? workBuddyEntry(home) : '',
               signal: abort.signal, selectionCurrent, expectedDshProfile, expectedWorkBuddy, simulation,
               policyKnown: () => policyKnown(env),
             });
-          }, (status) => { directoryCleanup = status; }));
+            ({ code, sourceReason, configDifferences, cleanup, terminal, profileCleanup, request: requestStatus } = result);
+            evidence = { ...evidence, ...result.evidence };
+          }, (status) => { directoryCleanup = status; });
         } else if (connection.engine === 'api') {
           code = await withEmptyDirectory(() => testApi(connection, abort.signal));
         } else {
@@ -279,16 +310,18 @@ export function createConnectionChecks({ store, timeout = 20_000, env = process.
       } else if (!selectionCurrent()) {
         code = 'STALE_CONFIG';
         terminal = 'superseded';
-        observedModel = undefined;
+        evidence.modelResponse = 'unknown';
       }
       return { id, revision: input.revision ?? 0, engine: connection.engine,
         model: redactSecret(connection.model, connection.apiKey), code,
         at: new Date(started).toISOString(), durationMs: Date.now() - started,
-        ...(isCurrentRoute ? { route: connection.provider, terminal, fallback: 'disabled',
+        ...(isCurrentRoute ? { route: connection.provider, terminal, fallback: 'disabled', evidence,
+          evidenceContext: simulation ? 'simulation' : 'local-client',
           request: requestStatus, dispatches: requestStatus === 'launched' ? 1 : 0,
+          ...(comparison ? { comparison } : {}),
           ...(code === 'WORKBUDDY_SOURCE_UNVERIFIED' && sourceReason ? { sourceReason } : {}),
+          ...(code === 'WORKBUDDY_CONFIG_MISMATCH' && configDifferences ? { configDifferences } : {}),
           ...(profileCleanup ? { profileCleanup } : {}),
-          ...(safeId.test(observedModel || '') ? { observedModel } : {}),
           ...(directoryCleanup ? { directoryCleanup } : {}) } : {}),
         ...(models && code === 'OK' ? { models } : {}), ...(cleanup ? { cleanup } : {}) };
     },

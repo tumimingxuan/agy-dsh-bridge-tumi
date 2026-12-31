@@ -50,6 +50,49 @@ const labels = {
   keySave: ['新密钥待提交', 'New key pending'], cleanup: ['清理', 'Cleanup'], cleanupWarn: ['清理未确认', 'Cleanup unconfirmed'],
   keyExpired: ['草稿密钥已过期，请重新输入', 'Draft key expired. Enter it again'],
   localAborted: ['本机请求已中止', 'Local request aborted'],
+  normalDispatch: ['正常派单', 'Normal dispatch'],
+  settingsRoute: ['设置页测试', 'Settings probe'],
+  supportedPath: ['受支持的入口', 'Supported launch path'],
+  dshSelection: ['DSH Desktop 或 npm。可在启动 Bridge 的环境中用 DSH_INSTALL_DIR 选择 Desktop，或用 DSH_CMD 选择已审核的入口，然后重新检测。', 'DSH Desktop or npm. Select Desktop with DSH_INSTALL_DIR or a reviewed entry with DSH_CMD in the Bridge launch environment, then rescan.'],
+  codexSelection: ['Codex Desktop 内置 CLI 或独立 CLI。可用终端命令 npm run connections -- --select-codex 选择可信路径，然后重新检测。', 'Bundled Codex Desktop CLI or standalone CLI. Run npm run connections -- --select-codex to select a trusted path, then rescan.'],
+  'dispatch-dsh': ['WorkBuddy 使用 headless，其他路线由派单参数选择', 'WorkBuddy uses headless. Other routes use the dispatch profile.'],
+  'isolated-dsh': ['临时 headless 配置档', 'Temporary headless profile'],
+  'dispatch-codex': ['常规 CLI 用户配置', 'Normal CLI user configuration'],
+  'isolated-codex': ['临时会话，忽略用户配置', 'Ephemeral session, ignores user configuration'],
+  'dsh-home': ['沿用派单的 DSH 环境，登录未知', 'Dispatch DSH environment, sign-in unknown'],
+  'codex-home': ['沿用派单的 Codex 环境，登录未知', 'Dispatch Codex environment, sign-in unknown'],
+  'workbuddy-environment': ['使用 DSH 主目录内插件，登录未知', 'Uses the plugin in the DSH home, sign-in unknown'],
+  'chatgpt-preflight': ['确认后检查 ChatGPT 登录方式', 'Checks for ChatGPT login after confirmation'],
+  'explicit-home': ['进程指定主目录', 'Process-selected home'],
+  'default-home': ['默认主目录', 'Default home'],
+  'explicit-model': ['显式选择时使用该模型 ID', 'Uses the model ID when explicitly selected'],
+  'dispatch-default-model': ['由日常配置决定默认模型', 'Normal configuration selects the default model'],
+  'isolated-default-model': ['隔离默认模型可能与日常默认不同', 'The isolated default model may differ from the normal default'],
+  'custom-unavailable': ['所选路径不可用', 'Selected path unavailable'],
+  commandEvidence: ['命令完成', 'Command completion'],
+  modelEvidence: ['模型响应', 'Model response'],
+  routeEvidence: ['可信路由核实', 'Trusted route verification'],
+  billingEvidence: ['计费核实', 'Billing verification'],
+  cli_reported_chatgpt: ['CLI 报告 ChatGPT 登录', 'CLI reports ChatGPT sign-in'],
+  cli_reported_signed_out: ['CLI 报告未登录', 'CLI reports signed out'],
+  cli_reported_other_mode: ['CLI 报告其他认证方式', 'CLI reports a different sign-in mode'],
+  not_started: ['未启动模型命令', 'Model command not started'],
+  exited_zero: ['正常退出（代码 0）', 'Exited with status 0'],
+  failed: ['命令失败', 'Command failed'],
+  interrupted: ['命令中断', 'Command interrupted'],
+  cli_reported: ['CLI 报告有效终态和短回复，模型身份未知', 'CLI reported a valid terminal event and short reply. Model identity unknown.'],
+  simulated: ['仅观察到虚构回复', 'Fictional response observed'],
+  fixtureEvidence: ['离线模拟', 'Offline simulation'],
+  baseline_entry: ['基准插件入口无法核实', 'Unverified baseline plugin entry'],
+  plugin_entry: ['生效插件入口无法核实', 'Unverified effective plugin entry'],
+  row_membership: ['生效行增减', 'Effective rows added or removed'],
+  row_order: ['生效行顺序', 'Effective row order'],
+  plugin_configuration: ['插件设置', 'Plugin settings'],
+  route_configuration: ['模型与路由设置', 'Model and routing settings'],
+  tool_configuration: ['工具与扩展设置', 'Tool and extension settings'],
+  auth_configuration: ['鉴权相关设置', 'Authentication-related settings'],
+  runtime_configuration: ['运行与会话设置', 'Runtime and session settings'],
+  other_configuration: ['其他生效设置', 'Other effective settings'],
 };
 
 const errors = {
@@ -78,7 +121,6 @@ const errors = {
   SUBSCRIPTION_AUTH_STORE_UNVERIFIED: ['无法唯一确认 Codex 当前使用的订阅认证来源。', 'The current Codex subscription credential source could not be uniquely identified.'],
   CONFIRMATION_REQUIRED: ['请先确认本次测试。', 'Confirm this test first.'],
   SIMULATED_OK: ['模拟通过', 'Simulation passed'],
-  CURRENT_ROUTE_OK: ['真实当前路由已验证', 'Live current route verified'],
   ROUTE_UNVERIFIED: ['调用成功，路由未核实', 'Call succeeded, route unverified'],
   PLUGIN_DISABLED: ['WorkBuddy 插件不可用或未启用', 'WorkBuddy plugin is unavailable or disabled'],
   CREDITS_EXHAUSTED: ['积分或额度不足', 'Credits or allowance exhausted'],
@@ -302,13 +344,43 @@ function renderHealth() {
 
 function resultText(value) {
   return value ? [tr(value.code === 'WORKBUDDY_SOURCE_UNVERIFIED' && Object.hasOwn(errors, value.sourceReason) ?
-    value.sourceReason : value.code), value.observedModel, value.at ? new Date(value.at).toLocaleString(lang) : '',
+    value.sourceReason : value.code), ...(value.configDifferences || []).map(tr),
+    value.at ? new Date(value.at).toLocaleString(lang) : '',
     Number.isFinite(value.durationMs) ? value.durationMs + ' ms' : '',
     value.cleanup ? tr(value.cleanup.reason === 'local_request_aborted' ? 'localAborted' :
       value.cleanup.status === 'confirmed' ? 'probeCleanupConfirmed' : 'cleanupWarn') : '',
     value.directoryCleanup ? tr(value.directoryCleanup === 'confirmed' ? 'directoryRemoved' : 'cleanupWarn') : '',
     value.profileCleanup ? tr(value.profileCleanup === 'confirmed' ? 'profileRemoved' : 'cleanupWarn') : '',
   ].filter(Boolean).join(' · ') : tr('notTested');
+}
+
+function renderRoute(comparison, hasModel) {
+  const sources = {
+    'desktop-app': engine === 'dsh' ? 'DSH Desktop' : 'Codex Desktop CLI',
+    npm: 'npm', path: 'PATH', 'npm-global': 'npm', 'pnpm-global': 'pnpm', 'bun-global': 'Bun',
+    homebrew: 'Homebrew', 'usr-local': 'usr-local', 'local-bin': 'local-bin',
+    env: 'CODEX_CMD', configured: 'DSH_CMD', custom: 'Codex CLI', wrapper: tr('ISOLATION_UNAVAILABLE'),
+    none: tr('notInstalled'), unknown: tr('unknown'), 'custom-unavailable': tr('custom-unavailable'),
+  };
+  for (const [key, id] of [['dispatch', 'normalDispatch'], ['settings', 'settingsRoute']]) {
+    const side = comparison?.[key];
+    const model = side?.model || (hasModel ? 'explicit-model' : engine === 'codex' ?
+      (key === 'dispatch' ? 'dispatch-default-model' : 'isolated-default-model') : '');
+    $(id).textContent = side ? [sources[side.source] || tr('unknown'), tr('version') + ' ' + (side.version || tr('unknown')),
+      tr(side.profile), tr(side.loginContext), side.homeSelection && tr(side.homeSelection), model && tr(model)]
+      .filter(Boolean).join(' · ') : tr('unknown');
+  }
+  $('supportedPath').textContent = comparison ?
+    [comparison.supportedVersion, tr(engine === 'dsh' ? 'dshSelection' : 'codexSelection')].join(' · ') : tr('unknown');
+}
+
+function renderEvidence(receipt) {
+  for (const [key, id] of [['login', 'Login'], ['command', 'Command'], ['modelResponse', 'ModelResponse'],
+    ['route', 'Route'], ['billing', 'Billing']]) {
+    const value = receipt?.evidence?.[key] || 'unknown';
+    $('evidence' + id).textContent = receipt?.evidenceContext === 'simulation' && value !== 'unknown' && value !== 'simulated' ?
+      tr('fixtureEvidence') + ' · ' + tr(value) : tr(value);
+  }
 }
 
 function renderDraft() {
@@ -372,6 +444,10 @@ function renderDraft() {
   $('currentResult').textContent = pending?.kind === 'current-route' ? tr('working') :
     lastCurrent?.request === 'not_sent' ? [resultText(lastCurrent), tr('currentBlocked')].join(' · ') :
       !currentReady && (currentAvailability || capability?.error) ? tr('currentBlocked') : resultText(lastCurrent);
+  if (!api) {
+    renderRoute(lastCurrent?.comparison || capability?.comparison, model.trim() && model.trim() !== 'default');
+    renderEvidence(lastCurrent);
+  }
   $('target').textContent = [api ? $('baseUrl').value : (hasProbeKeyMode ? route : provider || engine), model || tr('inherit'),
     ...(engine === 'dsh' && provider ? [tr('cliRoute') + ' ' + tr(provider.startsWith('@huai_xin/dsh-workbuddy/') ? 'plugin' : 'direct')] : [])]
     .filter(Boolean).join(' · ');

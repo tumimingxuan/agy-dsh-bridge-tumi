@@ -602,19 +602,24 @@ export async function testCurrentRoutes(dir) {
       assert.equal(result.request, 'not_sent');
       assert.equal(result.dispatches, 0);
       assert.equal(result.sourceReason, sourceReason);
+      assert.equal(result.evidence.command, 'not_started');
+      assert.equal(result.evidence.route, 'unknown');
+      assert.equal(result.evidence.billing, 'unknown');
+      return result;
     };
     const homePatch = path.join(cli.testHome, 'cordis.patch.yml');
     const benign = { id: 'agent-default-model', config: { provider: workbuddy.provider, model: 'other-default' } };
     const insert = (id, name) => ({ insert: [{ id, name }] });
     const plugin = insert('dsh-workbuddy', pathToFileURL(cli.pluginEntry).href);
     const unequal = [
-      [insert('extra-fixture', 'SYNTHETIC_DO_NOT_DISPLAY_ACCOUNT')],
-      [insert('dsh-workbuddy', 'fictional-different-source')],
-      [{ id: 'session', config: { sensitive: 'SYNTHETIC_DO_NOT_DISPLAY_ACCOUNT' } }],
-      [{ id: 'tool-bash', config: { fixture: 'SYNTHETIC_DO_NOT_DISPLAY_ACCOUNT' }, disabled: false }],
+      [[insert('extra-fixture', 'SYNTHETIC_DO_NOT_DISPLAY_ACCOUNT')], ['row_membership', 'other_configuration']],
+      [[insert('dsh-workbuddy', 'fictional-different-source')], ['plugin_entry']],
+      [[{ id: 'session', config: { sensitive: 'SYNTHETIC_DO_NOT_DISPLAY_ACCOUNT' } }], ['runtime_configuration']],
+      [[{ id: 'tool-bash', config: { fixture: 'SYNTHETIC_DO_NOT_DISPLAY_ACCOUNT' }, disabled: false }], ['tool_configuration']],
     ];
     const uncertain = [JSON.stringify([plugin, plugin]), 'not a patch list'];
-    for (const [patch, code] of [...unequal.map((rows) => [JSON.stringify(rows), 'WORKBUDDY_CONFIG_MISMATCH']),
+    for (const [patch, code, categories] of [...unequal.map(([rows, categories]) =>
+      [JSON.stringify(rows), 'WORKBUDDY_CONFIG_MISMATCH', categories]),
       ...uncertain.map((value) => [value, 'WORKBUDDY_CONFIG_UNVERIFIED'])]) {
       fs.writeFileSync(homePatch, patch, { flag: 'wx' });
       try {
@@ -622,7 +627,7 @@ export async function testCurrentRoutes(dir) {
         assert.equal(body.currentRoute, 'WORKBUDDY_LOCAL_CHECK_REQUIRED');
         assert.equal(body.probe, 'AVAILABLE');
         assert.ok(!JSON.stringify(body).includes('SYNTHETIC_DO_NOT_DISPLAY_ACCOUNT'));
-        await block(live, workbuddy, code);
+        assert.deepEqual((await block(live, workbuddy, code)).configDifferences, categories);
         assert.equal(fs.readFileSync(homePatch, 'utf8'), patch);
       } finally { fs.unlinkSync(homePatch); }
     }
@@ -843,6 +848,14 @@ export async function testCurrentRoutes(dir) {
       assert.equal(body.request, 'launched');
       assert.equal(body.dispatches, 1);
       assert.equal(body.observedModel, undefined);
+      assert.equal(body.evidenceContext, 'simulation');
+      assert.deepEqual(body.evidence, {
+        login: draft.engine === 'dsh' ? 'unknown' : 'cli_reported_chatgpt',
+        command: 'exited_zero', modelResponse: 'simulated', route: 'unknown', billing: 'unknown',
+      });
+      assert.equal(body.comparison.settings.version, draft.engine === 'dsh' ? '0.4.0-rc.2' : '0.180.0');
+      assert.equal(body.comparison.settings.model, draft.model ? 'explicit-model' : 'isolated-default-model');
+      assert.equal(body.comparison.dispatch.model, draft.model ? 'explicit-model' : 'dispatch-default-model');
       assert.equal(cli.currentCalls.length, count + 1);
       const { payload, authorization, apiKey } = cli.currentCalls.at(-1);
       assert.equal(payload.prompt, PROBE_PROMPT);
@@ -905,13 +918,20 @@ export async function testCurrentRoutes(dir) {
       for (const [mode, code, terminal] of [['incomplete', 'PROTOCOL_ERROR', 'invalid'], ['bad-reply', 'PROTOCOL_ERROR', 'invalid'],
         ['unknown', 'SIMULATED_OK', 'completed'], ['wrong', 'SIMULATED_OK', 'completed']]) {
         cli.setCurrentBehavior(mode);
-        expect((await request(draft)).body, code, terminal);
+        const { body } = await request(draft);
+        expect(body, code, terminal);
+        assert.equal(body.evidence.modelResponse, terminal === 'invalid' ? 'unknown' : 'simulated');
+        assert.equal(body.evidence.command, 'exited_zero');
       }
     }
     cli.setCurrentBehavior('wrong');
     for (const draft of [workbuddy, subscription]) {
       assert.equal((await live.inspect(draft.engine)).currentRoute, 'AVAILABLE');
-      expect(await live.run('current-route', draft, randomUUID()), 'ROUTE_UNVERIFIED', 'completed');
+      const result = await live.run('current-route', draft, randomUUID());
+      expect(result, 'ROUTE_UNVERIFIED', 'completed');
+      assert.equal(result.evidence.modelResponse, 'cli_reported');
+      assert.equal(result.evidence.route, 'unknown');
+      assert.equal(result.evidence.billing, 'unknown');
     }
     for (const mode of ['cancel', 'timeout', 'stale']) {
       cli.setCurrentBehavior('hold');

@@ -4,6 +4,7 @@ import { realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { classifyWorkBuddyConfig } from './workbuddy-config-evidence.mjs';
 
 // This process owns the config dump buffers. Its only output is an enumerated verdict.
 const execute = promisify(execFile);
@@ -110,14 +111,21 @@ async function verify(options) {
     }
   };
   const expected = await canonicalWorkBuddy(await dump(baselineHome, overlay, [overlay]), options);
-  if (expected === null) return 'MISMATCH';
+  if (expected === null) return 'MISMATCH baseline_entry';
+  const compare = async (rows, match) => {
+    const observed = await canonicalWorkBuddy(rows, options);
+    if (observed === null) return 'MISMATCH plugin_entry';
+    if (observed === expected) return match;
+    const categories = classifyWorkBuddyConfig(expected, observed);
+    return categories.length ? 'MISMATCH ' + categories.join(',') : 'MISMATCH other_configuration';
+  };
   return withPatchLock(homePatch, async () => {
     const existing = await dump(home, existingOverlay, [existingOverlay, homePatch]);
     if (existing.ids.has('dsh-workbuddy')) {
-      return await canonicalWorkBuddy(existing, options) === expected ? 'EXISTING' : 'MISMATCH';
+      return compare(existing, 'EXISTING');
     }
     const inserted = await dump(home, overlay, [overlay, homePatch]);
-    return await canonicalWorkBuddy(inserted, options) === expected ? 'INSERTED' : 'MISMATCH';
+    return compare(inserted, 'INSERTED');
   });
 }
 

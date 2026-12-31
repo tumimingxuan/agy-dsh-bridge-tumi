@@ -1,0 +1,64 @@
+Round 6 offline verification / ???????
+
+Windows x64, Node.js 24.22.0, Bridge 1.2.0, Chrome 159.0.8154.113, Edge 159.0.4402.78
+Both clean source archives installed lockfile dependencies with npm ci --offline --ignore-scripts.
+Clean builds: 1,719,264 bytes each (1,678.97 KiB); physical 230 ms; junction 248 ms.
+app.html SHA-256: c6659fcf9012b35252b86f4f6411a0e5527f818118a83ed58c6f0bae2227d1d4
+
+Review baseline: 26 passed, 2 failed, 0 unverified, 1 skipped in restricted mode.
+Failure stage: stop-cancel and stop-timeout, tree_stop_rejected. Explicit Edge selection also exited before DevToolsActivePort.
+This replay: both real stop cases confirmed direct and descendant exit, bystander survival and one terminal for all six runs.
+Classifier A/B: ERROR: Access is denied. (English/437), ??: ???? (GBK/936) both false before and true after.
+A missing-process diagnostic stayed false. A native denial from an owned self-restricting child passed in all six runs.
+Chromium now uses a physical throwaway profile, isolated launch flags and loopback-only fixtures. Edge focused replay: 2/2.
+
+physical strict-forward exit=0 elapsed_ms=122741 SELFTEST strict: 29 passed, 0 failed, 0 unverified, 0 skipped
+physical strict-reverse exit=0 elapsed_ms=121076 SELFTEST strict: 29 passed, 0 failed, 0 unverified, 0 skipped
+physical restricted exit=0 elapsed_ms=120493 SELFTEST restricted: 29 passed, 0 failed, 0 unverified, 0 skipped
+junction strict-forward exit=0 elapsed_ms=124527 SELFTEST strict: 29 passed, 0 failed, 0 unverified, 0 skipped
+junction strict-reverse exit=0 elapsed_ms=122059 SELFTEST strict: 29 passed, 0 failed, 0 unverified, 0 skipped
+junction restricted exit=0 elapsed_ms=121056 SELFTEST restricted: 29 passed, 0 failed, 0 unverified, 0 skipped
+
+Suite                         Phys F  Phys R  Phys L  Link F  Link R  Link L
+mission-lock                  PASS    PASS    PASS    PASS    PASS    PASS
+windows-lock-release-race     PASS    PASS    PASS    PASS    PASS    PASS
+runner-entry                  PASS    PASS    PASS    PASS    PASS    PASS
+runner-stream                 PASS    PASS    PASS    PASS    PASS    PASS
+parallel-workers              PASS    PASS    PASS    PASS    PASS    PASS
+state-worker                  PASS    PASS    PASS    PASS    PASS    PASS
+stream-error                  PASS    PASS    PASS    PASS    PASS    PASS
+codex-events                  PASS    PASS    PASS    PASS    PASS    PASS
+codex-incomplete              PASS    PASS    PASS    PASS    PASS    PASS
+api-stream                    PASS    PASS    PASS    PASS    PASS    PASS
+linked-recovery               PASS    PASS    PASS    PASS    PASS    PASS
+stop-cancel                   PASS    PASS    PASS    PASS    PASS    PASS
+stop-timeout                  PASS    PASS    PASS    PASS    PASS    PASS
+stop-denied                   PASS    PASS    PASS    PASS    PASS    PASS
+stop-denied-timeout           PASS    PASS    PASS    PASS    PASS    PASS
+stop-tool-timeout             PASS    PASS    PASS    PASS    PASS    PASS
+stop-missing-exit             PASS    PASS    PASS    PASS    PASS    PASS
+stop-launch-denied            PASS    PASS    PASS    PASS    PASS    PASS
+cleanup-evidence              PASS    PASS    PASS    PASS    PASS    PASS
+api-cancel                    PASS    PASS    PASS    PASS    PASS    PASS
+api-termination               PASS    PASS    PASS    PASS    PASS    PASS
+ui-polling                    PASS    PASS    PASS    PASS    PASS    PASS
+mcp                           PASS    PASS    PASS    PASS    PASS    PASS
+v111-regressions              PASS    PASS    PASS    PASS    PASS    PASS
+connections-api               PASS    PASS    PASS    PASS    PASS    PASS
+connections-cli               PASS    PASS    PASS    PASS    PASS    PASS
+connections-current-route     PASS    PASS    PASS    PASS    PASS    PASS
+connections-browser-cleanup   PASS    PASS    PASS    PASS    PASS    PASS
+connections-browser           PASS    PASS    PASS    PASS    PASS    PASS
+
+F = strict forward; R = strict reverse; L = restricted.
+Injected taskkill result              Physical       Junction      Process exit
+explicit-en                           UNVERIFIED ?2  UNVERIFIED ?2 0
+explicit-gbk                          UNVERIFIED ?2  UNVERIFIED ?2 0
+unknown                               FAIL ?2        FAIL ?2       1
+strict-denial                         FAIL ?2        FAIL ?2       1
+
+Native DSH Desktop offline contrast, fictional homes and network guard: 16/16 per TEMP mode.
+Coverage included overlay precedence, module non-activation, duplicate rows, sharing locks, sanitized mismatch classes and a home junction.
+Trusted provider route and billing: unknown. Live confirmations and live requests: 0 on both routes.
+Screenshots: fictional settings server and CLI fixtures; English and Simplified Chinese.
+Local settings comparison and real AGY host are distinct; the host and live subscriptions were not run in round six.

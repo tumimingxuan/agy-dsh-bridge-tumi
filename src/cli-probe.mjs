@@ -9,6 +9,7 @@ import { ConnectionError } from './connections.mjs';
 import { apiHttpCode, readBoundedApiJson } from './engines.mjs';
 import { stopOwnedChild } from './stop-child.mjs';
 import { regularFileStamp, snapshotDshInstallation, verifyWorkBuddySource, WorkBuddySourceError } from './workbuddy-source.mjs';
+import { workBuddyConfigDifferences } from './workbuddy-config-evidence.mjs';
 
 export const PROBE_PROMPT = 'Reply only with OK.';
 export const officialDshModels = ['deepseek-flash', 'deepseek-v4-pro'];
@@ -384,7 +385,15 @@ async function planWorkBuddy({ entry, assets, route, home, plugin, signal, expec
     if (!checkedChild(result, 'WORKBUDDY_CONFIG_UNVERIFIED')) return result;
     await verify();
     if (result.stderr || !['INSERTED', 'EXISTING'].includes(result.stdout)) {
-      throw new ConnectionError(result.stdout === 'MISMATCH' ? 'WORKBUDDY_CONFIG_MISMATCH' : 'WORKBUDDY_CONFIG_UNVERIFIED');
+      const prefix = 'MISMATCH ';
+      const categories = !result.stderr && result.stdout.startsWith(prefix) ? result.stdout.slice(prefix.length).split(',') : [];
+      if (categories.length && categories.every((category) => workBuddyConfigDifferences.includes(category)) &&
+          new Set(categories).size === categories.length) {
+        const error = new ConnectionError('WORKBUDDY_CONFIG_MISMATCH');
+        error.configDifferences = categories;
+        throw error;
+      }
+      throw new ConnectionError('WORKBUDDY_CONFIG_UNVERIFIED');
     }
     return finish(result.stdout === 'EXISTING' ? existingOverlay : overlay, verify);
   }
@@ -420,7 +429,7 @@ function accountConfigs(assets) {
   ].flatMap((value) => ['--config', value]);
 }
 
-async function planSubscription({ entry, assets, route, home, signal, policyKnown }) {
+async function planSubscription({ entry, assets, route, home, signal, policyKnown, onLogin }) {
   const dotenv = path.join(home, '.env');
   // 0.180.0 imports .env even with --ignore-user-config. Do not open it.
   await requireAbsent(dotenv, 'CODEX_ENV_OVERRIDE_PRESENT');
@@ -433,15 +442,17 @@ async function planSubscription({ entry, assets, route, home, signal, policyKnow
     const result = await runOwned(entry, [...options, ...overrides, 'login', 'status'], config, signal);
     if (result.cleanup || result.truncated) return result;
     const message = result.stderr.trim();
-    if (/^Not logged in$/m.test(message)) return { mode: 'NOT_LOGGED_IN' };
+    if (message === 'Not logged in') return { mode: 'NOT_LOGGED_IN' };
     if (/^(?:API key configured|Logged in using (?:access token|personal access token|Amazon Bedrock|workload identity))/m.test(message)) {
       return { mode: 'AUTH_MODE_MISMATCH' };
     }
-    if (result.exit === 0 && /^Logged in using ChatGPT$/m.test(message)) return { mode: 'chatgpt' };
+    if (result.exit === 0 && message === 'Logged in using ChatGPT') return { mode: 'chatgpt' };
     return { mode: 'SUBSCRIPTION_AUTH_UNVERIFIED' };
   };
   const active = await statusCheck();
   if (active.cleanup) return active;
+  if (active.mode === 'NOT_LOGGED_IN') onLogin('cli_reported_signed_out');
+  if (active.mode === 'AUTH_MODE_MISMATCH') onLogin('cli_reported_other_mode');
   if (active.mode !== 'chatgpt') throw new ConnectionError(active.mode || 'SUBSCRIPTION_AUTH_UNVERIFIED');
   // --ignore-user-config also ignores the configured auth storage backend. Pin
   // only a unique ChatGPT storage source, so isolation cannot select another login.
@@ -455,6 +466,7 @@ async function planSubscription({ entry, assets, route, home, signal, policyKnow
     if (status.mode === 'chatgpt') stores.push(candidate);
   }
   if (stores.length !== 1) throw new ConnectionError('SUBSCRIPTION_AUTH_STORE_UNVERIFIED');
+  onLogin('cli_reported_chatgpt');
   await requireAbsent(dotenv, 'CODEX_ENV_OVERRIDE_PRESENT');
   if (!await policyKnown()) throw new ConnectionError('PROBE_POLICY_UNVERIFIED');
   const flags = ['-a', 'never', 'exec', '--ephemeral', '--ignore-user-config', '--ignore-rules', '--strict-config',
@@ -491,9 +503,10 @@ export async function runCurrentRoute({ entry, assets, route, home, plugin, sign
   let launched = false;
   let profileCleanup;
   let result;
+  const evidence = {};
   try {
     const inputs = { entry, assets, route, home, plugin, signal, policyKnown, expectedDshProfile, expectedWorkBuddy,
-      onProfile: (value) => { dir = value; } };
+      onProfile: (value) => { dir = value; }, onLogin: (value) => { evidence.login = value; } };
     const plan = await (route.engine === 'dsh' ? planWorkBuddy(inputs) : planSubscription(inputs));
     if (plan.cleanup) {
       result = { code: 'CANCELLED', terminal: 'interrupted', cleanup: plan.cleanup, request: 'not_sent' };
@@ -512,10 +525,15 @@ export async function runCurrentRoute({ entry, assets, route, home, plugin, sign
       else if (!complete) result = { code: 'PROTOCOL_ERROR', terminal: 'invalid' };
       else result = { code: simulation ? 'SIMULATED_OK' : 'ROUTE_UNVERIFIED', terminal: 'completed' };
       result.request ??= child.exit === -1 || child.cleanup?.reason === 'child_not_started' ? 'not_sent' : 'launched';
+      if (result.request === 'launched') {
+        evidence.command = child.cleanup ? 'interrupted' : child.exit === 0 ? 'exited_zero' : 'failed';
+        if (result.terminal === 'completed') evidence.modelResponse = simulation ? 'simulated' : 'cli_reported';
+      }
     }
   } catch (error) {
     result = { code: error instanceof ConnectionError ? error.code : 'ISOLATION_UNAVAILABLE',
       ...(error instanceof WorkBuddySourceError ? { sourceReason: error.sourceReason } : {}),
+      ...(error.configDifferences ? { configDifferences: error.configDifferences } : {}),
       terminal: 'not_observed', request: launched && !signal.aborted ? 'launched' : 'not_sent' };
   } finally {
     if (dir) {
@@ -523,7 +541,7 @@ export async function runCurrentRoute({ entry, assets, route, home, plugin, sign
       catch { profileCleanup = 'unconfirmed'; }
     }
   }
-  return { ...result, ...(profileCleanup ? { profileCleanup } : {}) };
+  return { ...result, evidence, ...(profileCleanup ? { profileCleanup } : {}) };
 }
 
 export async function runCliProbe({ entry, assets, connection, signal, request = fetch, expectedDshProfile = dshProfileDigest }) {

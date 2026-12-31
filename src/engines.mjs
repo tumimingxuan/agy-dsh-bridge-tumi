@@ -188,15 +188,10 @@ export function detectCodexCli({ customPath = '', home = os.homedir(), env = pro
     push(path.join(home, '.bun', 'bin', 'codex'), 'bun-global');
   }
 
-  for (const dp of discoverCodexDesktopBins(home, env, inspectDesktopConfig)) {
-    push(dp, 'desktop-app');
-  }
-
-  for (const cand of candidates) {
-    if (fs.existsSync(cand.path)) {
-      return { installed: true, binPath: path.resolve(cand.path), source: cand.source };
-    }
-  }
+  const cli = candidates.find(({ path: candidate }) => fs.existsSync(candidate));
+  if (cli) return { installed: true, binPath: path.resolve(cli.path), source: cli.source };
+  const desktop = discoverCodexDesktopBins(home, env, inspectDesktopConfig).find((candidate) => fs.existsSync(candidate));
+  if (desktop) return { installed: true, binPath: path.resolve(desktop), source: 'desktop-app' };
   return { installed: false, binPath: '', source: 'none' };
 }
 

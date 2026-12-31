@@ -96,6 +96,11 @@
           <div id="currentRoutePanel" hidden>
             <h2 data-text="currentRoute"></h2>
             <p id="currentTarget" class="value"></p>
+            <dl class="route-details">
+              <dt data-text="normalDispatch"></dt><dd id="normalDispatch"></dd>
+              <dt data-text="settingsRoute"></dt><dd id="settingsRoute"></dd>
+              <dt data-text="supportedPath"></dt><dd id="supportedPath"></dd>
+            </dl>
             <p id="currentHint" class="hint"></p>
             <div class="actions"><button id="currentProbe" type="button" data-text="currentProbe" aria-describedby="currentHint" disabled></button></div>
             <div id="currentConfirm" class="actions" hidden>
@@ -103,6 +108,13 @@
               <button id="dismissCurrentProbe" type="button" data-text="dismissCurrentProbe"></button>
             </div>
             <p id="currentResult" role="status"></p>
+            <dl id="routeEvidence" class="route-details" aria-live="polite">
+              <dt data-text="login"></dt><dd id="evidenceLogin"></dd>
+              <dt data-text="commandEvidence"></dt><dd id="evidenceCommand"></dd>
+              <dt data-text="modelEvidence"></dt><dd id="evidenceModelResponse"></dd>
+              <dt data-text="routeEvidence"></dt><dd id="evidenceRoute"></dd>
+              <dt data-text="billingEvidence"></dt><dd id="evidenceBilling"></dd>
+            </dl>
           </div>
           <div id="apiProbePanel">
             <h2 id="testHeading" data-text="test"></h2>

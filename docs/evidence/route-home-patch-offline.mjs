@@ -22,11 +22,14 @@ const homePatch = path.join(home, 'cordis.patch.yml');
 const overlay = path.join(root, 'fictional-overlay.yml');
 const extension = path.join(root, 'fictional-extension.cjs');
 const activated = path.join(root, 'unexpected-extension-start');
+const guard = path.join(root, 'offline-network.cjs');
+const networkGuardInstalled = path.join(root, 'native-network-guard-installed');
 const env = {
   ...Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     /^(SystemRoot|Windir|SystemDrive|ComSpec|PATH|PATHEXT)$/i.test(key))),
   HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, DSH_HOME: home, DSH_AGENTS_HOME: home,
   TEMP: root, TMP: root, DSH_TELEMETRY_DISABLED: '1', OTEL_SDK_DISABLED: 'true', ELECTRON_RUN_AS_NODE: '1',
+  NODE_OPTIONS: '--require="' + guard.replaceAll('\\', '/') + '"',
 };
 
 function invoke(args) {
@@ -45,6 +48,13 @@ const row = (stdout, id) => stdout.split(/(?=^- id: )/m).find((entry) => entry.s
 const provider = '@huai_xin/dsh-workbuddy/cn';
 
 try {
+  fs.writeFileSync(guard, `
+    const deny = () => { throw Error('Offline fixture disallows network'); };
+    require('node:net').Socket.prototype.connect = deny;
+    require('node:dgram').createSocket = deny;
+    globalThis.fetch = deny;
+    if (process.versions.electron) require('node:fs').writeFileSync(${JSON.stringify(networkGuardInstalled)}, 'ready');
+  `, { flag: 'wx' });
   fs.mkdirSync(profile, { recursive: true });
   fs.mkdirSync(cwd);
   fs.writeFileSync(path.join(profile, 'package.json'), JSON.stringify({
@@ -61,6 +71,7 @@ try {
     'require("node:fs").writeFileSync(' + JSON.stringify(activated) + ', "fictional");', { flag: 'wx' });
 
   assert.match(invoke(['--version']).stdout, /\b0\.4\.0-rc\.2\b/);
+  assert.ok(fs.existsSync(networkGuardInstalled), 'Native DSH did not install the offline network guard.');
   const help = invoke(['--help']);
   const profileHelp = invoke(['--profile', 'bridge-fixture', '--help']);
   assert.equal(help.status, 0);
@@ -222,14 +233,16 @@ try {
   const launchCases = [
     ['benign', [defaultRow], 'SIMULATED_OK'],
     ['existing', [{ insert: [{ id: 'dsh-workbuddy', name: pathToFileURL(plugin).href }] }, defaultRow], 'SIMULATED_OK'],
-    ['extra', [{ insert: [{ id: 'unknown-added-row', name: 'fictional-module' }] }], 'WORKBUDDY_CONFIG_MISMATCH'],
-    ['other-source', [{ insert: [{ id: 'dsh-workbuddy', name: address }] }], 'WORKBUDDY_CONFIG_MISMATCH'],
+    ['extra', [{ insert: [{ id: 'unknown-added-row', name: 'fictional-module' }] }], 'WORKBUDDY_CONFIG_MISMATCH',
+      ['row_membership', 'other_configuration']],
+    ['other-source', [{ insert: [{ id: 'dsh-workbuddy', name: address }] }], 'WORKBUDDY_CONFIG_MISMATCH', ['plugin_entry']],
   ];
-  for (const [label, patch, expected] of launchCases) {
+  for (const [label, patch, expected, categories] of launchCases) {
     fs.writeFileSync(homePatch, JSON.stringify(patch));
     const result = await launchFixture(label);
     assert.equal(result.code, expected);
     assert.equal(result.request, expected === 'SIMULATED_OK' ? 'launched' : 'not_sent');
+    assert.deepEqual(result.configDifferences, categories);
     console.log('[PASS] Native effective configuration through production planner: ' + label);
   }
   const junction = path.join(root, 'fictional home junction');

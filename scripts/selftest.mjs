@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile, execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
@@ -18,7 +18,7 @@ import {
 } from '../src/engines.mjs';
 import { resolveDshRuntime } from '../src/runner.mjs';
 import { readCleanupEvidence } from '../src/cleanup-evidence.mjs';
-import { taskkillAccessDenied } from './windows-stop-diagnostic.mjs';
+import { denyFixtureTermination, taskkillAccessDenied } from './windows-stop-diagnostic.mjs';
 import { testApiConnections, testCliConnections, testCurrentRoutes } from './connection-test.mjs';
 import { BrowserReportError, testBrowserFailureReporting, testConnectionBrowser } from './connection-browser-test.mjs';
 import { testHeadlessPanel } from './headless-panel-test.mjs';
@@ -618,8 +618,8 @@ async function checkStop(tmpDir, test, options) {
         case 'unexpected':
           return recordDenial(spawn(process.execPath, ['-e',
             'process.stderr.write(Buffer.from(process.argv[1], "hex")); process.exitCode = 1',
-            ${JSON.stringify(fault === 'restricted-zh' ? 'd4add2f23a20bedcbef8b7c3cecaa1a3' :
-              Buffer.from(fault === 'restricted' ? 'Reason: Access is denied.' : 'Reason: unknown failure').toString('hex'))}],
+            ${JSON.stringify(fault === 'restricted-zh' ? 'b4edcef33a20bedcbef8b7c3ceca' :
+              Buffer.from(fault === 'restricted' ? 'ERROR: Access is denied.' : 'Reason: unknown failure').toString('hex'))}],
           { ...options, stdio: ['ignore', 'ignore', 'pipe'] }));
         case 'tool-timeout':
           return spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], options);
@@ -682,7 +682,7 @@ async function checkStop(tmpDir, test, options) {
     const limited = realTree && options.restricted &&
       (cli.cleanup?.reason === 'tree_stop_denied' ||
         (cli.cleanup?.reason === 'tree_stop_rejected' && fs.existsSync(deniedFile)));
-    const expected = limited ? { ...test, ...cli.cleanup } : test;
+    const expected = limited ? { ...test, status: 'failed', reason: cli.cleanup.reason } : test;
     assert.deepEqual(cli.cleanup, { status: expected.status, reason: expected.reason });
     assert.equal(cli.exitCode, code);
 
@@ -695,9 +695,10 @@ async function checkStop(tmpDir, test, options) {
     await waitForFixture(() => !isPidAlive(directPid), id + ' direct child is alive');
     if (expected.status === 'confirmed') {
       await waitForFixture(() => !isPidAlive(leafPid), id + ' confirmed but descendant is alive');
-    } else {
+    } else if (!limited) {
       assert.ok(isPidAlive(leafPid), id + ' direct fallback should only end the direct child');
     }
+    const descendant = isPidAlive(leafPid) ? 'alive' : 'exited';
     if (process.platform === 'win32') assert.equal(fs.readFileSync(attemptsFile, 'utf8'), 'attempt\n');
 
     const persisted = JSON.parse(fs.readFileSync(workerFilePath(tmpDir, id, 'target'), 'utf8'));
@@ -709,7 +710,7 @@ async function checkStop(tmpDir, test, options) {
     }
     assert.ok(!JSON.stringify(persisted).includes(stopMarker));
     console.log(`[${limited ? 'UNVERIFIED' : 'PASS'}] ${id}: exit ${code}, ${expected.status}/${expected.reason}, ` +
-      `direct exited, descendant ${expected.status === 'confirmed' ? 'exited' : 'alive'}, bystander alive, one terminal, ${elapsed}ms` +
+      `direct exited, descendant ${descendant}, bystander alive, one terminal, ${elapsed}ms` +
       (limited ? ' (Windows permission denied; tree success unverified)' : ''));
     return limited ? 'unverified' : 'passed';
   } finally {
@@ -719,7 +720,13 @@ async function checkStop(tmpDir, test, options) {
   }
 }
 
-function testCleanupEvidence() {
+async function testCleanupEvidence() {
+  assert.ok(taskkillAccessDenied(Buffer.from('ERROR: Access is denied.\r\n'), [437]));
+  assert.ok(taskkillAccessDenied(Buffer.from('错误: 拒绝访问\r\n')));
+  assert.ok(taskkillAccessDenied(Buffer.from('b4edcef33a20bedcbef8b7c3ceca0d0a', 'hex'), [936]));
+  assert.ok(taskkillAccessDenied(Buffer.from('錯誤：拒絕存取。\r'), [65001]));
+  assert.ok(taskkillAccessDenied(Buffer.from('\ufeffERROR: Access is denied.\r\n', 'utf16le').swap16()));
+  assert.ok(taskkillAccessDenied(Buffer.from('错误: 拒绝访问', 'utf16le'), [1200]));
   assert.ok(taskkillAccessDenied(Buffer.from('ERROR: synthetic failure\r\nReason: Access is denied.\r\n')));
   assert.ok(taskkillAccessDenied(Buffer.from('原因：拒绝访问。\n')));
   assert.ok(taskkillAccessDenied(Buffer.from('d4add2f23a20bedcbef8b7c3cecaa1a3', 'hex'), [936]));
@@ -727,11 +734,39 @@ function testCleanupEvidence() {
   assert.ok(taskkillAccessDenied(Buffer.from('\ufeff原因: 拒绝访问。', 'utf16le')));
   assert.equal(taskkillAccessDenied(Buffer.from('Reason: Access is denied while looking up an unrelated process.')), false);
   assert.equal(taskkillAccessDenied(Buffer.from('原因: 找不到进程。')), false);
+  assert.equal(taskkillAccessDenied(Buffer.from('ERROR: Access is denied. (other operation)')), false);
+  assert.equal(taskkillAccessDenied(Buffer.from('错误: 拒绝访问其他文件')), false);
+  assert.equal(taskkillAccessDenied(Buffer.from('prefix ERROR: Access is denied.')), false);
   assert.deepEqual(readCleanupEvidence(), { status: 'unknown', reason: 'legacy_no_evidence' });
   assert.deepEqual(readCleanupEvidence({ status: 'confirmed', reason: 'tree_stop_rejected' }),
     { status: 'unknown', reason: 'invalid_evidence' });
   assert.deepEqual(readCleanupEvidence({ status: 'confirmed', reason: stopMarker }),
     { status: 'unknown', reason: 'invalid_evidence' });
+  if (process.platform !== 'win32') return;
+
+  const system = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
+  const powershell = path.join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const fixture = spawn(powershell, ['-NoProfile', '-NonInteractive', '-EncodedCommand',
+    Buffer.from(denyFixtureTermination, 'utf16le').toString('base64')], {
+    windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
+  });
+  fixture.stdin.on('error', () => {});
+  const closed = once(fixture, 'close').catch(() => []);
+  let ready = '';
+  fixture.stdout.on('data', (chunk) => { ready += chunk.toString('ascii'); });
+  try {
+    await waitForFixture(() => ready.includes('\n') || fixture.exitCode !== null, 'Native taskkill fixture did not start');
+    const status = /^READY (\d+) (\d+)\r?\n$/.exec(ready);
+    assert.ok(status && fixture.pid && fixture.exitCode === null, 'Native fixture could not deny termination on its own process');
+    const taskkill = spawnSync(path.join(system, 'taskkill.exe'), ['/PID', String(fixture.pid), '/T', '/F'], {
+      timeout: 3000, windowsHide: true, maxBuffer: 8192,
+    });
+    assert.ok(taskkill.status && !taskkill.error, 'Native taskkill did not return a rejection');
+    assert.ok(taskkillAccessDenied(taskkill.stderr, status.slice(1).map(Number)), 'Native taskkill rejection was not recognized');
+    assert.equal(fixture.exitCode, null, 'Native taskkill fixture should still be alive');
+  } finally { fixture.stdin.end(); await closed; }
+  assert.equal(fixture.exitCode, 0, 'Native taskkill fixture did not self-exit');
+  console.log('[PASS] native taskkill denial captured and classified using an owned self-exiting fixture');
 }
 
 async function testApiCancellation(tmpDir) {

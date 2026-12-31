@@ -23,3 +23,23 @@ Open the loopback Connections window and enter the session code from `npm run co
 - **Simulation passed** uses fictional CLI data. **Call succeeded, route unverified** means the short reply reached a valid terminal state without verified route identity. Live verification requires trusted route evidence, a terminal state and the short reply. Incompatible sign-in, unsupported configuration or unconfirmed isolation can give **Blocked · No request sent**. Editing the tested selection clears the result. Cancelling may occur after the provider has accepted or billed the request.
 
 版本、证据和复跑命令 / Versions, evidence and replay commands. [Round-five production launchers](./round5-plan-a.md)
+
+## 对照与回执 / Comparison and receipts
+
+在 **当前路由** 中，把当前设置进程解析的入口与同环境下的正常派单策略对照。独立启动的 AGY 可能使用不同环境。正常派单优先级命中相同入口时，显示设置页隔离预检读到的 CLI 版本。Windows 的 Codex Desktop 后备发现可能取决于日常用户配置，因此设置页无法安全确定对应的正常派单入口时显示未知。DSH 优先使用可信的 Desktop 或 npm 安装，选定后重新检测。Codex 可在本机终端运行 `npm run connections -- --select-codex` 来选用可信的 Desktop 内置 CLI 或独立 CLI。准确的版本、能力和来源检查仍适用。
+
+The comparison uses the current settings process's environment. An independently launched AGY host may resolve a different installation. When the same entry takes precedence for both, the version comes from the isolated CLI check. On Windows, normal Codex Desktop discovery can depend on user configuration. Settings shows an unknown dispatch source when it cannot resolve that fallback safely. Choose a trusted Desktop or npm installation for DSH and rescan. For Codex, use `npm run connections -- --select-codex` to select a trusted Desktop-bundled or standalone CLI. Version, capability, and source gates still apply.
+
+| 证据 / Evidence | 回执含义 / Receipt meaning |
+|---|---|
+| 登录 / Login | Codex 本机 CLI 的独立订阅登录预检。WorkBuddy 登录保持未知。 / The Codex CLI's separate subscription sign-in preflight. WorkBuddy sign-in remains unknown. |
+| 命令完成 / Command completion | 分别显示未启动、退出码 0、失败和中断。 / Shows whether the model command never started, exited zero, failed, or was interrupted. |
+| 模型响应 / Model response | CLI 结构化终态和有效短回复只形成 CLI 报告。夹具回复标明模拟。 / A structured terminal event and valid short reply are reported as CLI observations. Fixture responses carry a simulation label. |
+| 可信路由 / Trusted route | 本机请求参数、登录预检、回复文本及 HTTP 200 无法建立供应商或订阅证明，回执显示未知。 / The receipt shows unknown without independent provider or subscription evidence. |
+| 计费 / Billing | 无可信扣费或额度记录时为未知。 / Unknown without trusted billing or allowance records. |
+
+Codex 测试使用 `--ignore-user-config`。隔离默认模型可能不同于日常默认。需要比较请求的模型时，在同一环境显式选用同一模型 ID。此选择只确定输入，响应中的实际模型身份仍需证据。
+
+Codex probes use `--ignore-user-config`, so the isolated default model may differ from the normal default. Selecting the same explicit model ID aligns the request inputs. Actual model identity requires separate evidence. [Round-six results](./round6.md)
+
+回执中的 `dispatches` 统计 Bridge 启动的模型命令。客户端是否发送、重试或计费属于独立证据。 / The receipt's `dispatches` counts model commands started by Bridge. Upstream requests, retries and charges require separate evidence.

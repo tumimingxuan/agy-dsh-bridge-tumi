@@ -39,6 +39,9 @@ label.check { display: flex; align-items: center; }
 .wide { grid-column: 1 / -1; }
 .hint { color: var(--muted); margin: 6px 0; }
 .value { color: var(--accent); }
+.route-details { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .35rem .8rem; margin: .75rem 0; font-size: .85rem; }
+.route-details dt { font-weight: 600; }
+.route-details dd { margin: 0; overflow-wrap: anywhere; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .saved { display: grid; gap: 6px; margin-bottom: 10px; }
 .saved button { text-align: left; overflow-wrap: anywhere; }

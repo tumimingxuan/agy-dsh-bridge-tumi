@@ -84,11 +84,11 @@ async function waitFor(action, label) {
   assert.fail(label);
 }
 
-async function startBrowser(binary, dir, defer) {
-  const profile = path.join(dir, 'isolated Chromium');
+async function startBrowser(binary, dir, defer, denyProxy) {
+  const profile = fs.mkdtempSync(path.join(fs.realpathSync(dir), 'isolated Chromium '));
   const child = spawn(binary, [
     '--headless', '--disable-background-networking', '--disable-component-update', '--disable-sync',
-    '--no-first-run', '--no-default-browser-check', '--no-proxy-server',
+    '--no-first-run', '--no-default-browser-check', '--proxy-server=' + denyProxy,
     '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
     '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1',
     '--user-data-dir=' + profile, 'about:blank',
@@ -213,7 +213,8 @@ export async function testConnectionBrowser(dir, options) {
     defer('settings server', () => closeServer(service.server));
     const shotDir = process.env.DSH_BRIDGE_TEST_SCREENSHOTS;
     stage('browser launch');
-    const browser = await startBrowser(binary, dir, defer);
+    // The loopback service rejects proxy requests and cannot forward them.
+    const browser = await startBrowser(binary, dir, defer, service.origin);
     const { page, evaluate } = browser;
     const click = async (id) => {
       const point = await evaluate(`(() => {
@@ -298,6 +299,22 @@ export async function testConnectionBrowser(dir, options) {
         await untilText('currentProbe', 'Run simulation');
         await confirmRoute();
         await untilText('currentResult', 'Simulation passed');
+        await untilText('normalDispatch', engine === 'dsh' ? 'headless' : 'Normal CLI user configuration');
+        await untilText('settingsRoute', engine === 'dsh' ? 'Temporary headless profile' : 'The isolated default model may differ');
+        await untilText('evidenceLogin', engine === 'dsh' ? 'Unknown' : 'Offline simulation · CLI reports ChatGPT sign-in');
+        await untilText('evidenceCommand', 'Offline simulation · Exited with status 0');
+        await untilText('evidenceModelResponse', 'Fictional response observed');
+        await untilText('evidenceRoute', 'Unknown');
+        await untilText('evidenceBilling', 'Unknown');
+        await layout(1280, 1180);
+        if (engine === 'dsh') {
+          await click('language');
+          await untilText('evidenceModelResponse', '仅观察到虚构回复');
+          await untilText('evidenceRoute', '未知');
+        }
+        await screenshot(engine === 'dsh' ? 'round6-workbuddy-zh.png' : 'round6-codex-en.png');
+        if (engine === 'dsh') await click('language');
+        await layout(1280, 950);
         assert.equal(cli.currentCalls.length, count + 1);
         assert.equal(cli.calls.length, 0);
         assert.equal(mock.calls.length, 0);
@@ -573,10 +590,10 @@ export async function testConnectionBrowser(dir, options) {
       const production = createConnectionStore(path.join(dir, 'production settings fixture'));
       service = await startSettings({ port: 0, store: production, checks: checksFor(production, false) });
       const counters = [cli.currentCalls.length, cli.calls.length, mock.calls.length];
-      await layout(1280, 1000);
+      await layout(1280, 1180);
       await open('zh');
       for (const [engine, lang, width, height] of [
-        ['dsh', 'zh', 1280, 1000],
+        ['dsh', 'zh', 1280, 1180],
         ['codex', 'en', 430, 1500],
       ]) {
         stage(engine + ' production settings with fictional CLI');
@@ -594,10 +611,17 @@ export async function testConnectionBrowser(dir, options) {
             assert.deepEqual([cli.currentCalls.length, cli.calls.length, mock.calls.length], counters);
             await click('confirmCurrentProbe');
             await untilText('currentResult', '生效配置与隔离基准不同');
+            await untilText('currentResult', '生效行增减');
+            await untilText('currentResult', '其他生效设置');
             await untilText('currentResult', '未发出请求');
+            await untilText('evidenceCommand', '未启动模型命令');
             assert.equal(await evaluate('document.querySelector("#currentConfirm").hidden'), true);
             assert.deepEqual([cli.currentCalls.length, cli.calls.length, mock.calls.length], counters);
             await screenshot('route-preflight-dsh-zh.png');
+            await click('language');
+            await untilText('currentResult', 'Effective rows added or removed');
+            await untilText('evidenceBilling', 'Unknown');
+            await click('language');
             const packageFile = path.join(path.dirname(cli.pluginEntry), '..', 'package.json');
             const original = fs.readFileSync(packageFile);
             try {
