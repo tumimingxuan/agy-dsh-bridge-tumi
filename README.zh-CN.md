@@ -10,9 +10,17 @@
 
 > **一句话看懂它是干啥用的**：别人家的桥接大多只是看不见的“消息管道”，而 `agy-dsh-bridge-tumi` 把 **Antigravity（主脑）** 和 **⚡ DeepSeek Harness (DSH)**、**🧬 官方 Codex CLI**、**🔌 任意 OpenAI 兼容 API**（DeepSeek / OpenRouter / 硅基流动 / 本地 Ollama / LM Studio）的多引擎协作做成了看得见的 Swarm 风格实时面板——双端动态像素头像、10 款模型皮肤（含龙娘无额度彩蛋）、分段计划进度条、一键零账号 Demo 演示，以及可点击展开的对话与工具轨迹分栏。
 
-![DSH 协同面板预览](./assets/preview.jpg)
+![DSH 协同面板实时联调预览](./assets/preview-v132-swarm.jpg)
 
 ## 核心特性
+
+- **面板内直配工作台（零终端 · 免会话码 · v1.3.x 新增）**
+  - 点击顶栏 **「连接设置」** 即可在面板右侧抽屉直接配置 **⚡ DSH**、**🧬 Codex CLI** 和 **🔌 OpenAI 兼容 API**，无需再手动开终端输入会话码（同时保留 `npm run connections` 独立设置页作为可选备用）。
+  - **本机已配置模型全自动读取（绝不读取任何密钥）**：自动扫描本机 `~/.dsh` 已配置的全部非敏感模型（桌面默认模型、WorkBuddy 中国区/国际区已启用与全目录、桌面自定义 `llm-pi-ai` 服务商、`deepseek-account` 与 `deepseek-official`）以及本机 Codex CLI 模型（`~/.codex/models_cache.json` + `config.toml`），带「已读取 N 个本机模型」数量徽标与一键切换标签；严格屏蔽 `credentials.json`、`.credentials.yaml`、`auth.json` 等任何凭据文件。
+  - **13 个 API 快捷预设 + Windows DPAPI 加密存储**：内置 DeepSeek、OpenAI、OpenRouter、硅基流动、通义千问、智谱 GLM、Kimi、MiniMax、xAI Grok、Gemini API、本地 Ollama、LM Studio 与自定义共 13 个预设，实时预览 `/chat/completions` 端点、支持一键拉取 `/models`；所有配置操作走 **应用私有 MCP 工具** `bridge_connections_action`（`_meta.ui.visibility: ['app']`，对大模型完全不可见），API Key 经 Windows 当前用户 DPAPI 加密落盘。
+  - **全渠道只读实机测通 + 三档工作模式**：支持 WorkBuddy（含 `0.9.0+`）、`deepseek-account`、桌面 `llm-pi-ai`、Codex CLI（含桌面预览版如 `0.180.0-alpha.5.1`）与 API 一键确认后在空临时目录以严格只读模式实测连通；内置「只读调研 / 编码+单测 / 全自动放权」三档工作模式，使用 `--connection default` 派单时自动继承。
+
+![面板内子代理与连接设置工作台](./assets/preview-v132-connections.jpg)
 
 - **双端动态像素头像 + 10 款可切换模型皮肤（含龙娘无额度彩蛋）**
   - Antigravity 与 DSH 各自配备「休眠 / 等待 (`ZZ`)」与「工作中（3 帧雪碧图动画）」双态像素头像，外环颜色与流光动效随状态实时变化（规划、派活、等待、思考、工具调用、生成回复、审查验收、完成、异常），支持系统「减少动态效果」自动降级。
@@ -49,23 +57,23 @@
 ### 三引擎调用示例
 
 ```bash
-# 1) DSH 引擎（默认）
+# 1) DSH 引擎（直接复用面板保存的默认模型与工作模式）
 node "$HOME/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs" \
   --engine dsh --mission "$MISSION_ID" --worker dev \
-  --provider "$PROVIDER" --model "$MODEL" --permission-mode read-only \
-  --prompt "检查 src/store.mjs" --json
+  --connection default --prompt "检查 src/store.mjs" --json
 
-# 2) 官方 Codex CLI 引擎（自动探测本机 CLI 或 Codex Desktop）
+# 2) 官方 Codex CLI 引擎（直接复用面板默认模型，自动探测 CLI / Codex Desktop）
 node "$HOME/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs" \
   --engine codex --mission "$MISSION_ID" --worker reviewer \
-  --model gpt-5.4-codex --permission-mode read-only \
-  --prompt "独立审查并发锁与边界问题" --json
+  --connection default --prompt "独立审查并发锁与边界问题" --json
 
-# 3) 通用 OpenAI 兼容 API 引擎（DeepSeek / OpenRouter / Ollama / LM Studio）
+# 3) 通用 OpenAI 兼容 API 引擎（DeepSeek / OpenRouter / 硅基流动 / Ollama / LM Studio）
 node "$HOME/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs" \
   --engine api --mission "$MISSION_ID" --worker writer \
   --connection default --prompt "总结本次发布变更" --json
 ```
+
+> 仍可随时通过显式参数 `--provider`、`--model`、`--reasoning-effort`、`--permission-mode` 临时覆盖面板默认值。
 
 ### 2. 克隆到 Antigravity 插件目录
 
@@ -91,13 +99,16 @@ npm run build:ui
 
 > **关于模型头像的说明**：内置的 10 款模型像素头像（含 MiniMax、混元、Claude、ChatGPT 等）仅用于本地 DSH 已配置模型的可视化展示，不包含任何第三方平台 API 密钥或托管计费服务。
 
-### 连接设置
+### 连接设置（面板内直配 + 可选独立浏览器控制台）
 
-1. 安装并构建后，在插件目录的交互式终端运行 `npm run connections`。设置期间保持终端打开。
-2. 在看板顶栏打开 **连接设置**，选择页签并点击 **打开本机设置**。宿主限制链接时，可在本机浏览器打开 `http://127.0.0.1:47841/` 并输入终端显示的会话码。关闭看板抽屉会回到原任务及对话。设置结束后在终端按 **Ctrl+C**。
-3. DSH 使用明确的服务商与模型 ID，插件路由填 DSH 实际配置的服务商 ID。Codex 可跟随自身模型配置，或设置模型和推理强度。用 **重新检测** 查询安装和版本。本机扫描不会检查已保存认证信息，Codex 页会将登录状态显示为未知。可在交互式终端运行 `npm run connections -- --select-codex` 选择可信的本机二进制文件。Codex 页可恢复自动发现。
-4. API 页可选预设或自填服务商和地址，点击 **拉取模型列表** 或手填模型。**仅保存** 更新连接，**保存并选用** 或 **设为默认** 更新对应引擎的默认项。AGY 每次派单显式传入连接 ID 或 `--connection default`，删除默认连接后默认项置空。
-5. 在 **DSH** 页选择已启用的 WorkBuddy 中国或国际提供商及模型。在 **Codex CLI** 页可指定模型与推理强度，也可留空。测试忽略用户配置，隔离默认模型可能与正常派单不同。设置页对照安装来源、CLI 版本、配置档、登录上下文及模型选择方式。点击 **测试当前路由**，阅读额度提示后确认。回执分别报告登录、命令完成、模型响应、可信路由核实与计费核实。适配范围为 DSH `0.4.0-rc.2`＋WorkBuddy `0.8.8` 和 Codex CLI `0.180.0`。第六轮使用离线夹具。 [第六轮复核](./docs/round6.md) · [历史实机验真](./docs/round5-plan-a.md)
+1. **推荐方式（零终端直配 · v1.3.2+）**：直接在看板顶栏点击 **「连接设置」** 打开右侧抽屉，在 **⚡ DSH** / **🧬 Codex** / **🔌 API** 三个页签完成全部操作：
+   - **DSH 页签**：自动读取本机 `~/.dsh` 已配置的全部非敏感模型（桌面当前默认、WorkBuddy CN/Intl 已启用与全目录、桌面 `llm-pi-ai` 自定义服务商、`deepseek-account`、`deepseek-official`），点快捷标签即可切换模型，点击 **「⚡ 测通 → 确认测通」** 在空临时目录以严格只读模式实测连通。
+   - **Codex 页签**：自动读取本机 `~/.codex/models_cache.json` 与 `config.toml` 模型列表，支持各版本 Codex CLI / Codex Desktop 只读实机测通。
+   - **API 页签**：提供 13 个主流服务商快捷预设、`/chat/completions` 请求端点实时预览、一键拉取 `/models`、一键测通 API 与 Windows DPAPI 加密保存。
+   - 点击 **「💾 保存连接并选用」** 设为对应引擎默认方案，并在下方选择 **「工作模式」**（只读调研 / 编码+单测 / 全自动放权），之后派单只需 `--connection default` 即可自动继承。
+   - 面板内配置全程通过应用私有 MCP 工具 `bridge_connections_action`（`_meta.ui.visibility: ['app']`）完成，对大模型完全不可见，且绝不向前端或日志回传明文密钥。
+2. **可选备用方式（独立终端控制台）**：仍可在插件目录终端运行 `npm run connections` 并于本机浏览器打开 `http://127.0.0.1:47841/` 输入终端会话码（或运行 `npm run connections -- --select-codex` 指定自定义 Codex 路径），结束后按 **Ctrl+C**。
+3. **严格静态基线核验（v1.2.0 保留）**：独立控制台完整保留原有固化版本/哈希隔离校验（`current-route`，基线 DSH `0.4.0-rc.2` + WorkBuddy `0.8.8` / Codex `0.180.0`）与独立官方密钥回环中继测通；日常实机测通由新版 `live-probe` 负责。 [第六轮复核](./docs/round6.md) · [历史实机验真](./docs/round5-plan-a.md)
 
 Windows 上的 DSH Desktop 应将 `profiles/desktop/node_modules` 实体依赖目录和受审插件置于实际 DSH 主目录内的同一卷。例如，从该主目录出发，插件包目录为 `profiles/desktop/node_modules/@huai_xin/dsh-workbuddy`。受支持的本地入口别名必须解析到主目录内同一个已核验的物理文件。`node_modules` 联接的实际目标若在主目录外，即使同卷也会被拒绝。 [部署与 WorkBuddy 验真说明](./docs/workbuddy-home-patch.md)
 

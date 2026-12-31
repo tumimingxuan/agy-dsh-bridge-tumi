@@ -10,9 +10,17 @@ Graceful cancellation returns `130` and timeout returns `124`. The linked task s
 
 > **Make multi-agent delegation visible.** Most bridges between **Google Antigravity (AGY)** and external agents are invisible pipes. `agy-dsh-bridge-tumi` turns that handoff into a live **Swarm-style MCP App dashboard** supporting **⚡ DeepSeek Harness (DSH)**, **🧬 OpenAI Codex CLI**, and **🔌 OpenAI-compatible APIs** (DeepSeek, OpenRouter, SiliconFlow, Ollama, LM Studio, etc.) — complete with animated dual-state pixel avatars, 10+ model skins, phased plan progress bars, one-click Demo mode, and clickable split-pane chat & tool traces.
 
-![DSH Bridge Live Dashboard Preview](./assets/preview.jpg)
+![DSH Bridge Live Dashboard Preview](./assets/preview-v132-swarm.jpg)
 
 ## Highlights
+
+- **In-Panel Subagent & Connections Workbench (Zero Terminal Needed · v1.3.x)**
+  - Click **Connections (`连接设置`)** right in the dashboard top bar to configure **⚡ DSH**, **🧬 Codex CLI**, and **🔌 OpenAI-compatible APIs** directly inside the MCP App — no terminal or session code required (the standalone `npm run connections` browser console remains available as an optional fallback).
+  - **Automatic Local Model Discovery (Zero Credential Access)**: Automatically reads all configured local DSH models (Desktop active default, WorkBuddy CN/Intl enabled & full catalog, custom desktop `llm-pi-ai` providers, `deepseek-account` & `deepseek-official`) and local Codex CLI models (`~/.codex/models_cache.json` + `config.toml`), displaying quick-switch chips and model counts while never reading `credentials.json`, `.credentials.yaml`, `auth.json`, or any API keys.
+  - **13 One-Click API Presets & Local DPAPI Encryption**: Includes presets for DeepSeek, OpenAI, OpenRouter, SiliconFlow, DashScope Qwen, Zhipu GLM, Kimi, MiniMax, xAI Grok, Google Gemini OpenAI-compatible, Local Ollama, LM Studio, and Custom, with live `/chat/completions` endpoint preview, `/models` discovery, and Windows CurrentUser DPAPI encrypted storage exposed strictly via an **app-only MCP tool** (`_meta.ui.visibility: ['app']`, invisible to the LLM).
+  - **Confirmed Live Read-Only Probe & 3-Way Work Mode**: One-click confirmed read-only probing in an empty temp directory for WorkBuddy (including `0.9.0+`), `deepseek-account`, `llm-pi-ai`, Codex CLI (including prerelease Desktop builds), and OpenAI-compatible APIs — plus a persisted 3-way **Work Mode** selector (`Read-Only` / `Code + Test` / `Full Access`) automatically inherited by `runner.mjs --connection default`.
+
+![In-Panel Subagent & Connections Workbench](./assets/preview-v132-connections.jpg)
 
 - **Animated Dual-State Pixel Avatars & Live Signal Link**
   - Both Antigravity and DSH display idle/sleeping (`ZZ`) vs. working (3-frame sprite sheet) pixel animations with color-coded status rings across planning, delegating, waiting, thinking, tool calls, streaming, reviewing, done, and error states (respects `prefers-reduced-motion`).
@@ -49,23 +57,23 @@ Graceful cancellation returns `130` and timeout returns `124`. The linked task s
 ### Multi-Engine Quick Examples
 
 ```bash
-# 1) DSH engine (default)
+# 1) DSH engine using the default profile & work mode saved in the dashboard
 node "$HOME/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs" \
   --engine dsh --mission "$MISSION_ID" --worker dev \
-  --provider "$PROVIDER" --model "$MODEL" --permission-mode read-only \
-  --prompt "Inspect src/store.mjs" --json
+  --connection default --prompt "Inspect src/store.mjs" --json
 
-# 2) Official OpenAI Codex CLI engine (auto-detects CLI or Codex Desktop)
+# 2) Official OpenAI Codex CLI engine using the saved dashboard default (auto-detects CLI or Codex Desktop)
 node "$HOME/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs" \
   --engine codex --mission "$MISSION_ID" --worker reviewer \
-  --model gpt-5.4-codex --permission-mode read-only \
-  --prompt "Audit concurrency locks" --json
+  --connection default --prompt "Audit concurrency locks" --json
 
 # 3) Universal OpenAI-compatible API engine (DeepSeek / OpenRouter / Ollama / LM Studio)
 node "$HOME/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs" \
   --engine api --mission "$MISSION_ID" --worker writer \
   --connection default --prompt "Summarize today's commits" --json
 ```
+
+*(You can still pass explicit `--provider`, `--model`, `--reasoning-effort`, and `--permission-mode` flags anytime to override the saved default.)*
 
 ### 2. Install into Antigravity Plugins
 
@@ -91,13 +99,16 @@ Antigravity automatically discovers the plugin once installed. Open **DSH 协同
 
 > **Note on Model Skins:** Built-in skins (including MiniMax, Hunyuan, Claude, ChatGPT, etc.) are visual avatars mapped to whatever models you already configured in your local DSH setup; this plugin does not include third-party API keys or hosted billing.
 
-### Connection settings
+### Connection settings (In-Panel Workbench + Optional Standalone Console)
 
-1. After installing and building, run `npm run connections` in an interactive terminal in the plugin folder. Keep it open while configuring.
-2. In the dashboard, choose **Connections** and a tab, then click **Open local settings**. If the host blocks the link, open `http://127.0.0.1:47841/` in a local browser. Enter the session code shown in the terminal. Closing the dashboard drawer returns to the same mission and conversation. Press **Ctrl+C** in the terminal to end the settings session.
-3. DSH uses explicit provider and model IDs. Enter plugin provider IDs as configured by DSH. Codex can follow its own model configuration or use an explicit model and reasoning effort. Use **Rescan** for CLI installation and version information. The local scan reports Codex sign-in as unknown because the Bridge does not inspect saved authentication. To choose a trusted Codex binary, run `npm run connections -- --select-codex` in an interactive terminal. The Codex tab can restore autodetection.
-4. For API connections, choose a preset or enter your provider ID and address. Use **Fetch models** or enter a model manually. **Save only** changes the saved entry. **Save and select** and **Make default** set the default for the engine. AGY explicitly chooses a saved ID or `--connection default` for each new dispatch. Deleting a default clears that selection.
-5. In **DSH**, select the existing WorkBuddy China or international provider and model. In **Codex CLI**, choose a model and effort or leave them blank. Codex ignores user configuration during the test, so its isolated default model can differ from the normal dispatch default. The page compares the installation source, CLI version, profile, sign-in context and model selection. Click **Test current route**, read the quota notice, then confirm. The receipt lists sign-in, command completion, model response, trusted route and billing evidence separately. Supported versions are DSH `0.4.0-rc.2` with WorkBuddy `0.8.8` and Codex CLI `0.180.0`. Round six used offline fixtures. [Round-six verification](./docs/round6.md) · [Earlier live verification](./docs/round5-plan-a.md)
+1. **Recommended (Zero Terminal · v1.3.2+)**: Click **Connections** in the dashboard top bar. Switch between **⚡ DSH**, **🧬 Codex**, and **🔌 API** directly inside the drawer:
+   - **DSH tab** automatically lists all non-secret models configured in local `~/.dsh` (Desktop default, WorkBuddy CN/Intl enabled + full catalog, custom desktop `llm-pi-ai` providers, `deepseek-account`, `deepseek-official`) with quick-switch chips and a confirmed live read-only **Probe** button.
+   - **Codex tab** automatically lists local Codex CLI / Codex Desktop models (`~/.codex/models_cache.json` + `config.toml`) and supports confirmed live read-only probing across desktop/prerelease CLI builds.
+   - **API tab** offers 13 presets, live `/chat/completions` endpoint preview, `/models` discovery, one-click API probe, and Windows CurrentUser DPAPI encrypted key storage.
+   - Click **Save & Use** to store the engine default, and choose the persisted **Work Mode** (`Read-Only` / `Code + Test` / `Full Access`) inherited automatically when dispatching with `--connection default`.
+   - All in-panel settings operations run exclusively through the app-only MCP tool `bridge_connections_action` (`_meta.ui.visibility: ['app']`), which is strictly invisible to the LLM and never returns plaintext secrets.
+2. **Optional Standalone Fallback**: You can still run `npm run connections` in an interactive terminal in the plugin folder and open `http://127.0.0.1:47841/` with the terminal session code (or run `npm run connections -- --select-codex` to pin a custom Codex binary). Press **Ctrl+C** in the terminal when finished.
+3. **Formal Isolated Verification (v1.2.0+)**: The standalone console also preserves the strict pinned-artifact route verifier (`current-route`, pinned to DSH `0.4.0-rc.2` + WorkBuddy `0.8.8` / Codex `0.180.0`) and isolated loopback relay probes alongside the new real-world read-only live probe (`live-probe`). [Round-six verification](./docs/round6.md) · [Earlier live verification](./docs/round5-plan-a.md)
 
 For DSH Desktop on Windows, keep the physical `profiles/desktop/node_modules` directory and the reviewed plugin under the real DSH home on the same volume. For example, from that home the package directory is `profiles/desktop/node_modules/@huai_xin/dsh-workbuddy`. A supported local entry alias must resolve to the same verified physical file inside that home. A `node_modules` junction pointing outside the home is rejected even when its target is on the same volume. [Deployment and WorkBuddy verification](./docs/workbuddy-home-patch.md)
 
