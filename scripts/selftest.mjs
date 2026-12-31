@@ -1571,6 +1571,12 @@ async function testInPanelConnections(tmpDir) {
       '        models:',
       '          - id: glm-5.3-flash',
       '            name: GLM-5.3-Flash',
+      '      other-sibling:',
+      '        displayName: Sibling Provider',
+      '        apiKey: sk-SIBLING_PROVIDER_SECRET_666',
+      '        baseURL: https://sibling.invalid/v1',
+      '        models:',
+      '          - id: sibling-model',
       '- id: llm-deepseek',
       '  config:',
       '    models:',
@@ -1637,6 +1643,7 @@ async function testInPanelConnections(tmpDir) {
     const listStr = JSON.stringify(listed);
     assert.ok(!listStr.includes('SHOULD_NEVER_APPEAR_999'), 'must never read or leak credentials.json');
     assert.ok(!listStr.includes('sk-DECOY_PI_AI_SECRET_777'), 'must never read or leak llm-pi-ai apiKey');
+    assert.ok(!listStr.includes('sk-SIBLING_PROVIDER_SECRET_666'), 'must never read or leak sibling llm-pi-ai apiKey');
     assert.ok(!listStr.includes('CODEX_SECRET_DO_NOT_LEAK_888'), 'must never read or leak codex auth.json');
     assert.equal(listed.result.structuredContent.preferences.permissionMode, 'read-only');
     assert.equal(listed.result.structuredContent.workbuddyCatalog.length, 1);
@@ -1644,9 +1651,19 @@ async function testInPanelConnections(tmpDir) {
     const dshCat = listed.result.structuredContent.dshCatalog;
     assert.equal(dshCat.desktopDefault.provider, '@huai_xin/dsh-workbuddy/cn');
     assert.equal(dshCat.desktopDefault.model, 'deepseek-v4.1-flash');
-    assert.equal(dshCat.customProviders.length, 1);
+    assert.equal(dshCat.customProviders.length, 2);
     assert.equal(dshCat.customProviders[0].provider, 'zai');
     assert.equal(dshCat.customProviders[0].models[0].id, 'glm-5.3-flash');
+
+    // 1b. Verify MCP tool schema enum matches runtime ops (including live-probe)
+    const toolsListed = await rpc('tools/list', {});
+    const connTool = toolsListed.result.tools.find((t) => t.name === 'bridge_connections_action');
+    assert.ok(connTool, 'bridge_connections_action must be registered');
+    assert.deepEqual(connTool._meta?.ui?.visibility, ['app']);
+    const opEnum = connTool.inputSchema?.properties?.op?.enum || [];
+    for (const reqOp of ['list', 'save', 'delete', 'use', 'inspect', 'validate', 'set-preferences', 'reset-codex-path', 'current-route', 'live-probe', 'probe', 'models', 'cancel']) {
+      assert.ok(opEnum.includes(reqOp), `bridge_connections_action op.enum missing "${reqOp}"`);
+    }
     const codexCat = listed.result.structuredContent.codexCatalog;
     assert.equal(codexCat.defaultModel, 'gpt-6.2-sol');
     assert.ok(codexCat.models.includes('gpt-6.3-astra'));
@@ -1724,7 +1741,61 @@ async function testInPanelConnections(tmpDir) {
     assert.equal(unconfirmedLive.result.isError, true);
     assert.equal(unconfirmedLive.result.structuredContent.code, 'CONFIRMATION_REQUIRED');
 
-    console.log('[PASS] v1.3.0 in-panel app-only connections, WorkBuddy catalog discovery, preferences & security boundaries');
+    // 6. Production parser strictness: zero false positives on failure / non-zero exit / non-OK / truncation
+    const { parseLiveCliOutput } = await import(pathToFileURL(path.join(rootDir, 'src', 'connection-checks.mjs')).href);
+    const { buildDshProviderOverlay, createConnectionStore } = await import(pathToFileURL(path.join(rootDir, 'src', 'connections.mjs')).href);
+    const codexFailedAfterOk = parseLiveCliOutput(
+      'codex',
+      [
+        JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'OK' } }),
+        JSON.stringify({ type: 'turn.failed', message: 'fixture' }),
+      ].join('\n'),
+      '',
+      1
+    );
+    assert.notEqual(codexFailedAfterOk.code, 'OK', 'Codex turn.failed + exit 1 must never report OK');
+    const dshExit1 = parseLiveCliOutput('dsh', JSON.stringify({ type: 'final', text: 'OK' }), '', 1);
+    assert.notEqual(dshExit1.code, 'OK', 'DSH exit 1 must never report OK');
+    const dshNonOkText = parseLiveCliOutput('dsh', JSON.stringify({ type: 'final', text: 'request unavailable' }), '', 0);
+    assert.equal(dshNonOkText.code, 'PROTOCOL_ERROR', 'DSH non-OK reply must return PROTOCOL_ERROR');
+    const dshTruncated = parseLiveCliOutput('dsh', JSON.stringify({ type: 'final', text: 'OK' }), '', 0, { truncated: true });
+    assert.equal(dshTruncated.code, 'UNKNOWN', 'Truncated stream must return UNKNOWN');
+    const codexNoCompletion = parseLiveCliOutput(
+      'codex',
+      JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'OK' } }),
+      '',
+      0
+    );
+    assert.equal(codexNoCompletion.code, 'UNKNOWN', 'Codex missing turn.completed must return UNKNOWN');
+    const codexGood = parseLiveCliOutput(
+      'codex',
+      [
+        JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'OK' } }),
+        JSON.stringify({ type: 'turn.completed' }),
+      ].join('\n'),
+      '',
+      0
+    );
+    assert.equal(codexGood.code, 'OK');
+
+    // 7. Single-provider llm-pi-ai overlay isolation: MUST NOT copy sibling providers or sibling keys
+    const singleOverlay = buildDshProviderOverlay({
+      provider: 'zai',
+      model: 'glm-5.3-flash',
+      effort: 'low',
+      env: { ...process.env, DSH_HOME: dshHome },
+    });
+    assert.ok(singleOverlay.includes('zai:'), 'overlay should include selected provider');
+    assert.ok(!singleOverlay.includes('other-sibling'), 'overlay must never copy sibling provider');
+    assert.ok(!singleOverlay.includes('sk-SIBLING_PROVIDER_SECRET_666'), 'overlay must never copy sibling provider key');
+
+    // 8. Atomic resolveWithPreferences snapshot
+    const directStore = createConnectionStore(connDir);
+    const snap = directStore.resolveWithPreferences('dsh', 'default');
+    assert.equal(snap.connection.provider, '@huai_xin/dsh-workbuddy/cn');
+    assert.equal(snap.preferences.permissionMode, 'workspace-write');
+
+    console.log('[PASS] v1.3.3 in-panel connections, schema parity, strict live-probe parser & single-provider overlay isolation');
   } finally {
     srv.kill();
   }

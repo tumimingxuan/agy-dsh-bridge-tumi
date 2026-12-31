@@ -164,7 +164,8 @@ const ERROR_TEXT = {
   MODEL_NOT_FOUND: ['模型或接口路径不存在', 'Model or endpoint not found'],
   RATE_LIMITED: ['服务端限流，请稍后再试', 'Rate limited by provider'],
   EMPTY_REPLY: ['模型返回空回复', 'Empty reply from model'],
-  PROTOCOL_ERROR: ['协议解析异常或响应中断', 'Protocol error or interrupted stream'],
+  UNKNOWN: ['输出截断或未观察到正常终态，无法判定连通', 'Truncated or incomplete terminal state; result unknown'],
+  PROTOCOL_ERROR: ['协议解析异常或回复非预期 OK', 'Protocol error or unexpected non-OK reply'],
   MODELS_UNAVAILABLE: ['该端点未提供 /models 列表，请直接手填模型 ID', '/models unavailable; enter Model ID manually'],
   NETWORK_ERROR: ['网络连接失败，请检查服务地址或代理', 'Network error; check URL or proxy'],
   HTTP_FAILED: ['目标服务拒绝了请求', 'Provider rejected request'],
@@ -1281,13 +1282,17 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
         const preview = res.replyPreview ? (en() ? ` · Reply: ${res.replyPreview}` : ` · 回复: ${res.replyPreview}`) : '';
         setProbeStatus(
           en()
-            ? `✓ Probe succeeded (${sec}s${preview})`
-            : `✓ 实测连通成功（耗时 ${sec}s${preview}）`,
+            ? `✓ Probe OK (${sec}s${preview}; billing/route unverified)`
+            : `✓ 实测连通成功（耗时 ${sec}s${preview}；仅验证响应，不代表账单归属）`,
           'ok'
         );
       } else {
-        const extra = res.detail ? ` — ${res.detail}` : '';
-        setProbeStatus(`✕ ${errMsg(res.code)}${extra}`, 'warn');
+        const cleanupNote = res.cleanup
+          ? (res.cleanup.status === 'confirmed'
+              ? (en() ? ' · subprocess stopped' : ' · 已确认停止子进程')
+              : (en() ? ' · subprocess stop unconfirmed' : ' · 子进程停止未确认'))
+          : '';
+        setProbeStatus(`✕ ${errMsg(res.code)}${cleanupNote}`, 'warn');
       }
     } catch (err) {
       setProbeStatus(`✕ ${errMsg(err.code)}`, 'error');

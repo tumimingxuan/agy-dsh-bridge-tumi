@@ -1,4 +1,4 @@
-import { ConnectionError, createConnectionStore, resolveLegacyApi } from './connections.mjs';
+import { buildDshProviderOverlay, ConnectionError, createConnectionStore, resolveLegacyApi } from './connections.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -309,12 +309,16 @@ async function main() {
       if (!opts.engine || opts.baseUrl || (effectiveEngine === 'api' && opts.provider)) {
         throw new ConnectionError('CONFLICTING_CONNECTION_OPTIONS');
       }
-      selection = settings.resolve(effectiveEngine, opts.connection, { model: opts.model, effort: opts.reasoningEffort });
+      const resolved = settings.resolveWithPreferences(effectiveEngine, opts.connection, {
+        model: opts.model,
+        effort: opts.reasoningEffort,
+      });
+      selection = resolved.connection;
       opts.provider ||= selection.provider;
       opts.model = selection.model;
       opts.reasoningEffort = selection.effort;
       if (!opts.permissionModeExplicit && effectiveEngine !== 'api') {
-        opts.permissionMode = settings.preferences().permissionMode;
+        opts.permissionMode = resolved.preferences.permissionMode;
       }
     } else if (effectiveEngine === 'api' && !opts.mockCommand) {
       selection = resolveLegacyApi(opts);
@@ -416,83 +420,32 @@ async function main() {
         }
       } catch {}
     }
-    if (!yaml && parsedProvider.startsWith('@huai_xin/dsh-workbuddy/')) {
+    if (!yaml) {
       const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
-      const wbSrc = workBuddyEntry(dshHome);
-      if (fs.existsSync(wbSrc)) {
-        const wbUrl = pathToFileURL(wbSrc).href;
+      let workBuddyUrl = '';
+      if (parsedProvider.startsWith('@huai_xin/dsh-workbuddy/')) {
+        const wbSrc = workBuddyEntry(dshHome);
+        if (fs.existsSync(wbSrc)) workBuddyUrl = pathToFileURL(wbSrc).href;
+      }
+      if (!parsedProvider.startsWith('@huai_xin/dsh-workbuddy/') || workBuddyUrl) {
+        yaml = buildDshProviderOverlay({
+          provider: parsedProvider,
+          model: parsedModel,
+          effort: effReasoningEffort || 'high',
+          env: process.env,
+          workBuddyUrl,
+        });
+      } else {
         yaml = [
-          '- id: authorization',
-          '  disabled: false',
-          '- id: credentials',
-          '  disabled: false',
-          '- insert:',
-          '    - id: dsh-workbuddy',
-          `      name: "${wbUrl}"`,
-          '      disabled: false',
           '- id: agent-default-model',
+          '  name: "@deepseek-ai/dsh-agent-default-model"',
           '  config:',
           `    provider: ${JSON.stringify(parsedProvider)}`,
           `    model: ${JSON.stringify(parsedModel)}`,
+          `    reasoningEffort: ${JSON.stringify(effReasoningEffort || 'high')}`,
           '',
         ].join('\n');
       }
-    }
-    if (!yaml && parsedProvider === 'deepseek-account') {
-      const deskPlat = process.platform === 'win32' ? 'win32' : process.platform === 'darwin' ? 'darwin' : 'null';
-      yaml = [
-        '- id: authorization',
-        '  disabled: false',
-        '- id: credentials',
-        '  disabled: false',
-        '- id: deepseek-account',
-        '  disabled: false',
-        '  config:',
-        `    desktopPlatform: ${deskPlat}`,
-        '- id: agent-default-model',
-        '  config:',
-        `    provider: ${JSON.stringify(parsedProvider)}`,
-        `    model: ${JSON.stringify(parsedModel)}`,
-        `    reasoningEffort: ${JSON.stringify(effReasoningEffort || 'high')}`,
-        '',
-      ].join('\n');
-    }
-    if (!yaml && parsedProvider && !['deepseek-official', 'chatgpt-siwc'].includes(parsedProvider)) {
-      const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
-      const desktopPatch = path.join(dshHome, 'profiles', 'desktop', 'cordis.patch.yml');
-      try {
-        if (fs.existsSync(desktopPatch)) {
-          const patchTxt = fs.readFileSync(desktopPatch, 'utf8');
-          const piBlock = patchTxt.split(/(?=^- id: )/m).find((b) => /^- id:\s*llm-pi-ai\b/.test(b));
-          const escapedProv = parsedProvider.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          if (piBlock && new RegExp(`^      ${escapedProv}:\\s*$`, 'm').test(piBlock)) {
-            yaml = [
-              '- id: authorization',
-              '  disabled: false',
-              '- id: credentials',
-              '  disabled: false',
-              piBlock.trimEnd(),
-              '- id: agent-default-model',
-              '  config:',
-              `    provider: ${JSON.stringify(parsedProvider)}`,
-              `    model: ${JSON.stringify(parsedModel)}`,
-              `    reasoningEffort: ${JSON.stringify(effReasoningEffort || 'high')}`,
-              '',
-            ].join('\n');
-          }
-        }
-      } catch {}
-    }
-    if (!yaml) {
-      yaml = [
-        '- id: agent-default-model',
-        '  name: "@deepseek-ai/dsh-agent-default-model"',
-        '  config:',
-        `    provider: ${JSON.stringify(parsedProvider)}`,
-        `    model: ${JSON.stringify(parsedModel)}`,
-        `    reasoningEffort: ${JSON.stringify(effReasoningEffort || 'high')}`,
-        '',
-      ].join('\n');
     }
     fs.writeFileSync(overridePatchPath, yaml, { encoding: 'utf8', mode: 0o600 });
   }

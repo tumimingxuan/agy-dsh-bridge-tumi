@@ -25,18 +25,18 @@ When delegating work from **Antigravity** to local **DeepSeek Harness (DSH)** mo
 Run the bundled `src/runner.mjs` (located under `~/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs`, or `~/.gemini/config/plugins/dsh-bridge/src/runner.mjs` for legacy installs). Using `--connection default` automatically applies the saved profile and Work Mode from the in-panel Connections drawer (defaults to `read-only`; pass `--permission-mode workspace-write` explicitly only when file edits are required):
 
 ```bash
-# DSH engine (using saved panel default)
+# DSH engine (using saved panel default; explicit read-only for review/audit tasks)
 node "$HOME/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs" \
   --engine dsh --mission "$MISSION_ID" --title "$TASK_TITLE" \
   --phase "$PHASE_ID" --task "$TASK_ID" \
-  --connection default \
+  --connection default --permission-mode read-only \
   --prompt-file "$PROMPT_FILE" --json
 
 # Official OpenAI Codex CLI engine (auto-detects CLI or Codex Desktop)
 node "$HOME/.gemini/config/plugins/agy-dsh-bridge-tumi/src/runner.mjs" \
   --engine codex --mission "$MISSION_ID" --worker reviewer \
   --phase "$PHASE_ID" --task "$TASK_ID" \
-  --connection default \
+  --connection default --permission-mode read-only \
   --prompt-file "$PROMPT_FILE" --json
 
 # Universal OpenAI-compatible API engine (DeepSeek / OpenRouter / SiliconFlow / Ollama / LM Studio)

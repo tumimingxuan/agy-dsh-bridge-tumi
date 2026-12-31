@@ -16,9 +16,11 @@
 
 - **面板内直配工作台（零终端 · 免会话码 · v1.3.x 新增）**
   - 点击顶栏 **「连接设置」** 即可在面板右侧抽屉直接配置 **⚡ DSH**、**🧬 Codex CLI** 和 **🔌 OpenAI 兼容 API**，无需再手动开终端输入会话码（同时保留 `npm run connections` 独立设置页作为可选备用）。
-  - **本机已配置模型全自动读取（绝不读取任何密钥）**：自动扫描本机 `~/.dsh` 已配置的全部非敏感模型（桌面默认模型、WorkBuddy 中国区/国际区已启用与全目录、桌面自定义 `llm-pi-ai` 服务商、`deepseek-account` 与 `deepseek-official`）以及本机 Codex CLI 模型（`~/.codex/models_cache.json` + `config.toml`），带「已读取 N 个本机模型」数量徽标与一键切换标签；严格屏蔽 `credentials.json`、`.credentials.yaml`、`auth.json` 等任何凭据文件。
+  - **本机已配置模型全自动读取（仅展示非敏感元数据）**：自动扫描本机 `~/.dsh` 已配置模型（桌面默认模型、WorkBuddy 中国区/国际区已启用与全目录、桌面自定义 `llm-pi-ai` 服务商、`deepseek-account` 与 `deepseek-official`）以及本机 Codex CLI 模型（`~/.codex/models_cache.json` + `config.toml`），统一限制单文件 ≤ 4 MiB 且不返回任何凭据给前端、模型或日志；运行桌面自定义 `llm-pi-ai` 服务商时，仅提取**当前选中的单个服务商分段**写入 `0600` 临时覆盖文件并在退出后立即清理，绝不复制同级其他服务商配置。
   - **13 个 API 快捷预设 + Windows DPAPI 加密存储**：内置 DeepSeek、OpenAI、OpenRouter、硅基流动、通义千问、智谱 GLM、Kimi、MiniMax、xAI Grok、Gemini API、本地 Ollama、LM Studio 与自定义共 13 个预设，实时预览 `/chat/completions` 端点、支持一键拉取 `/models`；所有配置操作走 **应用私有 MCP 工具** `bridge_connections_action`（`_meta.ui.visibility: ['app']`，对大模型完全不可见），API Key 经 Windows 当前用户 DPAPI 加密落盘。
-  - **全渠道只读实机测通 + 三档工作模式**：支持 WorkBuddy（含 `0.9.0+`）、`deepseek-account`、桌面 `llm-pi-ai`、Codex CLI（含桌面预览版如 `0.180.0-alpha.5.1`）与 API 一键确认后在空临时目录以严格只读模式实测连通；内置「只读调研 / 编码+单测 / 全自动放权」三档工作模式，使用 `--connection default` 派单时自动继承。
+  - **全渠道严格只读实机测通 + 三档工作模式**：支持 WorkBuddy（含 `0.9.0+`）、`deepseek-account`、桌面 `llm-pi-ai`、Codex CLI（含桌面预览版如 `0.180.0-alpha.5.1`）与 API 一键确认后在空临时目录以严格只读模式实测连通——严格校验退出码 `0`、正常终态事件与精确 `OK` 回复（失败/截断/非 `OK` 分别报固定错误码或 `UNKNOWN`，并区分“响应连通”与“账单归属”）；内置「只读调研 / 编码+单测 / 全自动放权」三档工作模式，使用 `--connection default` 时与连接快照原子读取。
+
+> **系统兼容性与费用归属说明**：Windows 11 x64（DPAPI + DSH Desktop + Codex Desktop）已完成端到端实测；macOS / Linux 可正常使用面板与 CLI 执行器，但认证 API 密钥的 DPAPI 加密存储目前面向 Windows（本机匿名回环全平台可用）。各引擎费用均归属你自己的对应账号：WorkBuddy 走 WorkBuddy 免费/积分额度、Codex CLI 走你的 ChatGPT/Codex 订阅额度、独立 API 走对应服务商余额。
 
 ![面板内子代理与连接设置工作台](./assets/preview-v132-connections.jpg)
 

@@ -354,7 +354,7 @@ function buildStatePayload(missionId, sinceLine = 0, transcriptCursor = '') {
 const server = new Server(
   {
     name: 'dsh-bridge-monitor',
-    version: '1.3.2',
+    version: '1.3.3',
   },
   {
     capabilities: {
@@ -584,20 +584,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
           properties: {
             op: {
               type: 'string',
-              enum: [
-                'list',
-                'save',
-                'delete',
-                'use',
-                'inspect',
-                'validate',
-                'set-preferences',
-                'reset-codex-path',
-                'current-route',
-                'probe',
-                'models',
-                'cancel',
-              ],
+              enum: [...APP_CONNECTION_OPS.keys()],
             },
             engine: { type: 'string' },
             id: { type: 'string' },

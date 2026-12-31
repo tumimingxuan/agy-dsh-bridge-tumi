@@ -267,6 +267,21 @@ export function createConnectionStore(dir = connectionDirectory(), { vault = sys
       if (engine === 'api') return resolveApi(data, connection, vault);
       return connection;
     },
+    resolveWithPreferences(engine, id, { model = '', effort = '' } = {}) {
+      if (!ENGINES.includes(engine)) fail('INVALID_ENGINE');
+      const data = read();
+      const selected = id === 'default' ? data.defaults[engine] : id;
+      const item = select(data, selected);
+      if (item.engine !== engine) fail('INVALID_ENGINE');
+      if (model) field(model, IDENTIFIER, 'INVALID_MODEL');
+      if (effort && !EFFORT.includes(effort)) fail('INVALID_EFFORT');
+      const base = { ...item, model: model || item.model, effort: effort || item.effort };
+      const connection = engine === 'api' ? resolveApi(data, base, vault) : base;
+      const prefs = data.preferences;
+      const activeEngine = ENGINES.includes(prefs?.activeEngine) ? prefs.activeEngine : 'dsh';
+      const permissionMode = PERMISSION_MODES.includes(prefs?.permissionMode) ? prefs.permissionMode : 'read-only';
+      return { connection, preferences: { activeEngine, permissionMode } };
+    },
     resolveDraft(input, requireModel = true) {
       const data = read();
       const { connection, secret } = parseDraft(data, input, requireModel);
@@ -336,8 +351,25 @@ export function resolveLegacyApi({ baseUrl, apiKey, apiKeyEnv, model }) {
   return { ...endpoint, apiKey: '', mode: 'anonymous', model, provider: 'openai-api' };
 }
 
+const MAX_CATALOG_BYTES = 4 * 1024 * 1024;
+
+function readBoundedRegularFile(filePath, rootDir, maxBytes = MAX_CATALOG_BYTES) {
+  try {
+    const stat = fs.lstatSync(filePath);
+    if (!stat.isFile() || stat.size > maxBytes) return null;
+    const realFile = fs.realpathSync(filePath);
+    const realRoot = fs.realpathSync(rootDir);
+    const rel = path.relative(realRoot, realFile);
+    if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return null;
+    return fs.readFileSync(realFile, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Safely read non-sensitive WorkBuddy model catalog & enabled lists from ~/.dsh/dsh-workbuddy.
+ * Enforces regular-file, root containment, and 4 MiB size cap.
  * Never reads credentials.json or accounts-*.json.
  */
 export function discoverWorkBuddyModels(env = process.env) {
@@ -351,14 +383,16 @@ export function discoverWorkBuddyModels(env = process.env) {
     const catalogFile = path.join(wbDir, `catalog-${regionId}.json`);
     let enabledIds = [];
     try {
-      const parsed = JSON.parse(fs.readFileSync(enabledFile, 'utf8'));
+      const rawEnabled = readBoundedRegularFile(enabledFile, dshHome);
+      const parsed = rawEnabled ? JSON.parse(rawEnabled) : null;
       if (Array.isArray(parsed?.enabled)) {
         enabledIds = parsed.enabled.filter((id) => typeof id === 'string' && IDENTIFIER.test(id));
       }
     } catch {}
     const catalogMap = new Map();
     try {
-      const parsed = JSON.parse(fs.readFileSync(catalogFile, 'utf8'));
+      const rawCatalog = readBoundedRegularFile(catalogFile, dshHome);
+      const parsed = rawCatalog ? JSON.parse(rawCatalog) : null;
       const list = Array.isArray(parsed) ? parsed : (parsed?.models || parsed?.entries || []);
       if (Array.isArray(list)) {
         for (const item of list) {
@@ -420,12 +454,8 @@ export function discoverDshCatalog(env = process.env) {
   const profiles = ['desktop', 'headless', 'web'];
   for (const prof of profiles) {
     const patchPath = path.join(dshHome, 'profiles', prof, 'cordis.patch.yml');
-    let txt = '';
-    try {
-      const stat = fs.statSync(patchPath);
-      if (!stat.isFile() || stat.size > 4 * 1024 * 1024) continue;
-      txt = fs.readFileSync(patchPath, 'utf8');
-    } catch { continue; }
+    const txt = readBoundedRegularFile(patchPath, dshHome);
+    if (!txt) continue;
 
     let topId = '';
     let piProvider = '';
@@ -599,4 +629,122 @@ export function discoverCodexCatalog(env = process.env) {
     models.unshift(defaultModel);
   }
   return { defaultModel, models: models.slice(0, 60) };
+}
+
+/**
+ * Extract ONLY the single requested provider's subsection from desktop `llm-pi-ai` block.
+ * Never copies sibling providers or unrelated blocks.
+ */
+function extractSinglePiAiProviderYaml(patchTxt, provider) {
+  const piBlock = patchTxt.split(/(?=^- id: )/m).find((b) => /^- id:\s*llm-pi-ai\b/.test(b));
+  if (!piBlock) return '';
+  const lines = piBlock.split(/\r?\n/);
+  const escaped = provider.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const startRe = new RegExp(`^      ${escaped}:\\s*$`);
+  let startIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (startRe.test(lines[i])) {
+      startIdx = i;
+      break;
+    }
+  }
+  if (startIdx === -1) return '';
+  const section = [lines[startIdx]];
+  for (let i = startIdx + 1; i < lines.length; i++) {
+    const ln = lines[i];
+    if (ln.trim() === '' || /^\s*#/.test(ln)) continue;
+    // Stop at next sibling provider (indent <= 6) or next top-level entry
+    if (!/^        /.test(ln)) break;
+    section.push(ln);
+  }
+  if (section.length <= 1) return '';
+  return [
+    '- id: llm-pi-ai',
+    '  name: "@deepseek-ai/dsh-llm-pi-ai"',
+    '  config:',
+    '    providers:',
+    ...section,
+  ].join('\n');
+}
+
+/**
+ * Unified minimal DSH overlay builder shared by runner.mjs and live read-only probe.
+ * Copies ONLY the single selected custom provider subsection (never sibling providers).
+ */
+export function buildDshProviderOverlay({ provider, model, effort = 'high', env = process.env, workBuddyUrl = '' }) {
+  const effEffort = effort || 'high';
+  if (provider.startsWith('@huai_xin/dsh-workbuddy/')) {
+    if (!workBuddyUrl) fail('WORKBUDDY_SOURCE_UNVERIFIED');
+    return [
+      '- id: authorization',
+      '  disabled: false',
+      '- id: credentials',
+      '  disabled: false',
+      '- insert:',
+      '    - id: dsh-workbuddy',
+      `      name: ${JSON.stringify(workBuddyUrl)}`,
+      '      disabled: false',
+      '- id: agent-default-model',
+      '  config:',
+      `    provider: ${JSON.stringify(provider)}`,
+      `    model: ${JSON.stringify(model)}`,
+      `    reasoningEffort: ${JSON.stringify(effEffort)}`,
+      '',
+    ].join('\n');
+  }
+  if (provider === 'deepseek-account') {
+    const deskPlat = process.platform === 'win32' ? 'win32' : process.platform === 'darwin' ? 'darwin' : 'null';
+    return [
+      '- id: authorization',
+      '  disabled: false',
+      '- id: credentials',
+      '  disabled: false',
+      '- id: deepseek-account',
+      '  disabled: false',
+      '  config:',
+      `    desktopPlatform: ${deskPlat}`,
+      '- id: agent-default-model',
+      '  config:',
+      `    provider: ${JSON.stringify(provider)}`,
+      `    model: ${JSON.stringify(model)}`,
+      `    reasoningEffort: ${JSON.stringify(effEffort)}`,
+      '',
+    ].join('\n');
+  }
+  if (provider && !['deepseek-official', 'chatgpt-siwc'].includes(provider)) {
+    const userHome = env.USERPROFILE || env.HOME || os.homedir();
+    const dshHome = env.DSH_HOME || path.join(userHome, '.dsh');
+    const desktopPatch = path.join(dshHome, 'profiles', 'desktop', 'cordis.patch.yml');
+    const patchTxt = readBoundedRegularFile(desktopPatch, dshHome);
+    if (patchTxt) {
+      const singlePi = extractSinglePiAiProviderYaml(patchTxt, provider);
+      if (singlePi) {
+        return [
+          '- id: authorization',
+          '  disabled: false',
+          '- id: credentials',
+          '  disabled: false',
+          singlePi,
+          '- id: agent-default-model',
+          '  config:',
+          `    provider: ${JSON.stringify(provider)}`,
+          `    model: ${JSON.stringify(model)}`,
+          `    reasoningEffort: ${JSON.stringify(effEffort)}`,
+          '',
+        ].join('\n');
+      }
+    }
+  }
+  return [
+    '- id: authorization',
+    '  disabled: false',
+    '- id: credentials',
+    '  disabled: false',
+    '- id: agent-default-model',
+    '  config:',
+    `    provider: ${JSON.stringify(provider)}`,
+    `    model: ${JSON.stringify(model)}`,
+    `    reasoningEffort: ${JSON.stringify(effEffort)}`,
+    '',
+  ].join('\n');
 }

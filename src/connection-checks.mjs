@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { ConnectionError } from './connections.mjs';
+import { buildDshProviderOverlay, ConnectionError } from './connections.mjs';
 import { apiHttpCode, cliEnvironment, detectCodexCli, readBoundedApiJson, redactSecret, resolveCodexCommand, resolveCodexModel, runOpenAiApiEngine } from './engines.mjs';
 import { resolveDshCommand, resolveDshRoute, workBuddyEntry } from './runner.mjs';
 import { stopOwnedChild } from './stop-child.mjs';
@@ -194,6 +194,8 @@ async function testApi(connection, signal) {
   return result.exitCode === 0 ? 'OK' : failure;
 }
 
+const liveOkText = /^ok[.!]?$/i;
+
 function classifyLiveCliError(text) {
   const s = String(text || '');
   if (/(?:401|unauthorized|unauthenticated|not\s+logged\s+in|sign\s*in|invalid.*api.?key|auth.*fail|expired.*token)/i.test(s)) return 'AUTH_FAILED';
@@ -207,94 +209,20 @@ function sanitizeLiveDetail(raw) {
     .replace(/(?:sk-|ghp_|gho_|AIza|Bearer\s+)[A-Za-z0-9._-]{6,}/gi, '[REDACTED]')
     .replace(/[\r\n\t]+/g, ' ')
     .trim()
-    .slice(0, 160);
+    .slice(0, 60);
 }
 
-function buildDshLiveOverlay(provider, model, effort, env) {
-  const dshHome = env.DSH_HOME || path.join(env.USERPROFILE || env.HOME || os.homedir(), '.dsh');
-  const effEffort = effort || 'high';
-  if (provider.startsWith('@huai_xin/dsh-workbuddy/')) {
-    const wbSrc = workBuddyEntry(dshHome);
-    if (!fsSync.existsSync(wbSrc)) throw new ConnectionError('WORKBUDDY_SOURCE_UNVERIFIED');
-    const wbUrl = pathToFileURL(wbSrc).href;
-    return [
-      '- id: authorization',
-      '  disabled: false',
-      '- id: credentials',
-      '  disabled: false',
-      '- insert:',
-      '    - id: dsh-workbuddy',
-      `      name: ${JSON.stringify(wbUrl)}`,
-      '      disabled: false',
-      '- id: agent-default-model',
-      '  config:',
-      `    provider: ${JSON.stringify(provider)}`,
-      `    model: ${JSON.stringify(model)}`,
-      `    reasoningEffort: ${JSON.stringify(effEffort)}`,
-      '',
-    ].join('\n');
-  }
-  if (provider === 'deepseek-account') {
-    const deskPlat = process.platform === 'win32' ? 'win32' : process.platform === 'darwin' ? 'darwin' : 'null';
-    return [
-      '- id: authorization',
-      '  disabled: false',
-      '- id: credentials',
-      '  disabled: false',
-      '- id: deepseek-account',
-      '  disabled: false',
-      '  config:',
-      `    desktopPlatform: ${deskPlat}`,
-      '- id: agent-default-model',
-      '  config:',
-      `    provider: ${JSON.stringify(provider)}`,
-      `    model: ${JSON.stringify(model)}`,
-      `    reasoningEffort: ${JSON.stringify(effEffort)}`,
-      '',
-    ].join('\n');
-  }
-  if (provider && !['deepseek-official', 'chatgpt-siwc'].includes(provider)) {
-    const desktopPatch = path.join(dshHome, 'profiles', 'desktop', 'cordis.patch.yml');
-    try {
-      if (fsSync.existsSync(desktopPatch)) {
-        const patchTxt = fsSync.readFileSync(desktopPatch, 'utf8');
-        const piBlock = patchTxt.split(/(?=^- id: )/m).find((b) => /^- id:\s*llm-pi-ai\b/.test(b));
-        const escaped = provider.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        if (piBlock && new RegExp(`^      ${escaped}:\\s*$`, 'm').test(piBlock)) {
-          return [
-            '- id: authorization',
-            '  disabled: false',
-            '- id: credentials',
-            '  disabled: false',
-            piBlock.trimEnd(),
-            '- id: agent-default-model',
-            '  config:',
-            `    provider: ${JSON.stringify(provider)}`,
-            `    model: ${JSON.stringify(model)}`,
-            `    reasoningEffort: ${JSON.stringify(effEffort)}`,
-            '',
-          ].join('\n');
-        }
-      }
-    } catch {}
-  }
-  return [
-    '- id: authorization',
-    '  disabled: false',
-    '- id: credentials',
-    '  disabled: false',
-    '- id: agent-default-model',
-    '  config:',
-    `    provider: ${JSON.stringify(provider)}`,
-    `    model: ${JSON.stringify(model)}`,
-    `    reasoningEffort: ${JSON.stringify(effEffort)}`,
-    '',
-  ].join('\n');
-}
-
-function parseLiveCliOutput(engine, stdout, stderr, exitCode) {
+/**
+ * Strict terminal-state parser for live read-only CLI probes.
+ * Priority: explicit error / non-zero exit > truncated or incomplete terminal > strict OK match.
+ * Never forwards raw CLI stderr/stdout error text; uses fixed classification codes.
+ */
+export function parseLiveCliOutput(engine, stdout, stderr, exitCode, { truncated = false } = {}) {
   let reply = '';
   let lastError = '';
+  let hasTerminalError = false;
+  let hasCompleted = false;
+
   for (const line of String(stdout || '').split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed.startsWith('{')) continue;
@@ -304,29 +232,49 @@ function parseLiveCliOutput(engine, stdout, stderr, exitCode) {
     if (engine === 'codex') {
       if (ev.type === 'item.completed' && ev.item?.type === 'agent_message' && typeof ev.item.text === 'string') {
         reply = ev.item.text;
+      } else if (ev.type === 'turn.completed') {
+        hasCompleted = true;
       } else if (ev.type === 'error' || ev.type === 'turn.failed') {
-        lastError = ev.message || ev.error?.message || lastError;
+        hasTerminalError = true;
+        lastError = ev.message || ev.error?.message || lastError || 'turn_failed';
       }
     } else {
       if (ev.type === 'final' && typeof ev.text === 'string') {
         reply = ev.text;
+        hasCompleted = true;
       } else if (ev.type === 'assistant_message' && typeof ev.text === 'string' && !reply) {
         reply = ev.text;
       } else if (ev.type === 'error') {
-        lastError = ev.message || ev.error?.message || ev.code || lastError;
+        hasTerminalError = true;
+        lastError = ev.message || ev.error?.message || ev.code || lastError || 'cli_error';
       }
     }
   }
-  const cleanReply = String(reply || '').trim();
-  if (cleanReply) {
-    return { code: 'OK', replyPreview: sanitizeLiveDetail(cleanReply).slice(0, 60), detail: '' };
+
+  // 1. Explicit terminal error or non-zero exit ALWAYS fails — even if a partial "OK" appeared earlier.
+  if (hasTerminalError || exitCode !== 0) {
+    const errSource = lastError || String(stderr || '').trim();
+    return {
+      code: errSource ? classifyLiveCliError(errSource) : 'CLI_FAILED',
+      replyPreview: '',
+      detail: '',
+    };
   }
-  const errSource = lastError || String(stderr || '').trim() || (exitCode !== 0 ? `exit ${exitCode}` : '');
-  return {
-    code: errSource ? classifyLiveCliError(errSource) : 'EMPTY_REPLY',
-    replyPreview: '',
-    detail: sanitizeLiveDetail(errSource),
-  };
+
+  // 2. Truncated stream or missing terminal completion cannot be claimed as OK.
+  if (truncated || !hasCompleted) {
+    return { code: 'UNKNOWN', replyPreview: '', detail: '' };
+  }
+
+  // 3. Strictly verify the minimal probe reply matches OK.
+  const cleanReply = String(reply || '').trim();
+  if (!cleanReply) {
+    return { code: 'EMPTY_REPLY', replyPreview: '', detail: '' };
+  }
+  if (!liveOkText.test(cleanReply)) {
+    return { code: 'PROTOCOL_ERROR', replyPreview: '', detail: '' };
+  }
+  return { code: 'OK', replyPreview: sanitizeLiveDetail(cleanReply), detail: '' };
 }
 
 async function spawnLiveChild(entry, args, cwd, childEnv, signal) {
@@ -340,8 +288,10 @@ async function spawnLiveChild(entry, args, cwd, childEnv, signal) {
   });
   let stdout = '';
   let stderr = '';
+  let truncated = false;
   const maxOut = 256 * 1024;
   child.stdout.setEncoding('utf8').on('data', (c) => {
+    if (stdout.length + c.length > maxOut) truncated = true;
     if (stdout.length < maxOut) stdout += c.slice(0, maxOut - stdout.length);
   });
   child.stderr.setEncoding('utf8').on('data', (c) => {
@@ -355,8 +305,8 @@ async function spawnLiveChild(entry, args, cwd, childEnv, signal) {
   let onAbort;
   const aborted = new Promise((resolve) => {
     onAbort = async () => {
-      await stopOwnedChild(child).catch(() => {});
-      resolve({ aborted: true });
+      const cleanup = await stopOwnedChild(child).catch(() => ({ status: 'unknown', reason: 'tree_stop_unavailable' }));
+      resolve({ aborted: true, cleanup });
     };
     signal.addEventListener('abort', onAbort, { once: true });
     if (signal.aborted) void onAbort();
@@ -364,8 +314,11 @@ async function spawnLiveChild(entry, args, cwd, childEnv, signal) {
   child.stdin.end(PROBE_PROMPT + '\n');
   try {
     const res = await Promise.race([done, aborted]);
-    if (signal.aborted) return { exitCode: -1, stdout, stderr, aborted: true };
-    return { ...res, stdout, stderr, aborted: false };
+    if (signal.aborted) {
+      const stopped = res.aborted ? res : await aborted;
+      return { exitCode: -1, stdout, stderr, truncated, aborted: true, cleanup: stopped.cleanup };
+    }
+    return { ...res, stdout, stderr, truncated, aborted: false };
   } finally {
     signal.removeEventListener('abort', onAbort);
     if (signal.aborted) {
@@ -534,7 +487,7 @@ export function createConnectionChecks({ store, timeout = 20_000, env = process.
 
       let code = 'CLI_FAILED';
       let replyPreview = '';
-      let detail = '';
+      let cleanup;
       try {
         await withEmptyDirectory(async (root) => {
           const entry = cliEntry(engine, store, env);
@@ -544,8 +497,21 @@ export function createConnectionChecks({ store, timeout = 20_000, env = process.
 
           if (engine === 'dsh') {
             const route = resolveDshRoute({ provider, model, effort, profile: 'headless' });
+            const dshHome = env.DSH_HOME || path.join(env.USERPROFILE || env.HOME || os.homedir(), '.dsh');
+            let workBuddyUrl = '';
+            if (route.provider.startsWith('@huai_xin/dsh-workbuddy/')) {
+              const wbSrc = workBuddyEntry(dshHome);
+              if (!fsSync.existsSync(wbSrc)) throw new ConnectionError('WORKBUDDY_SOURCE_UNVERIFIED');
+              workBuddyUrl = pathToFileURL(wbSrc).href;
+            }
             const overlayPath = path.join(root, 'live-probe-overlay.yml');
-            const yaml = buildDshLiveOverlay(route.provider, route.model, effort, env);
+            const yaml = buildDshProviderOverlay({
+              provider: route.provider,
+              model: route.model,
+              effort,
+              env,
+              workBuddyUrl,
+            });
             await fs.writeFile(overlayPath, yaml, { encoding: 'utf8', mode: 0o600 });
             const args = [
               '--profile', 'headless',
@@ -555,9 +521,10 @@ export function createConnectionChecks({ store, timeout = 20_000, env = process.
               '--json', '-',
             ];
             const res = await spawnLiveChild(entry, args, root, childEnv, abort.signal);
+            cleanup = res.cleanup;
             if (res.spawnError) throw new ConnectionError('START_FAILED');
             if (!res.aborted) {
-              ({ code, replyPreview, detail } = parseLiveCliOutput('dsh', res.stdout, res.stderr, res.exitCode));
+              ({ code, replyPreview } = parseLiveCliOutput('dsh', res.stdout, res.stderr, res.exitCode, { truncated: res.truncated }));
             }
           } else {
             const args = [
@@ -572,15 +539,15 @@ export function createConnectionChecks({ store, timeout = 20_000, env = process.
             if (effort) args.push('-c', `model_reasoning_effort=${JSON.stringify(effort)}`);
             args.push('-');
             const res = await spawnLiveChild(entry, args, root, childEnv, abort.signal);
+            cleanup = res.cleanup;
             if (res.spawnError) throw new ConnectionError('START_FAILED');
             if (!res.aborted) {
-              ({ code, replyPreview, detail } = parseLiveCliOutput('codex', res.stdout, res.stderr, res.exitCode));
+              ({ code, replyPreview } = parseLiveCliOutput('codex', res.stdout, res.stderr, res.exitCode, { truncated: res.truncated }));
             }
           }
         });
       } catch (error) {
         code = error instanceof ConnectionError ? error.code : 'CLI_FAILED';
-        if (!detail && !(error instanceof ConnectionError)) detail = sanitizeLiveDetail(error?.message);
       } finally {
         clearTimeout(timer);
         active = undefined;
@@ -588,6 +555,7 @@ export function createConnectionChecks({ store, timeout = 20_000, env = process.
 
       if (abort.signal.aborted) {
         code = abort.signal.reason?.code || 'CANCELLED';
+        cleanup ||= { status: 'unknown', reason: 'tree_stop_unavailable' };
       }
       return {
         id,
@@ -596,10 +564,15 @@ export function createConnectionChecks({ store, timeout = 20_000, env = process.
         model,
         code,
         replyPreview,
-        detail,
         at: new Date(started).toISOString(),
         durationMs: Date.now() - started,
         mode: 'live-read-only',
+        verified: {
+          response: code === 'OK',
+          routeIdentity: 'unverified',
+          billingSource: 'unverified',
+        },
+        ...(cleanup ? { cleanup } : {}),
       };
     },
   };

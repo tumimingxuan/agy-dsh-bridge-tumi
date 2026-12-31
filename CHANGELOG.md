@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.3.3
+
+### Review Hardening: Strict Probe Parser, Schema Parity & Single-Provider Overlay Isolation
+
+- **Eliminated live-probe false positives (`parseLiveCliOutput`)**: Explicit `error`/`turn.failed` events and non-zero exit codes now always fail (classified into fixed error codes without forwarding raw CLI stderr); truncated streams or missing terminal completion (`turn.completed` / `final`) return `UNKNOWN`; non-`OK` replies (e.g. `"request unavailable"`) return `PROTOCOL_ERROR`. Live probe responses now explicitly separate response check from unverified route/billing identity and report subprocess cleanup confirmation on cancel/timeout.
+- **Derived MCP tool schema `op.enum` directly from `APP_CONNECTION_OPS`**: Ensures `live-probe` and every app-only connection operation stay strictly synchronized between `ListToolsRequestSchema` and runtime dispatch across strict MCP hosts.
+- **Minimized custom `llm-pi-ai` overlay scope (`buildDshProviderOverlay`)**: Unified overlay generation across `runner.mjs` and `connection-checks.mjs` so only the single requested custom provider subsection is extracted into the `0600` temp overlay — never copying sibling providers or unrelated keys.
+- **Atomic connection + permission resolution & bounded catalog reads**: Added `store.resolveWithPreferences()` for single-read snapshot consistency in `runner.mjs`, enforced uniform regular-file + root-containment + 4 MiB caps across WorkBuddy/DSH/Codex catalog files, added explicit `--permission-mode read-only` in `SKILL.md` examples, and added a GitHub Actions CI build & release-bundle workflow (`.github/workflows/ci-release.yml`).
+
 ## 1.3.2
 
 ### Real-World Live Read-Only CLI Probe (DSH All Providers & Codex CLI) + Codex Model Catalog

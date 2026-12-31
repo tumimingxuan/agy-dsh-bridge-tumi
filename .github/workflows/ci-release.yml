@@ -1,0 +1,45 @@
+name: CI & Prebuilt Plugin Bundle
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify-and-package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - name: Install dependencies (frozen lockfile)
+        run: npm ci
+      - name: Build single-file dashboard UI
+        run: npm run build:ui
+      - name: Run targeted regression suites
+        run: node scripts/selftest.mjs --suite=v130-inpanel-connections --suite=v111-regressions --suite=ui-polling --suite=connections-api
+      - name: Package prebuilt plugin bundle (includes dist/app.html + SHA256SUMS)
+        shell: pwsh
+        run: |
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $ver = $pkg.version
+          $stage = "release-stage/agy-dsh-bridge-tumi"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          foreach ($item in @("plugin.json","mcp_config.json","package.json","package-lock.json","LICENSE","README.md","README.zh-CN.md","CHANGELOG.md","src","dist","assets","skills","docs","scripts")) {
+            if (Test-Path $item) { Copy-Item -Recurse -Force $item (Join-Path $stage $item) }
+          }
+          $hashes = Get-ChildItem $stage -Recurse -File | Sort-Object FullName | ForEach-Object {
+            $rel = $_.FullName.Substring((Resolve-Path $stage).Path.Length + 1).Replace('\', '/')
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $rel"
+          }
+          [System.IO.File]::WriteAllLines((Join-Path $stage "SHA256SUMS.txt"), $hashes)
+          Compress-Archive -Path "$stage\*" -DestinationPath "agy-dsh-bridge-tumi-v$ver-prebuilt.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agy-dsh-bridge-tumi-prebuilt
+          path: agy-dsh-bridge-tumi-v*-prebuilt.zip
