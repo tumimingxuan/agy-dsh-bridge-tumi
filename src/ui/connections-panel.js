@@ -207,8 +207,8 @@ const WORK_MODES = [
     icon: '⚡',
     zh: '全自动放权',
     en: 'Full Access',
-    zhDesc: '高风险：仅作面板记录；默认连接自动继承上限为「编码+单测」，命名连接默认只读，需全放权请在命令显式传 --permission-mode danger-full-access。',
-    enDesc: 'High risk: recorded in panel only; default-connection inheritance caps at Code + Test and named connections stay Read-Only unless --permission-mode danger-full-access is passed explicitly.',
+    zhDesc: '高风险：选此项时默认连接及命名连接均按只读派发，需全放权请在命令显式传 --permission-mode danger-full-access。',
+    enDesc: 'High risk: with this selection both default and named connections dispatch as Read-Only unless --permission-mode danger-full-access is passed explicitly.',
   },
 ];
 

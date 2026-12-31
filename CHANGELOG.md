@@ -4,14 +4,14 @@
 
 ### Legacy Stale-UI Upgrade Warning & Permission Documentation Parity
 
-- **Fixed legacy unstamped `dist/app.html` upgrade detection**: `src/server.mjs` now injects the bilingual rebuild warning banner whenever `dist/app.html` is missing the version stamp (e.g. upgrading from `v1.3.3` or older without rebuilding), has a mismatched version stamp, or lacks the `__DSH_APP_TOKEN__` injection slot.
+- **Fixed legacy unstamped `dist/app.html` upgrade detection**: `src/server.mjs` now serves a bilingual rebuild guide instead of an incompatible panel whenever `dist/app.html` is missing the version stamp (e.g. upgrading from `v1.3.3` or older without rebuilding), has a mismatched version stamp, or lacks a unique `__DSH_APP_TOKEN__` initialization slot.
 - **Aligned `README.md` & `README.zh-CN.md` with actual permission inheritance**: Clearly documented that `--connection default` inherits `read-only` / `workspace-write`, `Full Access` safely falls back to `read-only` unless `--permission-mode danger-full-access` is passed explicitly on CLI, and named connections always default to `read-only`.
 
 ## 1.3.4
 
 ### Server-Side App Token Authorization, Target-Bound Confirmation, Permission Cap & Effort Fix
 
-- **Independent MCP server-side authorization (`APP_AUTH_REQUIRED`)**: `src/server.mjs` generates a per-process 24-byte random `APP_SESSION_TOKEN` injected strictly into `ui://dsh-bridge/monitor.html` on `resources/read` and verified via `crypto.timingSafeEqual` on every `bridge_connections_action` call — no longer relying solely on host-level `visibility: ['app']` hiding.
+- **Independent MCP server-side authorization (`APP_AUTH_REQUIRED`)**: `src/server.mjs` generates a per-process 24-byte random `APP_SESSION_TOKEN` injected strictly into `ui://dsh-bridge/app.html` on `resources/read` and verified via `crypto.timingSafeEqual` on every `bridge_connections_action` call — no longer relying solely on host-level `visibility: ['app']` hiding.
 - **Target-bound single-use probe confirmation (`prepare-probe` / `CONFIRMATION_MISMATCH`)**: Clicking Probe issues a 60-second single-use server `confirmNonce` bound to `(engine, provider, model, effort)`. Editing any field before clicking Confirm clears the box on the UI and is strictly rejected by the server if the target drifted.
 - **Tightened permission inheritance scope**: Only `--connection default` inherits the panel work mode, capped at `workspace-write` (never silently inheriting `danger-full-access`, which must be passed explicitly via `--permission-mode danger-full-access`); named connections (`--connection <name>`) remain `read-only` unless explicitly overridden.
 - **Fixed DSH blank reasoning effort**: Leaving reasoning effort empty (`Default / Follow config`) now omits `reasoningEffort` from `agent-default-model` in both `runner.mjs` and `live-probe` instead of forcing `"high"`.

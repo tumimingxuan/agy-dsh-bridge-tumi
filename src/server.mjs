@@ -1,3 +1,4 @@
+import { renderPanel } from './panel-resource.mjs';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -445,21 +446,8 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
   if (request.params.uri !== APP_URI) {
     throw new Error(`Unknown resource URI: ${request.params.uri}`);
   }
-  let html;
-  if (!fs.existsSync(APP_HTML_PATH)) {
-    html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>DSH Bridge Monitor</title></head><body style="font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;padding:24px;line-height:1.6"><h2>UI 构建产物缺失 / UI bundle missing</h2><p>未找到 <code>dist/app.html</code>。请在插件目录运行 <code>npm run build:ui</code> 后重启或重新启用插件。</p><p>Could not find <code>dist/app.html</code>. Run <code>npm run build:ui</code> in the plugin directory and reload the plugin.</p></body></html>`;
-  } else {
-    html = fs.readFileSync(APP_HTML_PATH, 'utf8');
-    const verMatch = /<!--\s*dsh-bridge-ui-version:\s*([0-9A-Za-z._-]+)\s*-->/.exec(html);
-    const builtVer = verMatch?.[1] || '';
-    const missingTokenSlot = !html.includes('"__DSH_APP_TOKEN__"');
-    if (builtVer !== SERVER_VERSION || missingTokenSlot) {
-      const label = builtVer ? `${builtVer} vs ${SERVER_VERSION}` : `legacy/unstamped vs ${SERVER_VERSION}`;
-      const banner = `<div data-dsh-stale-ui="1" style="background:#7c2d12;color:#fef3c7;padding:8px 14px;font:600 12px/1.5 system-ui,sans-serif;border-bottom:1px solid #f59e0b">⚠️ 检测到前端构建包版本 (${label}) 落后或缺少新版授权令牌，请在插件目录运行 <code>npm run build:ui</code> 并重开面板。 / Stale or legacy UI bundle (${label}); run <code>npm run build:ui</code> and reload.</div>`;
-      html = html.replace(/<body([^>]*)>/i, `<body$1>${banner}`);
-    }
-    html = html.replace('"__DSH_APP_TOKEN__"', () => JSON.stringify(APP_SESSION_TOKEN));
-  }
+  const bundle = fs.existsSync(APP_HTML_PATH) ? fs.readFileSync(APP_HTML_PATH, 'utf8') : '';
+  const html = renderPanel(bundle, SERVER_VERSION, APP_SESSION_TOKEN);
   return {
     contents: [
       {

@@ -1535,6 +1535,18 @@ async function testV111Fixes(tmpDir) {
 }
 
 async function testInPanelConnections(tmpDir) {
+  const { renderPanel } = await import('../src/panel-resource.mjs');
+  const stamp = '<!-- dsh-bridge-ui-version: 1.3.4 -->';
+  const slot = 'window.__DSH_APP_TOKEN__ = "__DSH_APP_TOKEN__";';
+  const token = 'synthetic-token';
+  for (const html of ['', '<body>legacy v1.3.3</body>', stamp, stamp + slot + slot, slot,
+                      stamp.replace('1.3.4', '1.3.3') + slot]) {
+    const guide = renderPanel(html, '1.3.4', token);
+    assert.match(guide, /npm run build:ui/);
+    assert.ok(!guide.includes(token));
+  }
+  assert.ok(renderPanel(stamp + slot, '1.3.4', token).includes(token));
+
   const connDir = path.join(tmpDir, 'inpanel-conn');
   const dshHome = path.join(tmpDir, 'inpanel-dsh-home');
   const wbDir = path.join(dshHome, 'dsh-workbuddy');
