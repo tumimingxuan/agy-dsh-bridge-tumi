@@ -11,6 +11,13 @@ import {
   ReadResourceRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import {
+  assertFields,
+  ConnectionError,
+  createConnectionStore,
+  discoverWorkBuddyModels,
+} from './connections.mjs';
+import { createConnectionChecks } from './connection-checks.mjs';
+import {
   appendTranscript,
   computePhaseStatus,
   computePlanStats,
@@ -54,6 +61,86 @@ const APP_MIME = 'text/html;profile=mcp-app';
 
 let cachedQuota = null;
 let cachedQuotaAt = 0;
+let connectionStoreInstance = null;
+let connectionChecksInstance = null;
+
+function getConnectionRuntime() {
+  if (!connectionStoreInstance) {
+    connectionStoreInstance = createConnectionStore();
+    connectionChecksInstance = createConnectionChecks({ store: connectionStoreInstance });
+  }
+  return { store: connectionStoreInstance, checks: connectionChecksInstance };
+}
+
+const APP_CONNECTION_OPS = new Map([
+  ['list', []],
+  ['save', ['draft', 'use', 'forgetCredential']],
+  ['delete', ['id', 'revision']],
+  ['use', ['id', 'revision']],
+  ['inspect', ['engine']],
+  ['validate', ['draft']],
+  ['set-preferences', ['activeEngine', 'permissionMode']],
+  ['reset-codex-path', []],
+  ['current-route', ['draft', 'id', 'confirmed']],
+  ['probe', ['draft', 'id']],
+  ['models', ['draft', 'id']],
+  ['cancel', ['id']],
+]);
+
+async function handleAppConnectionAction(body) {
+  const op = body?.op;
+  const requiredFields = APP_CONNECTION_OPS.get(op);
+  if (!requiredFields) throw new ConnectionError('INVALID_OPERATION');
+  const allowedKeys = op === 'set-preferences' ? ['op', 'activeEngine', 'permissionMode'] : ['op', ...requiredFields];
+  assertFields(body, allowedKeys);
+  const { store, checks } = getConnectionRuntime();
+  const buildListPayload = () => ({
+    ...store.list(),
+    preferences: store.preferences(),
+    workbuddyCatalog: discoverWorkBuddyModels(),
+  });
+  switch (op) {
+    case 'list':
+      return buildListPayload();
+    case 'save': {
+      const saved = store.save(body.draft, body.use === true, body.forgetCredential === true);
+      return { ...buildListPayload(), saved };
+    }
+    case 'delete':
+      store.remove(body.id, body.revision);
+      return buildListPayload();
+    case 'use':
+      store.use(body.id, body.revision);
+      return buildListPayload();
+    case 'set-preferences':
+      return { preferences: store.setPreferences({ activeEngine: body.activeEngine, permissionMode: body.permissionMode }) };
+    case 'inspect': {
+      const inspected = await checks.inspect(body.engine);
+      return body.engine === 'dsh'
+        ? { ...inspected, workbuddyCatalog: discoverWorkBuddyModels() }
+        : inspected;
+    }
+    case 'validate': {
+      const config = store.resolveDraft(body.draft);
+      if (config.engine !== 'api') throw new ConnectionError('INVALID_ENGINE');
+      return { ok: true };
+    }
+    case 'current-route':
+      if (body.confirmed !== true) throw new ConnectionError('CONFIRMATION_REQUIRED');
+      return checks.run(op, body.draft, body.id);
+    case 'probe':
+    case 'models':
+      return checks.run(op, body.draft, body.id);
+    case 'cancel':
+      checks.cancel(body.id);
+      return { ok: true };
+    case 'reset-codex-path':
+      store.setCodexPath('');
+      return buildListPayload();
+    default:
+      throw new ConnectionError('INVALID_OPERATION');
+  }
+}
 
 function parseQuotaOutput(rawStdout) {
   const result = {
@@ -248,7 +335,7 @@ function buildStatePayload(missionId, sinceLine = 0, transcriptCursor = '') {
 const server = new Server(
   {
     name: 'dsh-bridge-monitor',
-    version: '1.2.0',
+    version: '1.3.0',
   },
   {
     capabilities: {
@@ -466,6 +553,43 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         inputSchema: {
           type: 'object',
           properties: {},
+        },
+        _meta: { ui: { visibility: ['app'] } },
+      },
+      {
+        name: 'bridge_connections_action',
+        description: '仅面板前端私有调用：在本机管理 DSH / Codex CLI / OpenAI 兼容 API 连接、工作模式、拉取 /models 与一键测通（凭据经系统加密存储，绝不暴露给模型）。',
+        inputSchema: {
+          type: 'object',
+          required: ['op'],
+          properties: {
+            op: {
+              type: 'string',
+              enum: [
+                'list',
+                'save',
+                'delete',
+                'use',
+                'inspect',
+                'validate',
+                'set-preferences',
+                'reset-codex-path',
+                'current-route',
+                'probe',
+                'models',
+                'cancel',
+              ],
+            },
+            engine: { type: 'string' },
+            id: { type: 'string' },
+            revision: { type: 'number' },
+            draft: { type: 'object' },
+            use: { type: 'boolean' },
+            forgetCredential: { type: 'boolean' },
+            confirmed: { type: 'boolean' },
+            activeEngine: { type: 'string' },
+            permissionMode: { type: 'string' },
+          },
         },
         _meta: { ui: { visibility: ['app'] } },
       },
@@ -1092,6 +1216,23 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       content: [{ type: 'text', text: 'Demo multi-engine Swarm mission ready.' }],
       structuredContent: { missionId: demoId },
     };
+  }
+
+  if (name === 'bridge_connections_action') {
+    try {
+      const result = await handleAppConnectionAction(args);
+      return {
+        content: [{ type: 'text', text: 'OK' }],
+        structuredContent: result,
+      };
+    } catch (error) {
+      const code = error instanceof ConnectionError ? error.code : 'SETTINGS_UNAVAILABLE';
+      return {
+        isError: true,
+        content: [{ type: 'text', text: code }],
+        structuredContent: { code },
+      };
+    }
   }
 
   throw new Error(`Unknown tool: ${name}`);

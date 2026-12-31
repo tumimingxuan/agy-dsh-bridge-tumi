@@ -192,21 +192,169 @@
 
   <dialog id="connectionsDialog" class="connections-dialog" aria-labelledby="connectionsTitle">
     <div class="connections-heading">
-      <h2 id="connectionsTitle">连接设置</h2>
+      <div>
+        <h2 id="connectionsTitle">外部子代理与连接设置</h2>
+        <p id="connDrawerSubtitle" class="conn-subtitle">面板内直配免开终端 · 密钥经系统 DPAPI 加密独立保存 · 支持 DSH、Codex 与 OpenAI 兼容 API</p>
+      </div>
       <button class="pill-btn" id="connectionsClose" type="button" autofocus>关闭</button>
     </div>
-    <div id="connectionsTabs" class="connections-tabs" role="tablist" aria-labelledby="connectionsTitle">
-      <button type="button" role="tab" id="connectDsh" aria-controls="connectionsIntro" data-engine="dsh">DSH</button>
-      <button type="button" role="tab" id="connectCodex" aria-controls="connectionsIntro" data-engine="codex">Codex CLI</button>
-      <button type="button" role="tab" id="connectApi" aria-controls="connectionsIntro" data-engine="api">API</button>
-    </div>
-    <section id="connectionsIntro" role="tabpanel">
-      <p id="connectionsSummary"></p>
-      <p id="connectionsInstructions"></p>
-      <code>npm run connections</code>
-      <p><button class="pill-btn" id="connectionsOpen" type="button"></button></p>
-      <p id="connectionsAddress"></p>
-      <p id="connectionsFeedback" role="status"></p>
+
+    <!-- Step 1: Engine Switcher -->
+    <section class="conn-section">
+      <div class="conn-section-head">
+        <span id="connStep1Title" class="conn-section-title">1. 选择子代理引擎</span>
+        <div class="conn-head-right">
+          <span id="connEngineStatusBadge" class="conn-status-pill" data-state="idle">检测中…</span>
+          <button id="connRescanBtn" class="mini-pill-btn" type="button">↻ 检测</button>
+        </div>
+      </div>
+      <div id="connectionsTabs" class="connections-tabs" role="tablist" aria-labelledby="connectionsTitle">
+        <button type="button" role="tab" id="connectDsh" aria-controls="connectionsIntro" data-engine="dsh">⚡ DSH</button>
+        <button type="button" role="tab" id="connectCodex" aria-controls="connectionsIntro" data-engine="codex">🧬 Codex</button>
+        <button type="button" role="tab" id="connectApi" aria-controls="connectionsIntro" data-engine="api">🔌 API</button>
+      </div>
+    </section>
+
+    <!-- Saved Profiles Strip -->
+    <section class="conn-section conn-saved-bar">
+      <span id="connSavedLabel" class="conn-mini-label">已保存方案</span>
+      <div id="connSavedList" class="conn-saved-list"></div>
+    </section>
+
+    <!-- API Provider Quick Presets (AGY Beautify + AGY-Context inspired) -->
+    <section id="connApiPresetSection" class="conn-section hidden">
+      <div class="conn-section-head">
+        <span id="connApiPresetTitle" class="conn-section-title">2. 快捷服务商预设（点击自动填入地址）</span>
+      </div>
+      <div id="connApiPresets" class="conn-presets-grid"></div>
+    </section>
+
+    <!-- DSH / Codex Quick Model Picker + Probe -->
+    <section id="connCliRow" class="conn-section">
+      <div class="conn-section-head">
+        <span id="connCliModelLabel" class="conn-section-title">2. 选择默认模型并一键测通</span>
+      </div>
+      <div class="conn-cli-picker-row">
+        <select id="connCliModelSelect" class="conn-select"></select>
+        <button id="connProbeBtn" class="conn-probe-btn" type="button">⚡ 测通</button>
+        <button id="connCancelProbeBtn" class="pill-btn hidden" type="button">取消</button>
+      </div>
+    </section>
+
+    <!-- Unified Config Form -->
+    <section class="conn-section conn-form-card">
+      <div class="conn-form-grid">
+        <label class="conn-field">
+          <span id="connNameLabel">连接名称</span>
+          <input id="connNameInput" type="text" maxlength="80" placeholder="如 WorkBuddy / DeepSeek" />
+        </label>
+        <label id="connProviderField" class="conn-field">
+          <span id="connProviderLabel">服务商 ID</span>
+          <input id="connProviderInput" type="text" maxlength="160" placeholder="@huai_xin/dsh-workbuddy/cn" />
+        </label>
+      </div>
+
+      <!-- API-specific fields -->
+      <div id="connApiFields" class="conn-api-fields hidden">
+        <label class="conn-field">
+          <span id="connBaseUrlLabel">API 基础地址 (Base URL)</span>
+          <input id="connBaseUrlInput" type="url" maxlength="400" placeholder="https://api.deepseek.com/v1" />
+        </label>
+        <div id="connEndpointPreview" class="conn-endpoint-preview hidden"></div>
+
+        <div class="conn-form-grid">
+          <label class="conn-field">
+            <span id="connCredModeLabel">凭据模式</span>
+            <select id="connCredModeSelect" class="conn-select">
+              <option value="vault">系统加密存储 (DPAPI)</option>
+              <option value="anonymous">本机无密钥 (Ollama / LM Studio)</option>
+            </select>
+          </label>
+          <label class="conn-field conn-check-field">
+            <input id="connLoopbackCheck" type="checkbox" />
+            <span id="connLoopbackLabel">允许本机回环地址 (127.0.0.1)</span>
+          </label>
+        </div>
+
+        <div class="conn-field">
+          <div class="conn-key-head">
+            <span id="connApiKeyLabel">API Key（加密保存）</span>
+            <span id="connCredBadge" class="conn-status-pill" data-state="idle">待填写</span>
+            <button id="connForgetKeyBtn" class="mini-pill-btn hidden" type="button">清除密钥</button>
+          </div>
+          <input id="connApiKeyInput" type="password" autocomplete="new-password" maxlength="2048" spellcheck="false" />
+        </div>
+      </div>
+
+      <div class="conn-form-grid">
+        <label class="conn-field">
+          <span id="connModelLabel">模型 ID</span>
+          <input id="connModelInput" type="text" maxlength="160" placeholder="如 deepseek-v4.1-flash / gpt-5.4" />
+        </label>
+        <label class="conn-field">
+          <span id="connEffortLabel">思考强度</span>
+          <select id="connEffortSelect" class="conn-select">
+            <option id="connEffortInherit" value="">默认（跟随配置）</option>
+            <option value="none">none</option>
+            <option value="minimal">minimal</option>
+            <option value="low">low</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+            <option value="xhigh">xhigh</option>
+            <option value="max">max</option>
+          </select>
+        </label>
+      </div>
+
+      <!-- Quick Model Chips (recommended or fetched /models) -->
+      <div id="connModelChips" class="conn-model-chips hidden"></div>
+
+      <!-- Inline Confirmation Box for DSH/Codex Route Probe -->
+      <div id="connConfirmRouteBox" class="conn-confirm-box hidden">
+        <p id="connConfirmRouteText"></p>
+        <div class="conn-btn-row">
+          <button id="connConfirmRouteYes" class="conn-primary-btn" type="button">确认测通</button>
+          <button id="connConfirmRouteNo" class="pill-btn" type="button">取消</button>
+        </div>
+      </div>
+
+      <div id="connProbeResult" class="conn-status-bar hidden" role="status"></div>
+
+      <!-- Action Buttons -->
+      <div class="conn-btn-row conn-actions-main">
+        <button id="connFetchModelsBtn" class="pill-btn hidden" type="button">🔍 拉取 /models</button>
+        <button id="connApiProbeBtn" class="pill-btn hidden" type="button">⚡ 测通 API</button>
+        <button id="connSaveUseBtn" class="conn-primary-btn" type="button">💾 保存连接并选用</button>
+        <button id="connSaveOnlyBtn" class="pill-btn" type="button">仅保存</button>
+        <button id="connDeleteBtn" class="pill-btn conn-danger-btn hidden" type="button">删除</button>
+      </div>
+      <div id="connStatusBar" class="conn-status-bar hidden" role="status"></div>
+    </section>
+
+    <!-- Step 3: Work Mode (DSH / Codex) -->
+    <section id="connWorkModeSection" class="conn-section">
+      <div class="conn-section-head">
+        <span id="connWorkModeTitle" class="conn-section-title">3. 选择工作模式（自动配好权限与策略）</span>
+        <span id="connWorkModeBadge" class="conn-status-pill" data-state="ready">只读调研</span>
+      </div>
+      <div id="connWorkModeGroup" class="conn-mode-group"></div>
+      <p id="connWorkModeDesc" class="conn-hint-text"></p>
+    </section>
+
+    <!-- Advanced / Standalone Fallback (keeps headless-panel-test.mjs DOM IDs intact) -->
+    <section id="connectionsIntro" class="conn-section conn-fallback-box" role="tabpanel">
+      <div class="conn-section-head">
+        <span id="connAdvSummary" class="conn-mini-label">进阶：派单参考命令 & 独立浏览器设置窗（备用）</span>
+        <button id="connResetCodexBtn" class="mini-pill-btn hidden" type="button">恢复 Codex 自动发现</button>
+      </div>
+      <code id="connDispatchPreview" class="conn-code-line"></code>
+      <p id="connectionsSummary" class="conn-hint-text"></p>
+      <div class="conn-fallback-row">
+        <span id="connectionsInstructions" class="conn-hint-text"></span>
+        <button class="mini-pill-btn" id="connectionsOpen" type="button">打开独立设置页</button>
+        <code id="connectionsAddress" class="conn-addr">http://127.0.0.1:47841/</code>
+      </div>
+      <p id="connectionsFeedback" class="conn-hint-text" role="status"></p>
     </section>
   </dialog>
   <script>

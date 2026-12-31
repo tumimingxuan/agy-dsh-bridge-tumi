@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.3.0
+
+### In-Panel Subagent & Connections Workbench (Zero-Terminal Setup)
+
+- Replaced the terminal-only placeholder drawer with a full **in-panel Subagent & Connections workbench** directly inside the MCP App dashboard (inspired by AGY Beautify & AGY-Context), eliminating the need to manually open a terminal or copy session codes.
+- Added an **app-only private MCP tool** `bridge_connections_action` (`_meta.ui.visibility: ['app']` — strictly invisible to the LLM) backed by the existing DPAPI-encrypted `src/connections.mjs` and `src/connection-checks.mjs` modules. API keys are encrypted locally on Windows via CurrentUser DPAPI and never enter model context or logs.
+- **DSH & Codex CLI tabs**: live CLI readiness badge + rescan, auto-discovered WorkBuddy CN/Intl enabled & catalog models (reads catalog metadata only, never credentials), bundled Codex models, reasoning effort picker, one-click confirmed route probe with cancel support, and a 3-way **Work Mode** selector (`Read-Only` / `Code + Test` / `Full Access`) persisted to local settings and respected by `runner.mjs --connection default` when `--permission-mode` is omitted.
+- **API tab**: 13 one-click provider presets (DeepSeek, OpenAI, OpenRouter, SiliconFlow, DashScope Qwen, Zhipu GLM, Kimi, MiniMax, xAI Grok, Google Gemini OpenAI-compatible, Local Ollama, LM Studio, Custom), live `/chat/completions` endpoint preview, one-click `/models` discovery with clickable model chips, one-click API probe, encrypted credential status badge, and saved profile switcher.
+- Preserved the standalone `npm run connections` browser console as an optional fallback and kept all existing v1.2.0 security invariants, headless Chrome tests, and bilingual EN/ZH support passing.
+
 ## Unreleased
 
 - Added production WorkBuddy and ChatGPT subscription launchers behind a separate confirmation in protected settings. Bridge dispatches one turn and discloses native client retries, tool limits and possible quota consumption. Preflight can refuse an unsupported environment or incompatible login without starting inference. Account probes, simulations, optional official key probes and the API tab have separate results. Both launchers passed offline fixture checks. The authorized live check recorded one completed Codex attempt with route identity unverified and no WorkBuddy dispatch because a saved DSH default was unavailable. [Round-five route verification](./docs/round5-plan-a.md)

@@ -179,6 +179,7 @@ function parseArgs(argv) {
     model: '',
     reasoningEffort: '',
     permissionMode: 'read-only',
+    permissionModeExplicit: false,
     approvalPolicy: 'never',
     sessionId: '',
     cwd: process.cwd(),
@@ -211,7 +212,10 @@ function parseArgs(argv) {
     else if (arg === '--provider') opts.provider = next();
     else if (arg === '--model') opts.model = next();
     else if (arg === '--reasoning-effort') opts.reasoningEffort = next();
-    else if (arg === '--permission-mode') opts.permissionMode = next();
+    else if (arg === '--permission-mode') {
+      opts.permissionMode = next();
+      opts.permissionModeExplicit = true;
+    }
     else if (arg === '--approval-policy') opts.approvalPolicy = next();
     else if (arg === '--session-id') opts.sessionId = next();
     else if (arg === '--cwd') opts.cwd = next();
@@ -306,6 +310,9 @@ async function main() {
       opts.provider ||= selection.provider;
       opts.model = selection.model;
       opts.reasoningEffort = selection.effort;
+      if (!opts.permissionModeExplicit && effectiveEngine !== 'api') {
+        opts.permissionMode = settings.preferences().permissionMode;
+      }
     } else if (effectiveEngine === 'api' && !opts.mockCommand) {
       selection = resolveLegacyApi(opts);
     }

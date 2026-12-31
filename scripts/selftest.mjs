@@ -1129,7 +1129,14 @@ async function testMcpServer(tmpDir) {
     assert.ok(toolNames.includes('open_dsh_bridge'));
     assert.ok(toolNames.includes('bridge_set_plan'));
     assert.ok(toolNames.includes('bridge_get_state'));
-    assert.ok(toolNames.every((name) => !/connection|probe/i.test(name)));
+    // Model-visible tools must NEVER expose connection/probe capabilities; app-only tools must strictly declare visibility:['app']
+    const modelVisibleTools = tools.result.tools.filter((t) => {
+      const vis = t._meta?.ui?.visibility;
+      return !Array.isArray(vis) || vis.includes('model');
+    });
+    assert.ok(modelVisibleTools.every((t) => !/connection|probe/i.test(t.name)), 'connection tools must never be visible to model');
+    const connTool = tools.result.tools.find((t) => t.name === 'bridge_connections_action');
+    assert.deepEqual(connTool?._meta?.ui?.visibility, ['app'], 'bridge_connections_action must be app-only');
     for (const name of ['bridge_test_connection', 'bridge_test_current_route', 'bridge_save_connection']) {
       const refused = await rpc('tools/call', { name, arguments: { engine: 'codex' } });
       assert.ok(refused.error || refused.result?.isError);
@@ -1523,6 +1530,141 @@ async function testV111Fixes(tmpDir) {
   console.log('[PASS] v1.1.1 B1-B8 fixes (Codex args/sandbox, DSH registry/custom path, partial-done state, avatar fallback & custom labels)');
 }
 
+async function testInPanelConnections(tmpDir) {
+  const connDir = path.join(tmpDir, 'inpanel-conn');
+  const dshHome = path.join(tmpDir, 'inpanel-dsh-home');
+  const wbDir = path.join(dshHome, 'dsh-workbuddy');
+  fs.mkdirSync(wbDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(wbDir, 'enabled-cn.json'),
+    JSON.stringify({ enabled: ['deepseek-v4.1-flash', 'qwen4-max'] }),
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(wbDir, 'catalog-cn.json'),
+    JSON.stringify([
+      { id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash', credits: '0' },
+      { id: 'qwen4-max', name: 'Qwen4-Max', credits: '1' },
+    ]),
+    'utf8'
+  );
+  // Plant a decoy credentials file to ensure discoverWorkBuddyModels never leaks it
+  fs.writeFileSync(path.join(wbDir, 'credentials.json'), JSON.stringify({ secret: 'SHOULD_NEVER_APPEAR_999' }), 'utf8');
+
+  const srv = spawn(process.execPath, [path.join(rootDir, 'src', 'server.mjs'), `--data_dir=${tmpDir}`], {
+    env: { ...process.env, DSH_BRIDGE_CONNECTIONS_DIR: connDir, DSH_HOME: dshHome },
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  const responses = new Map();
+  let buf = '';
+  const decoder = new StringDecoder('utf8');
+  srv.stdout.on('data', (chunk) => {
+    buf += decoder.write(chunk);
+    const lines = buf.split('\n');
+    buf = lines.pop() || '';
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      const msg = JSON.parse(line);
+      if (msg.id !== undefined && responses.has(msg.id)) {
+        responses.get(msg.id)(msg);
+        responses.delete(msg.id);
+      }
+    }
+  });
+  let nextId = 1;
+  const rpc = (method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const id = nextId++;
+      const timer = setTimeout(() => reject(new Error(`RPC timeout: ${method}`)), 8000);
+      responses.set(id, (msg) => {
+        clearTimeout(timer);
+        resolve(msg);
+      });
+      srv.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+
+  try {
+    await rpc('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'selftest-v130', version: '1.3.0' },
+    });
+
+    // 1. List initial connections, default preferences, and WorkBuddy catalog (zero credential leak)
+    const listed = await rpc('tools/call', { name: 'bridge_connections_action', arguments: { op: 'list' } });
+    const listStr = JSON.stringify(listed);
+    assert.ok(!listStr.includes('SHOULD_NEVER_APPEAR_999'), 'must never read or leak credentials.json');
+    assert.equal(listed.result.structuredContent.preferences.permissionMode, 'read-only');
+    assert.equal(listed.result.structuredContent.workbuddyCatalog.length, 1);
+    assert.equal(listed.result.structuredContent.workbuddyCatalog[0].models[0].id, 'deepseek-v4.1-flash');
+
+    // 2. Save work mode preference & verify persistence
+    const prefRes = await rpc('tools/call', {
+      name: 'bridge_connections_action',
+      arguments: { op: 'set-preferences', activeEngine: 'dsh', permissionMode: 'workspace-write' },
+    });
+    assert.equal(prefRes.result.structuredContent.preferences.permissionMode, 'workspace-write');
+
+    // 3. Save a DSH WorkBuddy connection & a local Ollama anonymous API connection
+    const saveDsh = await rpc('tools/call', {
+      name: 'bridge_connections_action',
+      arguments: {
+        op: 'save',
+        use: true,
+        forgetCredential: false,
+        draft: {
+          engine: 'dsh',
+          name: 'WorkBuddy CN',
+          provider: '@huai_xin/dsh-workbuddy/cn',
+          model: 'deepseek-v4.1-flash',
+          effort: 'high',
+        },
+      },
+    });
+    assert.equal(saveDsh.result.isError, undefined);
+    assert.equal(saveDsh.result.structuredContent.defaults.dsh, saveDsh.result.structuredContent.saved.id);
+
+    const saveOllama = await rpc('tools/call', {
+      name: 'bridge_connections_action',
+      arguments: {
+        op: 'save',
+        use: true,
+        forgetCredential: false,
+        draft: {
+          engine: 'api',
+          name: 'Local Ollama',
+          provider: 'ollama',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          loopback: true,
+          mode: 'anonymous',
+          model: 'qwen3-coder:latest',
+          effort: '',
+        },
+      },
+    });
+    assert.equal(saveOllama.result.isError, undefined);
+    assert.equal(saveOllama.result.structuredContent.saved.credentialStatus, 'anonymous');
+
+    // 4. Reject unconfirmed current-route call
+    const unconfirmed = await rpc('tools/call', {
+      name: 'bridge_connections_action',
+      arguments: {
+        op: 'current-route',
+        id: '11111111-1111-4111-8111-111111111111',
+        confirmed: false,
+        draft: { engine: 'dsh', provider: '@huai_xin/dsh-workbuddy/cn', model: 'deepseek-v4.1-flash', effort: '' },
+      },
+    });
+    assert.equal(unconfirmed.result.isError, true);
+    assert.equal(unconfirmed.result.structuredContent.code, 'CONFIRMATION_REQUIRED');
+
+    console.log('[PASS] v1.3.0 in-panel app-only connections, WorkBuddy catalog discovery, preferences & security boundaries');
+  } finally {
+    srv.kill();
+  }
+}
+
 const suites = new Map([
   ['mission-lock', testLiveMissionLock],
   ['windows-lock-release-race', testWindowsLockReleaseRace],
@@ -1541,6 +1683,7 @@ const suites = new Map([
   ['api-termination', testApiStreamTermination],
   ['ui-polling', testUiPollingErrors],
   ['mcp', testMcpServer],
+  ['v130-inpanel-connections', testInPanelConnections],
   ['v111-regressions', testV111Fixes],
   ['connections-api', testApiConnections],
   ['connections-cli', testCliConnections],

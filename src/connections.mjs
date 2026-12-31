@@ -8,6 +8,7 @@ import { atomicWriteJson, withMissionLock } from './store.mjs';
 export const SETTINGS_PORT = 47841;
 export const SETTINGS_URL = 'http://127.0.0.1:' + SETTINGS_PORT + '/';
 const ENGINES = ['dsh', 'codex', 'api'];
+const PERMISSION_MODES = ['read-only', 'workspace-write', 'danger-full-access'];
 const EFFORT = ['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const ID = /^[a-f0-9-]{36}$/;
 const IDENTIFIER = /^[\p{L}\p{N}._@:/+-]{1,160}$/u;
@@ -293,6 +294,24 @@ export function createConnectionStore(dir = connectionDirectory(), { vault = sys
       return !id || read().connections.some((item) => item.id === id && item.revision === revision);
     },
     codexPath() { return read().cli.codexPath || ''; },
+    preferences() {
+      const prefs = read().preferences;
+      const activeEngine = ENGINES.includes(prefs?.activeEngine) ? prefs.activeEngine : 'dsh';
+      const permissionMode = PERMISSION_MODES.includes(prefs?.permissionMode) ? prefs.permissionMode : 'read-only';
+      return { activeEngine, permissionMode };
+    },
+    setPreferences(input = {}) {
+      assertFields(input, ['activeEngine', 'permissionMode']);
+      return mutate((data) => {
+        const cur = data.preferences && typeof data.preferences === 'object' ? data.preferences : {};
+        const nextEngine = input.activeEngine !== undefined ? input.activeEngine : (cur.activeEngine || 'dsh');
+        const nextPerm = input.permissionMode !== undefined ? input.permissionMode : (cur.permissionMode || 'read-only');
+        if (!ENGINES.includes(nextEngine)) fail('INVALID_ENGINE');
+        if (!PERMISSION_MODES.includes(nextPerm)) fail('INVALID_INPUT');
+        data.preferences = { activeEngine: nextEngine, permissionMode: nextPerm };
+        return { ...data.preferences };
+      });
+    },
     setCodexPath(value) {
       let resolved = '';
       if (value) {
@@ -315,4 +334,58 @@ export function resolveLegacyApi({ baseUrl, apiKey, apiKeyEnv, model }) {
   const endpoint = normalizeConnectionUrl(baseUrl, true);
   if (!endpoint.loopback) fail('CONNECTION_REQUIRED');
   return { ...endpoint, apiKey: '', mode: 'anonymous', model, provider: 'openai-api' };
+}
+
+/**
+ * Safely read non-sensitive WorkBuddy model catalog & enabled lists from ~/.dsh/dsh-workbuddy.
+ * Never reads credentials.json or accounts-*.json.
+ */
+export function discoverWorkBuddyModels(env = process.env) {
+  const userHome = env.USERPROFILE || env.HOME || os.homedir();
+  const dshHome = env.DSH_HOME || path.join(userHome, '.dsh');
+  const wbDir = path.join(dshHome, 'dsh-workbuddy');
+  const regions = [];
+  for (const regionId of ['cn', 'intl']) {
+    const provider = `@huai_xin/dsh-workbuddy/${regionId}`;
+    const enabledFile = path.join(wbDir, `enabled-${regionId}.json`);
+    const catalogFile = path.join(wbDir, `catalog-${regionId}.json`);
+    let enabledIds = [];
+    try {
+      const parsed = JSON.parse(fs.readFileSync(enabledFile, 'utf8'));
+      if (Array.isArray(parsed?.enabled)) {
+        enabledIds = parsed.enabled.filter((id) => typeof id === 'string' && IDENTIFIER.test(id));
+      }
+    } catch {}
+    const catalogMap = new Map();
+    try {
+      const parsed = JSON.parse(fs.readFileSync(catalogFile, 'utf8'));
+      const list = Array.isArray(parsed) ? parsed : (parsed?.models || parsed?.entries || []);
+      if (Array.isArray(list)) {
+        for (const item of list) {
+          if (item && typeof item.id === 'string' && IDENTIFIER.test(item.id)) {
+            catalogMap.set(item.id, {
+              id: item.id,
+              name: typeof item.name === 'string' && item.name.trim() ? item.name.trim().slice(0, 80) : item.id,
+              credits: typeof item.credits === 'string' ? item.credits.slice(0, 32) : '',
+            });
+          }
+        }
+      }
+    } catch {}
+    const enabledSet = new Set(enabledIds);
+    const items = [];
+    for (const id of enabledIds) {
+      const meta = catalogMap.get(id);
+      items.push({ id, name: meta?.name || id, credits: meta?.credits || '', enabled: true });
+    }
+    for (const [id, meta] of catalogMap.entries()) {
+      if (!enabledSet.has(id)) {
+        items.push({ id, name: meta.name, credits: meta.credits, enabled: false });
+      }
+    }
+    if (items.length > 0) {
+      regions.push({ region: regionId, provider, models: items.slice(0, 60) });
+    }
+  }
+  return regions;
 }
