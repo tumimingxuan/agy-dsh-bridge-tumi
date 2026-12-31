@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.3.4
+
+### Server-Side App Token Authorization, Target-Bound Confirmation, Permission Cap & Effort Fix
+
+- **Independent MCP server-side authorization (`APP_AUTH_REQUIRED`)**: `src/server.mjs` generates a per-process 24-byte random `APP_SESSION_TOKEN` injected strictly into `ui://dsh-bridge/monitor.html` on `resources/read` and verified via `crypto.timingSafeEqual` on every `bridge_connections_action` call — no longer relying solely on host-level `visibility: ['app']` hiding.
+- **Target-bound single-use probe confirmation (`prepare-probe` / `CONFIRMATION_MISMATCH`)**: Clicking Probe issues a 60-second single-use server `confirmNonce` bound to `(engine, provider, model, effort)`. Editing any field before clicking Confirm clears the box on the UI and is strictly rejected by the server if the target drifted.
+- **Tightened permission inheritance scope**: Only `--connection default` inherits the panel work mode, capped at `workspace-write` (never silently inheriting `danger-full-access`, which must be passed explicitly via `--permission-mode danger-full-access`); named connections (`--connection <name>`) remain `read-only` unless explicitly overridden.
+- **Fixed DSH blank reasoning effort**: Leaving reasoning effort empty (`Default / Follow config`) now omits `reasoningEffort` from `agent-default-model` in both `runner.mjs` and `live-probe` instead of forcing `"high"`.
+- **Missing / stale `dist/app.html` detection**: `scripts/build-ui.mjs` stamps the built UI version; `server.mjs` renders a bilingual rebuild guide when `dist/app.html` is missing and injects a visible warning banner when the built UI version lags behind the server version.
+
 ## 1.3.3
 
 ### Review Hardening: Strict Probe Parser, Schema Parity & Single-Provider Overlay Isolation

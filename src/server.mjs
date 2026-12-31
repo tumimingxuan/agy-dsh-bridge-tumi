@@ -1,3 +1,4 @@
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
@@ -74,6 +75,57 @@ function getConnectionRuntime() {
   return { store: connectionStoreInstance, checks: connectionChecksInstance };
 }
 
+const SERVER_VERSION = '1.3.4';
+const APP_SESSION_TOKEN = randomBytes(24).toString('hex');
+const pendingConfirmations = new Map();
+const CONFIRM_TTL_MS = 60_000;
+
+function verifyAppToken(candidate) {
+  if (typeof candidate !== 'string' || !candidate) return false;
+  const a = Buffer.from(candidate);
+  const b = Buffer.from(APP_SESSION_TOKEN);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function normalizeProbeBinding(draft) {
+  return {
+    engine: String(draft?.engine || '').trim(),
+    provider: draft?.engine === 'codex' ? 'codex-cli' : String(draft?.provider || '').trim(),
+    model: String(draft?.model || '').trim(),
+    effort: String(draft?.effort || '').trim(),
+  };
+}
+
+function issueConfirmNonce(draft) {
+  const now = Date.now();
+  for (const [k, v] of pendingConfirmations.entries()) {
+    if (now > v.expiresAt) pendingConfirmations.delete(k);
+  }
+  while (pendingConfirmations.size >= 32) {
+    const oldest = pendingConfirmations.keys().next().value;
+    if (oldest) pendingConfirmations.delete(oldest);
+    else break;
+  }
+  const binding = normalizeProbeBinding(draft);
+  if (binding.engine !== 'dsh' && binding.engine !== 'codex') throw new ConnectionError('INVALID_ENGINE');
+  if (binding.engine === 'dsh' && (!binding.provider || !binding.model)) throw new ConnectionError('INVALID_MODEL');
+  const nonce = randomBytes(16).toString('hex');
+  pendingConfirmations.set(nonce, { binding, expiresAt: now + CONFIRM_TTL_MS });
+  return { confirmNonce: nonce, binding, expiresInMs: CONFIRM_TTL_MS };
+}
+
+function consumeConfirmNonce(nonce, draft) {
+  if (typeof nonce !== 'string' || !nonce) throw new ConnectionError('CONFIRMATION_REQUIRED');
+  const entry = pendingConfirmations.get(nonce);
+  pendingConfirmations.delete(nonce);
+  if (!entry || Date.now() > entry.expiresAt) throw new ConnectionError('CONFIRMATION_EXPIRED');
+  const actual = normalizeProbeBinding(draft);
+  const b = entry.binding;
+  if (actual.engine !== b.engine || actual.provider !== b.provider || actual.model !== b.model || actual.effort !== b.effort) {
+    throw new ConnectionError('CONFIRMATION_MISMATCH');
+  }
+}
+
 const APP_CONNECTION_OPS = new Map([
   ['list', []],
   ['save', ['draft', 'use', 'forgetCredential']],
@@ -84,7 +136,8 @@ const APP_CONNECTION_OPS = new Map([
   ['set-preferences', ['activeEngine', 'permissionMode']],
   ['reset-codex-path', []],
   ['current-route', ['draft', 'id', 'confirmed']],
-  ['live-probe', ['draft', 'id', 'confirmed']],
+  ['prepare-probe', ['draft']],
+  ['live-probe', ['draft', 'id', 'confirmed', 'confirmNonce']],
   ['probe', ['draft', 'id']],
   ['models', ['draft', 'id']],
   ['cancel', ['id']],
@@ -94,8 +147,11 @@ async function handleAppConnectionAction(body) {
   const op = body?.op;
   const requiredFields = APP_CONNECTION_OPS.get(op);
   if (!requiredFields) throw new ConnectionError('INVALID_OPERATION');
-  const allowedKeys = op === 'set-preferences' ? ['op', 'activeEngine', 'permissionMode'] : ['op', ...requiredFields];
+  const allowedKeys = op === 'set-preferences'
+    ? ['op', 'appToken', 'activeEngine', 'permissionMode']
+    : ['op', 'appToken', ...requiredFields];
   assertFields(body, allowedKeys);
+  if (!verifyAppToken(body?.appToken)) throw new ConnectionError('APP_AUTH_REQUIRED');
   const { store, checks } = getConnectionRuntime();
   const buildListPayload = () => {
     const dshCatalog = discoverDshCatalog();
@@ -144,8 +200,11 @@ async function handleAppConnectionAction(body) {
     case 'current-route':
       if (body.confirmed !== true) throw new ConnectionError('CONFIRMATION_REQUIRED');
       return checks.run(op, body.draft, body.id);
+    case 'prepare-probe':
+      return issueConfirmNonce(body.draft);
     case 'live-probe':
       if (body.confirmed !== true) throw new ConnectionError('CONFIRMATION_REQUIRED');
+      consumeConfirmNonce(body.confirmNonce, body.draft);
       return checks.runLiveCliProbe(body.draft, body.id);
     case 'probe':
     case 'models':
@@ -354,7 +413,7 @@ function buildStatePayload(missionId, sinceLine = 0, transcriptCursor = '') {
 const server = new Server(
   {
     name: 'dsh-bridge-monitor',
-    version: '1.3.3',
+    version: SERVER_VERSION,
   },
   {
     capabilities: {
@@ -386,10 +445,18 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
   if (request.params.uri !== APP_URI) {
     throw new Error(`Unknown resource URI: ${request.params.uri}`);
   }
+  let html;
   if (!fs.existsSync(APP_HTML_PATH)) {
-    throw new Error(`UI bundle not found at ${APP_HTML_PATH}. Run npm run build:ui first.`);
+    html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>DSH Bridge Monitor</title></head><body style="font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;padding:24px;line-height:1.6"><h2>UI 构建产物缺失 / UI bundle missing</h2><p>未找到 <code>dist/app.html</code>。请在插件目录运行 <code>npm run build:ui</code> 后重启或重新启用插件。</p><p>Could not find <code>dist/app.html</code>. Run <code>npm run build:ui</code> in the plugin directory and reload the plugin.</p></body></html>`;
+  } else {
+    html = fs.readFileSync(APP_HTML_PATH, 'utf8');
+    const verMatch = /<!--\s*dsh-bridge-ui-version:\s*([0-9A-Za-z._-]+)\s*-->/.exec(html);
+    if (verMatch && verMatch[1] !== SERVER_VERSION) {
+      const banner = `<div style="background:#7c2d12;color:#fef3c7;padding:8px 14px;font:600 12px/1.5 system-ui,sans-serif;border-bottom:1px solid #f59e0b">⚠️ 检测到前端构建包版本 (${verMatch[1]}) 与服务端 (${SERVER_VERSION}) 不一致，请在插件目录运行 <code>npm run build:ui</code> 更新界面。 / Stale UI bundle (${verMatch[1]} vs ${SERVER_VERSION}); run <code>npm run build:ui</code>.</div>`;
+      html = html.replace(/<body([^>]*)>/i, `<body$1>${banner}`);
+    }
+    html = html.replace('"__DSH_APP_TOKEN__"', () => JSON.stringify(APP_SESSION_TOKEN));
   }
-  const html = fs.readFileSync(APP_HTML_PATH, 'utf8');
   return {
     contents: [
       {
@@ -586,6 +653,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               type: 'string',
               enum: [...APP_CONNECTION_OPS.keys()],
             },
+            appToken: { type: 'string' },
             engine: { type: 'string' },
             id: { type: 'string' },
             revision: { type: 'number' },
@@ -593,6 +661,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             use: { type: 'boolean' },
             forgetCredential: { type: 'boolean' },
             confirmed: { type: 'boolean' },
+            confirmNonce: { type: 'string' },
             activeEngine: { type: 'string' },
             permissionMode: { type: 'string' },
           },

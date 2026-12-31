@@ -1145,7 +1145,11 @@ async function testMcpServer(tmpDir) {
     const resRead = await rpc('resources/read', { uri: 'ui://dsh-bridge/app.html' });
     const content = resRead.result.contents[0];
     assert.equal(content.mimeType, 'text/html;profile=mcp-app');
-    assert.equal(content.text, fs.readFileSync(htmlPath, 'utf8'));
+    assert.match(content.text, /window\.__DSH_APP_TOKEN__\s*=\s*"[a-f0-9]{48}"/);
+    assert.equal(
+      content.text.replace(/window\.__DSH_APP_TOKEN__\s*=\s*"[a-f0-9]{48}"/, 'window.__DSH_APP_TOKEN__ = "__DSH_APP_TOKEN__"'),
+      fs.readFileSync(htmlPath, 'utf8')
+    );
     assert.ok(content.text.includes('DSH 协同面板'));
     assert.ok(!content.text.includes('/*__INLINE_CSS__*/'));
     assert.ok(!content.text.includes('/*__INLINE_JS__*/'));
@@ -1638,8 +1642,22 @@ async function testInPanelConnections(tmpDir) {
       clientInfo: { name: 'selftest-v130', version: '1.3.0' },
     });
 
+    // 0. Server-side independent authorization: reject missing/wrong appToken; extract token only from MCP UI resource
+    const unauth = await rpc('tools/call', { name: 'bridge_connections_action', arguments: { op: 'list' } });
+    assert.equal(unauth.result.isError, true);
+    assert.equal(unauth.result.structuredContent.code, 'APP_AUTH_REQUIRED');
+    const badAuth = await rpc('tools/call', { name: 'bridge_connections_action', arguments: { op: 'list', appToken: 'wrong-token' } });
+    assert.equal(badAuth.result.isError, true);
+    assert.equal(badAuth.result.structuredContent.code, 'APP_AUTH_REQUIRED');
+
+    const uiRes = await rpc('resources/read', { uri: 'ui://dsh-bridge/app.html' });
+    const uiHtml = uiRes.result.contents[0].text;
+    const tokMatch = /window\.__DSH_APP_TOKEN__\s*=\s*"([a-f0-9]{48})"/.exec(uiHtml);
+    assert.ok(tokMatch, 'resources/read must inject per-process 48-hex appToken into app HTML');
+    const appToken = tokMatch[1];
+
     // 1. List initial connections, default preferences, and full DSH catalog (zero credential leak)
-    const listed = await rpc('tools/call', { name: 'bridge_connections_action', arguments: { op: 'list' } });
+    const listed = await rpc('tools/call', { name: 'bridge_connections_action', arguments: { op: 'list', appToken } });
     const listStr = JSON.stringify(listed);
     assert.ok(!listStr.includes('SHOULD_NEVER_APPEAR_999'), 'must never read or leak credentials.json');
     assert.ok(!listStr.includes('sk-DECOY_PI_AI_SECRET_777'), 'must never read or leak llm-pi-ai apiKey');
@@ -1655,13 +1673,13 @@ async function testInPanelConnections(tmpDir) {
     assert.equal(dshCat.customProviders[0].provider, 'zai');
     assert.equal(dshCat.customProviders[0].models[0].id, 'glm-5.3-flash');
 
-    // 1b. Verify MCP tool schema enum matches runtime ops (including live-probe)
+    // 1b. Verify MCP tool schema enum matches runtime ops (including prepare-probe & live-probe)
     const toolsListed = await rpc('tools/list', {});
     const connTool = toolsListed.result.tools.find((t) => t.name === 'bridge_connections_action');
     assert.ok(connTool, 'bridge_connections_action must be registered');
     assert.deepEqual(connTool._meta?.ui?.visibility, ['app']);
     const opEnum = connTool.inputSchema?.properties?.op?.enum || [];
-    for (const reqOp of ['list', 'save', 'delete', 'use', 'inspect', 'validate', 'set-preferences', 'reset-codex-path', 'current-route', 'live-probe', 'probe', 'models', 'cancel']) {
+    for (const reqOp of ['list', 'save', 'delete', 'use', 'inspect', 'validate', 'set-preferences', 'reset-codex-path', 'current-route', 'prepare-probe', 'live-probe', 'probe', 'models', 'cancel']) {
       assert.ok(opEnum.includes(reqOp), `bridge_connections_action op.enum missing "${reqOp}"`);
     }
     const codexCat = listed.result.structuredContent.codexCatalog;
@@ -1671,7 +1689,7 @@ async function testInPanelConnections(tmpDir) {
     // 2. Save work mode preference & verify persistence
     const prefRes = await rpc('tools/call', {
       name: 'bridge_connections_action',
-      arguments: { op: 'set-preferences', activeEngine: 'dsh', permissionMode: 'workspace-write' },
+      arguments: { op: 'set-preferences', appToken, activeEngine: 'dsh', permissionMode: 'workspace-write' },
     });
     assert.equal(prefRes.result.structuredContent.preferences.permissionMode, 'workspace-write');
 
@@ -1680,6 +1698,7 @@ async function testInPanelConnections(tmpDir) {
       name: 'bridge_connections_action',
       arguments: {
         op: 'save',
+        appToken,
         use: true,
         forgetCredential: false,
         draft: {
@@ -1687,7 +1706,7 @@ async function testInPanelConnections(tmpDir) {
           name: 'WorkBuddy CN',
           provider: '@huai_xin/dsh-workbuddy/cn',
           model: 'deepseek-v4.1-flash',
-          effort: 'high',
+          effort: '',
         },
       },
     });
@@ -1698,6 +1717,7 @@ async function testInPanelConnections(tmpDir) {
       name: 'bridge_connections_action',
       arguments: {
         op: 'save',
+        appToken,
         use: true,
         forgetCredential: false,
         draft: {
@@ -1720,6 +1740,7 @@ async function testInPanelConnections(tmpDir) {
       name: 'bridge_connections_action',
       arguments: {
         op: 'current-route',
+        appToken,
         id: '11111111-1111-4111-8111-111111111111',
         confirmed: false,
         draft: { engine: 'dsh', provider: '@huai_xin/dsh-workbuddy/cn', model: 'deepseek-v4.1-flash', effort: '' },
@@ -1728,18 +1749,43 @@ async function testInPanelConnections(tmpDir) {
     assert.equal(unconfirmed.result.isError, true);
     assert.equal(unconfirmed.result.structuredContent.code, 'CONFIRMATION_REQUIRED');
 
-    // 5. Reject unconfirmed live-probe call
+    // 5. Reject unconfirmed live-probe call AND reject target-drift confirmation mismatch
     const unconfirmedLive = await rpc('tools/call', {
       name: 'bridge_connections_action',
       arguments: {
         op: 'live-probe',
+        appToken,
         id: '22222222-2222-4222-8222-222222222222',
         confirmed: false,
+        confirmNonce: '',
         draft: { engine: 'dsh', provider: 'deepseek-account', model: 'deepseek-flash', effort: '' },
       },
     });
     assert.equal(unconfirmedLive.result.isError, true);
     assert.equal(unconfirmedLive.result.structuredContent.code, 'CONFIRMATION_REQUIRED');
+
+    const prepared = await rpc('tools/call', {
+      name: 'bridge_connections_action',
+      arguments: {
+        op: 'prepare-probe',
+        appToken,
+        draft: { engine: 'dsh', provider: 'deepseek-account', model: 'deepseek-flash', effort: '' },
+      },
+    });
+    assert.ok(prepared.result.structuredContent.confirmNonce, 'prepare-probe must return confirmNonce');
+    const drifted = await rpc('tools/call', {
+      name: 'bridge_connections_action',
+      arguments: {
+        op: 'live-probe',
+        appToken,
+        id: '33333333-3333-4333-8333-333333333333',
+        confirmed: true,
+        confirmNonce: prepared.result.structuredContent.confirmNonce,
+        draft: { engine: 'dsh', provider: 'deepseek-account', model: 'deepseek-v4-pro', effort: '' },
+      },
+    });
+    assert.equal(drifted.result.isError, true);
+    assert.equal(drifted.result.structuredContent.code, 'CONFIRMATION_MISMATCH');
 
     // 6. Production parser strictness: zero false positives on failure / non-zero exit / non-OK / truncation
     const { parseLiveCliOutput } = await import(pathToFileURL(path.join(rootDir, 'src', 'connection-checks.mjs')).href);
@@ -1778,16 +1824,17 @@ async function testInPanelConnections(tmpDir) {
     );
     assert.equal(codexGood.code, 'OK');
 
-    // 7. Single-provider llm-pi-ai overlay isolation: MUST NOT copy sibling providers or sibling keys
+    // 7. Single-provider llm-pi-ai overlay isolation + blank effort truly follows config (no forced "high")
     const singleOverlay = buildDshProviderOverlay({
       provider: 'zai',
       model: 'glm-5.3-flash',
-      effort: 'low',
+      effort: '',
       env: { ...process.env, DSH_HOME: dshHome },
     });
     assert.ok(singleOverlay.includes('zai:'), 'overlay should include selected provider');
     assert.ok(!singleOverlay.includes('other-sibling'), 'overlay must never copy sibling provider');
     assert.ok(!singleOverlay.includes('sk-SIBLING_PROVIDER_SECRET_666'), 'overlay must never copy sibling provider key');
+    assert.ok(!singleOverlay.includes('reasoningEffort:'), 'blank effort must omit reasoningEffort instead of forcing high');
 
     // 8. Atomic resolveWithPreferences snapshot
     const directStore = createConnectionStore(connDir);
@@ -1795,7 +1842,7 @@ async function testInPanelConnections(tmpDir) {
     assert.equal(snap.connection.provider, '@huai_xin/dsh-workbuddy/cn');
     assert.equal(snap.preferences.permissionMode, 'workspace-write');
 
-    console.log('[PASS] v1.3.3 in-panel connections, schema parity, strict live-probe parser & single-provider overlay isolation');
+    console.log('[PASS] v1.3.4 server appToken auth, target-bound probe nonce, blank effort preservation, schema parity & overlay isolation');
   } finally {
     srv.kill();
   }

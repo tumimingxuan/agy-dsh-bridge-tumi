@@ -179,6 +179,10 @@ const ERROR_TEXT = {
   PROBE_POLICY_UNVERIFIED: ['本机存在托管策略或无法核实策略状态，跳过自动测通', 'Managed policy detected; probe skipped'],
   ISOLATION_UNAVAILABLE: ['当前环境无法建立隔离探活环境', 'Isolated probe environment unavailable'],
   SETTINGS_UNAVAILABLE: ['本机连接服务暂不可用', 'Local connection service unavailable'],
+  APP_AUTH_REQUIRED: ['面板会话授权失效，请关闭并重开面板', 'Panel session authorization invalid; reopen panel'],
+  CONFIRMATION_REQUIRED: ['请先点击「测通」并确认目标后再执行', 'Please click Probe and confirm the target first'],
+  CONFIRMATION_EXPIRED: ['确认已过期（超过 60 秒），请重新点击测通', 'Confirmation expired (60s); click Probe again'],
+  CONFIRMATION_MISMATCH: ['目标模型或配置已变更，已拒绝沿用旧确认，请重新点击测通', 'Target changed after confirmation; click Probe again'],
 };
 
 const WORK_MODES = [
@@ -203,8 +207,8 @@ const WORK_MODES = [
     icon: '⚡',
     zh: '全自动放权',
     en: 'Full Access',
-    zhDesc: '高风险：无沙箱限制执行命令，仅限完全可信的本地仓库环境使用。',
-    enDesc: 'High risk: executes commands without sandbox restrictions. Use only in trusted repos.',
+    zhDesc: '高风险：仅作面板记录；默认连接自动继承上限为「编码+单测」，命名连接默认只读，需全放权请在命令显式传 --permission-mode danger-full-access。',
+    enDesc: 'High risk: recorded in panel only; default-connection inheritance caps at Code + Test and named connections stay Read-Only unless --permission-mode danger-full-access is passed explicitly.',
   },
 ];
 
@@ -263,6 +267,7 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
     activePresetKey: 'deepseek',
     forgetCredential: false,
     confirmRoutePending: false,
+    pendingProbe: null,
     statusMsg: '',
     statusLevel: 'info', // 'info' | 'ok' | 'warn' | 'error'
     probeMsg: '',
@@ -277,9 +282,12 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
   };
 
   async function callConn(args) {
+    const appToken = typeof window !== 'undefined' && typeof window.__DSH_APP_TOKEN__ === 'string'
+      ? window.__DSH_APP_TOKEN__
+      : '';
     const res = await app.callServerTool({
       name: 'bridge_connections_action',
-      arguments: args,
+      arguments: { ...args, appToken },
     });
     if (res?.isError) {
       const code = res?.structuredContent?.code || res?.content?.[0]?.text || 'SETTINGS_UNAVAILABLE';
@@ -288,6 +296,12 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
       throw err;
     }
     return res?.structuredContent || {};
+  }
+
+  function clearPendingProbe() {
+    pState.confirmRoutePending = false;
+    pState.pendingProbe = null;
+    $('connConfirmRouteBox')?.classList.add('hidden');
   }
 
   function setStatus(msg, level = 'info') {
@@ -1248,35 +1262,65 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
       return;
     }
 
-    // DSH / Codex live read-only probe requires explicit user confirmation
+    // DSH / Codex live read-only probe requires server-issued target-bound confirmation nonce
     if (!confirmed) {
-      pState.confirmRoutePending = true;
-      const prov = pState.engine === 'codex' ? 'codex-cli' : ($('connProviderInput').value || '').trim();
-      const mod = ($('connModelInput').value || '').trim() || 'default';
-      $('connConfirmRouteText').textContent = pState.engine === 'codex'
-        ? (en()
-            ? `Sends one minimal read-only prompt ("Reply only with OK.") via local Codex CLI (${mod}) in an empty temp directory. Confirm?`
-            : `将在空临时目录以严格只读模式通过本机 Codex CLI（${mod}）发送极短探活提示（Reply only with OK.），可能消耗极少量额度，确认继续？`)
-        : (en()
-            ? `Sends one minimal read-only prompt ("Reply only with OK.") via local DSH (${prov} · ${mod}) in an empty temp directory. Confirm?`
-            : `将在空临时目录以严格只读模式通过本机 DSH（${prov} · ${mod}）发送极短探活提示（Reply only with OK.），可能消耗极少量积分/额度，确认继续？`);
-      $('connConfirmRouteBox').classList.remove('hidden');
+      const draft = {
+        engine: pState.engine,
+        provider: pState.engine === 'codex' ? 'codex-cli' : ($('connProviderInput').value || '').trim(),
+        model: ($('connModelInput').value || '').trim(),
+        effort: $('connEffortSelect').value || '',
+      };
+      setProbeStatus('');
+      try {
+        const prep = await callConn({ op: 'prepare-probe', draft });
+        pState.confirmRoutePending = true;
+        pState.pendingProbe = { draft, confirmNonce: prep.confirmNonce };
+        const modLabel = draft.model || 'default';
+        const effLabel = draft.effort ? ` · ${draft.effort}` : '';
+        $('connConfirmRouteText').textContent = pState.engine === 'codex'
+          ? (en()
+              ? `Sends one minimal read-only prompt ("Reply only with OK.") via local Codex CLI (${modLabel}${effLabel}) in an empty temp directory. Confirm?`
+              : `将在空临时目录以严格只读模式通过本机 Codex CLI（${modLabel}${effLabel}）发送极短探活提示（Reply only with OK.），可能消耗极少量额度，确认继续？`)
+          : (en()
+              ? `Sends one minimal read-only prompt ("Reply only with OK.") via local DSH (${draft.provider} · ${modLabel}${effLabel}) in an empty temp directory. Confirm?`
+              : `将在空临时目录以严格只读模式通过本机 DSH（${draft.provider} · ${modLabel}${effLabel}）发送极短探活提示（Reply only with OK.），可能消耗极少量积分/额度，确认继续？`);
+        $('connConfirmRouteBox').classList.remove('hidden');
+      } catch (err) {
+        clearPendingProbe();
+        setProbeStatus(`✕ ${errMsg(err.code)}`, 'error');
+      }
       return;
     }
 
-    $('connConfirmRouteBox').classList.add('hidden');
-    pState.confirmRoutePending = false;
-    const draft = {
+    const locked = pState.pendingProbe;
+    const currentDraft = {
       engine: pState.engine,
       provider: pState.engine === 'codex' ? 'codex-cli' : ($('connProviderInput').value || '').trim(),
       model: ($('connModelInput').value || '').trim(),
       effort: $('connEffortSelect').value || '',
     };
+    clearPendingProbe();
+    if (
+      !locked?.confirmNonce ||
+      locked.draft.engine !== currentDraft.engine ||
+      locked.draft.provider !== currentDraft.provider ||
+      locked.draft.model !== currentDraft.model ||
+      locked.draft.effort !== currentDraft.effort
+    ) {
+      setProbeStatus(`✕ ${errMsg('CONFIRMATION_MISMATCH')}`, 'warn');
+      return;
+    }
 
     setProbeStatus(en() ? 'Running live read-only CLI probe…' : '正在空目录只读实测当前模型连通性…', 'info');
     setBusy(true, checkId);
     try {
-      const res = await callConn({ op: 'live-probe', draft, id: checkId, confirmed: true });
+      const res = await callConn({
+        op: 'live-probe',
+        draft: locked.draft,
+        id: checkId,
+        confirmed: true,
+        confirmNonce: locked.confirmNonce,
+      });
       const sec = ((res.durationMs || 0) / 1000).toFixed(1);
       if (res.code === 'OK') {
         const preview = res.replyPreview ? (en() ? ` · Reply: ${res.replyPreview}` : ` · 回复: ${res.replyPreview}`) : '';
@@ -1497,6 +1541,7 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
     });
 
     $('connModelInput')?.addEventListener('input', () => {
+      clearPendingProbe();
       if (pState.engine !== 'api') {
         syncCliSelectFromInputs();
         renderCliQuickChips(pState.engine === 'dsh' ? getDshCatalogOptions() : []);
@@ -1508,11 +1553,17 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
     });
 
     $('connProviderInput')?.addEventListener('input', () => {
+      clearPendingProbe();
       if (pState.engine !== 'api') {
         syncCliSelectFromInputs();
         renderCliQuickChips(pState.engine === 'dsh' ? getDshCatalogOptions() : []);
         updateCliProbeAvailability();
       }
+      updateCommandPreview();
+    });
+
+    $('connEffortSelect')?.addEventListener('change', () => {
+      clearPendingProbe();
       updateCommandPreview();
     });
 
@@ -1524,8 +1575,7 @@ export function createConnectionsController({ app, getLang, onConfigUpdated }) {
     $('connProbeBtn')?.addEventListener('click', () => executeProbe(false));
     $('connConfirmRouteYes')?.addEventListener('click', () => executeProbe(true));
     $('connConfirmRouteNo')?.addEventListener('click', () => {
-      $('connConfirmRouteBox').classList.add('hidden');
-      pState.confirmRoutePending = false;
+      clearPendingProbe();
     });
     $('connCancelProbeBtn')?.addEventListener('click', () => {
       if (pState.activeCheckId) {

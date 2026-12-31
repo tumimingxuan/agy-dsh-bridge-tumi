@@ -86,7 +86,10 @@ async function build() {
   }
   const modelSpritesJson = JSON.stringify(modelSprites).replace(/<\/script>/gi, '<\\/script>');
 
-  const finalHtml = htmlTemplate
+  const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
+  const versionStamp = `<!-- dsh-bridge-ui-version: ${pkg.version || '0.0.0'} -->\n`;
+
+  const finalHtml = versionStamp + htmlTemplate
     .replace('/*__INLINE_CSS__*/', () => safeCss)
     .replace('/*__INLINE_JS__*/', () => safeJs)
     .replaceAll('__AGY_AVATAR_WAITING__', () => agyWaitingUri)

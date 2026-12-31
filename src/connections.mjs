@@ -671,8 +671,9 @@ function extractSinglePiAiProviderYaml(patchTxt, provider) {
  * Unified minimal DSH overlay builder shared by runner.mjs and live read-only probe.
  * Copies ONLY the single selected custom provider subsection (never sibling providers).
  */
-export function buildDshProviderOverlay({ provider, model, effort = 'high', env = process.env, workBuddyUrl = '' }) {
-  const effEffort = effort || 'high';
+export function buildDshProviderOverlay({ provider, model, effort = '', env = process.env, workBuddyUrl = '' }) {
+  const effEffort = String(effort || '').trim();
+  const effortLine = effEffort ? [`    reasoningEffort: ${JSON.stringify(effEffort)}`] : [];
   if (provider.startsWith('@huai_xin/dsh-workbuddy/')) {
     if (!workBuddyUrl) fail('WORKBUDDY_SOURCE_UNVERIFIED');
     return [
@@ -688,7 +689,7 @@ export function buildDshProviderOverlay({ provider, model, effort = 'high', env 
       '  config:',
       `    provider: ${JSON.stringify(provider)}`,
       `    model: ${JSON.stringify(model)}`,
-      `    reasoningEffort: ${JSON.stringify(effEffort)}`,
+      ...effortLine,
       '',
     ].join('\n');
   }
@@ -707,7 +708,7 @@ export function buildDshProviderOverlay({ provider, model, effort = 'high', env 
       '  config:',
       `    provider: ${JSON.stringify(provider)}`,
       `    model: ${JSON.stringify(model)}`,
-      `    reasoningEffort: ${JSON.stringify(effEffort)}`,
+      ...effortLine,
       '',
     ].join('\n');
   }
@@ -729,7 +730,7 @@ export function buildDshProviderOverlay({ provider, model, effort = 'high', env 
           '  config:',
           `    provider: ${JSON.stringify(provider)}`,
           `    model: ${JSON.stringify(model)}`,
-          `    reasoningEffort: ${JSON.stringify(effEffort)}`,
+          ...effortLine,
           '',
         ].join('\n');
       }
@@ -744,7 +745,7 @@ export function buildDshProviderOverlay({ provider, model, effort = 'high', env 
     '  config:',
     `    provider: ${JSON.stringify(provider)}`,
     `    model: ${JSON.stringify(model)}`,
-    `    reasoningEffort: ${JSON.stringify(effEffort)}`,
+    ...effortLine,
     '',
   ].join('\n');
 }

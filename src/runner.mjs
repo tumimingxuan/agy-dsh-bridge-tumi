@@ -150,7 +150,7 @@ export function resolveDshCommand({ env = process.env } = {}) {
   return { cmd: runtime.cmd, args: [], source: runtime.cmd === 'dsh' ? 'path' : 'configured' };
 }
 
-export function resolveDshRoute({ provider, model, effort, profile = 'web' }) {
+export function resolveDshRoute({ provider, model, effort, profile = 'web', defaultEffort = 'high' }) {
   const separator = model.indexOf('::');
   const composite = separator !== -1;
   const selectedProvider = composite ? model.slice(0, separator) : (provider || 'chatgpt-siwc');
@@ -159,7 +159,7 @@ export function resolveDshRoute({ provider, model, effort, profile = 'web' }) {
     selectedProvider.startsWith('@huai_xin/dsh-workbuddy/') ||
     selectedProvider === 'deepseek-account';
   return { provider: selectedProvider, model: composite ? model.slice(separator + 2) : model,
-    effort: effort || 'high', profile: headless ? 'headless' : profile, composite, headless };
+    effort: effort || defaultEffort, profile: headless ? 'headless' : profile, composite, headless };
 }
 
 export function workBuddyEntry(dshHome) {
@@ -317,8 +317,11 @@ async function main() {
       opts.provider ||= selection.provider;
       opts.model = selection.model;
       opts.reasoningEffort = selection.effort;
-      if (!opts.permissionModeExplicit && effectiveEngine !== 'api') {
-        opts.permissionMode = resolved.preferences.permissionMode;
+      // Only `--connection default` inherits panel work mode (never named connections),
+      // and silent inheritance never escalates to `danger-full-access` (must be explicit on CLI).
+      if (!opts.permissionModeExplicit && effectiveEngine !== 'api' && opts.connection === 'default') {
+        const prefMode = resolved.preferences.permissionMode;
+        opts.permissionMode = prefMode === 'workspace-write' ? 'workspace-write' : 'read-only';
       }
     } else if (effectiveEngine === 'api' && !opts.mockCommand) {
       selection = resolveLegacyApi(opts);
@@ -384,14 +387,11 @@ async function main() {
   const modelDisplay =
     opts.model ||
     (effectiveEngine === 'codex' ? 'codex' : effectiveEngine === 'api' ? 'openai-api' : 'gpt-6.2-sol');
-  const effReasoningEffort =
-    opts.reasoningEffort || (effectiveEngine === 'dsh' ? 'high' : '');
-
-
+  const effReasoningEffort = opts.reasoningEffort || '';
 
   // Build optional override patch and unify effective profile/provider/model once
   const dshRoute = effectiveEngine === 'dsh' ? resolveDshRoute({
-    provider: opts.provider, model: modelDisplay, effort: effReasoningEffort, profile: opts.profile,
+    provider: opts.provider, model: modelDisplay, effort: effReasoningEffort, profile: opts.profile, defaultEffort: '',
   }) : undefined;
   const isCompositeModelKey = dshRoute?.composite;
   const parsedProvider = dshRoute?.provider ?? (opts.provider || (effectiveEngine === 'api' ? 'openai-api' : 'codex-cli'));
@@ -431,7 +431,7 @@ async function main() {
         yaml = buildDshProviderOverlay({
           provider: parsedProvider,
           model: parsedModel,
-          effort: effReasoningEffort || 'high',
+          effort: effReasoningEffort,
           env: process.env,
           workBuddyUrl,
         });
@@ -442,7 +442,7 @@ async function main() {
           '  config:',
           `    provider: ${JSON.stringify(parsedProvider)}`,
           `    model: ${JSON.stringify(parsedModel)}`,
-          `    reasoningEffort: ${JSON.stringify(effReasoningEffort || 'high')}`,
+          ...(effReasoningEffort ? [`    reasoningEffort: ${JSON.stringify(effReasoningEffort)}`] : []),
           '',
         ].join('\n');
       }

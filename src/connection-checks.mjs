@@ -496,7 +496,7 @@ export function createConnectionChecks({ store, timeout = 20_000, env = process.
           if (entry.electron) childEnv.ELECTRON_RUN_AS_NODE = '1';
 
           if (engine === 'dsh') {
-            const route = resolveDshRoute({ provider, model, effort, profile: 'headless' });
+            const route = resolveDshRoute({ provider, model, effort, profile: 'headless', defaultEffort: '' });
             const dshHome = env.DSH_HOME || path.join(env.USERPROFILE || env.HOME || os.homedir(), '.dsh');
             let workBuddyUrl = '';
             if (route.provider.startsWith('@huai_xin/dsh-workbuddy/')) {
